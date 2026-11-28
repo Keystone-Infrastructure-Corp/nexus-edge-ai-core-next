@@ -275,7 +275,8 @@ const MERGE_IOU: f32 = 0.5;
 /// kept whole: its boxes never suppress each other here, and a stage-2
 /// box that overlaps a same-label stage-1 box is the one dropped, after
 /// lending that box its confidence if higher. Also returns the stage-2
-/// boxes it added, before the cap: what the tiles found that stage-1 did not.
+/// boxes it added that survived the cap: what the tiles found that stage-1
+/// did not and the tracker will see.
 // shortcut: plain IoU, so a tile-edge fragment of a box stage-1 saw whole
 // can survive (IoU < 0.5); upgrade to overlapping tiles if that shows up.
 pub fn merge_stage2(
@@ -301,11 +302,18 @@ pub fn merge_stage2(
             None => true,
         }
     });
-    let stage2 = nexus_inference::nms::nms_per_label(stage2, MERGE_IOU, None);
+    let mut stage2 = nexus_inference::nms::nms_per_label(stage2, MERGE_IOU, None);
     let mut merged = stage1;
     merged.extend(stage2.iter().cloned());
     if let Some(k) = top_k {
         nexus_inference::caps::apply_top_k(&mut merged, k);
+        // After the suppression above, the only same-label box in `merged`
+        // that overlaps a stage-2 box is that box itself.
+        stage2.retain(|d| {
+            merged.iter().any(|m| {
+                m.label == d.label && nexus_inference::nms::iou(&m.bbox, &d.bbox) > MERGE_IOU
+            })
+        });
     }
     (merged, stage2)
 }
@@ -319,6 +327,8 @@ pub struct DiscoveryScheduler {
     grid: TileGridConfig,
     revisit: std::time::Duration,
     last: Vec<Option<std::time::Instant>>,
+    /// Found something on its last run ([`Self::record_hits`]).
+    hot: Vec<bool>,
     /// Indices into `cells` that the last `due` handed out.
     ran: Vec<usize>,
 }
@@ -333,6 +343,7 @@ impl DiscoveryScheduler {
         cells.dedup();
         Self {
             last: vec![None; cells.len()],
+            hot: vec![false; cells.len()],
             cells,
             grid,
             revisit,
@@ -346,16 +357,27 @@ impl DiscoveryScheduler {
     /// cell waits at most `revisit` plus `ceil(cells / budget)` analysed
     /// frames.
     pub fn due(&mut self, now: std::time::Instant, budget: usize) -> Vec<u32> {
+        // A hot cell counts as one `revisit` staler than it is: due at once,
+        // but behind never-visited and longer-overdue cells, so a cell that
+        // keeps hitting cannot starve them.
+        let wait = |i: usize| match self.last[i] {
+            None => std::time::Duration::MAX,
+            Some(t) => now
+                .saturating_duration_since(t)
+                .saturating_add(if self.hot[i] {
+                    self.revisit
+                } else {
+                    std::time::Duration::ZERO
+                }),
+        };
         let mut due: Vec<usize> = (0..self.cells.len())
-            .filter(|&i| {
-                self.last[i].is_none_or(|t| now.saturating_duration_since(t) >= self.revisit)
-            })
+            .filter(|&i| wait(i) >= self.revisit)
             .collect();
-        // `None` (never visited) sorts first.
-        due.sort_by_key(|&i| self.last[i]);
+        due.sort_by_key(|&i| std::cmp::Reverse(wait(i)));
         due.truncate(budget);
         for &i in &due {
             self.last[i] = Some(now);
+            self.hot[i] = false;
         }
         let cells = due.iter().map(|&i| self.cells[i]).collect();
         self.ran = due;
@@ -381,9 +403,7 @@ impl DiscoveryScheduler {
                 })
                 .count();
             if n > 0 {
-                // Due at once, but behind never-visited and longer-overdue
-                // cells, so a cell that keeps hitting cannot starve them.
-                self.last[i] = self.last[i].and_then(|t| t.checked_sub(self.revisit));
+                self.hot[i] = true;
             }
             found += n;
         }
@@ -911,6 +931,18 @@ mod tests {
         );
         assert_eq!(capped.len(), 1);
         assert_eq!((capped[0].bbox.x1, capped[0].confidence), (600.0, 0.8));
+        // A tile box the cap dropped never reaches the tracker: not novel.
+        let (capped, novel) = merge_stage2(
+            vec![labelled("person", 600.0, 0.6)],
+            vec![
+                labelled("person", 812.0, 0.4),
+                labelled("person", 300.0, 0.9),
+            ],
+            Some(2),
+        );
+        assert_eq!(capped.len(), 2);
+        let novel: Vec<f32> = novel.iter().map(|d| d.bbox.x1).collect();
+        assert_eq!(novel, vec![300.0]);
     }
 
     /// A weak stage-1 box confirmed by a strong tile box keeps its place
@@ -1095,5 +1127,21 @@ mod tests {
         for w in cell_1_runs.windows(2) {
             assert!(w[1] - w[0] <= revisit + frame * 3, "gap {:?}", w[1] - w[0]);
         }
+    }
+
+    /// The same, when `revisit` is longer than the host has been up (a long
+    /// revisit soon after boot): a hot cell still queues behind a cell that
+    /// has never run.
+    #[test]
+    fn a_hot_cell_does_not_pass_a_never_visited_cell_soon_after_boot() {
+        let revisit = std::time::Duration::from_secs(100 * 365 * 24 * 3600);
+        let frame = std::time::Duration::from_millis(500);
+        let t0 = std::time::Instant::now();
+        let mut d = DiscoveryScheduler::new(&[0, 1], TileGridConfig::G2x2, revisit);
+        let hit_in_cell_0 = [det_at(100.0, 100.0)];
+        assert_eq!(d.due(t0, 1), vec![0]);
+        d.record_hits(&hit_in_cell_0, 960, 540);
+        assert_eq!(d.due(t0 + frame, 1), vec![1], "never visited goes first");
+        assert_eq!(d.due(t0 + frame * 2, 1), vec![0], "then the hot cell");
     }
 }

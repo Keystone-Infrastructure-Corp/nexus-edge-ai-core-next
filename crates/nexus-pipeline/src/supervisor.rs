@@ -982,7 +982,7 @@ async fn run_camera(
                                 });
                                 // M_TILE_REINFER (G1) — Phase B3 telemetry:
                                 // one tile invocation, the tile boxes stage-1
-                                // did not already have (before the cap) and
+                                // did not already have (after the cap) and
                                 // discovery's share of them, and elapsed ms.
                                 stats.observe_tile_invocation(
                                     cfg.id,

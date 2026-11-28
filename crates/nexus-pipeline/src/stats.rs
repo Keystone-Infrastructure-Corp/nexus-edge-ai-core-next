@@ -113,7 +113,7 @@ pub struct CameraFrameStats {
     /// returned a non-empty set AND `run_tile_inference` succeeded).
     pub tile_invocations: u64,
     /// Total tile boxes stage-1 did not already have (after the merge's
-    /// de-duplication, before `top_k`) across all `tile_invocations`.
+    /// de-duplication and the global `top_k`) across all `tile_invocations`.
     /// Divide by `tile_invocations` for the mean added per cascade.
     pub tile_detections_added: u64,
     /// The share of `tile_detections_added` found by discovery cells

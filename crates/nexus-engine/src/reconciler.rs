@@ -1271,6 +1271,8 @@ fn discovery_cells_inert_reason(
         None
     } else if behavior.tile_enabled != Some(true) {
         Some("ignored: tile_enabled is not true")
+    } else if behavior.tile_max_per_frame == Some(0) {
+        Some("ignored: tile_max_per_frame is 0")
     } else if supervisor_width <= detector_width {
         Some("crops run but add no resolution: supervisor frame is not wider than the detector input")
     } else {
@@ -1584,6 +1586,14 @@ mod tests {
         assert_eq!(
             discovery_cells_inert_reason(&with(vec![1], Some(true)), 512, 512),
             narrow
+        );
+        let no_budget = CameraBehavior {
+            tile_max_per_frame: Some(0),
+            ..with(vec![1], Some(true))
+        };
+        assert_eq!(
+            discovery_cells_inert_reason(&no_budget, 1024, 512),
+            Some("ignored: tile_max_per_frame is 0")
         );
         assert_eq!(
             discovery_cells_inert_reason(&with(vec![1], Some(true)), 1024, 512),

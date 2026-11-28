@@ -3151,7 +3151,7 @@ struct CameraFrameStatsView {
     /// opted in via `behavior.tile_enabled`.
     tile_invocations: u64,
     /// Total tile boxes stage-1 did not already have (after the merge's
-    /// de-duplication, before `top_k`) across all `tile_invocations`.
+    /// de-duplication and the global `top_k`) across all `tile_invocations`.
     tile_detections_added: u64,
     /// The share of `tile_detections_added` found by discovery cells;
     /// the rest came from density tiles.
