@@ -381,8 +381,9 @@ impl DiscoveryScheduler {
                 })
                 .count();
             if n > 0 {
-                // Never visited: due at once and sorted first.
-                self.last[i] = None;
+                // Due at once, but behind never-visited and longer-overdue
+                // cells, so a cell that keeps hitting cannot starve them.
+                self.last[i] = self.last[i].and_then(|t| t.checked_sub(self.revisit));
             }
             found += n;
         }
@@ -1066,5 +1067,33 @@ mod tests {
         assert_eq!(d.record_hits(&novel[1..], 960, 540), 0);
         assert!(d.due(t0 + frame * 2, 3).is_empty(), "a miss cools it");
         assert_eq!(d.due(t0 + frame + revisit, 3), vec![0]);
+    }
+
+    /// A cell that hits on every frame must not keep the other discovery
+    /// cells from running: with one tile per frame, cell 1 still comes
+    /// round about once per `revisit`.
+    #[test]
+    fn a_cell_that_keeps_hitting_does_not_starve_the_others() {
+        let revisit = std::time::Duration::from_secs(5);
+        let frame = std::time::Duration::from_millis(500);
+        let t0 = std::time::Instant::now();
+        let mut d = DiscoveryScheduler::new(&[0, 1], TileGridConfig::G2x2, revisit);
+        let hit_in_cell_0 = [det_at(100.0, 100.0)];
+        let mut cell_1_runs = Vec::new();
+        for n in 0..40u32 {
+            let now = t0 + frame * n;
+            if d.due(now, 1) == vec![1] {
+                cell_1_runs.push(now);
+            }
+            d.record_hits(&hit_in_cell_0, 960, 540);
+        }
+        assert!(
+            cell_1_runs.len() >= 3,
+            "cell 1 ran {} times",
+            cell_1_runs.len()
+        );
+        for w in cell_1_runs.windows(2) {
+            assert!(w[1] - w[0] <= revisit + frame * 3, "gap {:?}", w[1] - w[0]);
+        }
     }
 }

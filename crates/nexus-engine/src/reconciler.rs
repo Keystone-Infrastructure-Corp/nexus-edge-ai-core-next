@@ -1270,9 +1270,9 @@ fn discovery_cells_inert_reason(
     if behavior.tile_discovery_cells.is_empty() {
         None
     } else if behavior.tile_enabled != Some(true) {
-        Some("tile_enabled is not true")
+        Some("ignored: tile_enabled is not true")
     } else if supervisor_width <= detector_width {
-        Some("supervisor frame is not wider than the detector input")
+        Some("crops run but add no resolution: supervisor frame is not wider than the detector input")
     } else {
         None
     }
@@ -1318,7 +1318,7 @@ pub(crate) fn spawn_supervisor(
     if let Some(reason) = discovery_cells_inert_reason(&cam.behavior, sup_w, det_w) {
         warn!(
             camera_id = cam.id,
-            reason, "camera reconciler: tile_discovery_cells are set but cannot run"
+            reason, "camera reconciler: tile_discovery_cells are set but cannot help"
         );
     }
     // The router builds its layer set once at boot, so a downscale target
@@ -1565,8 +1565,10 @@ mod tests {
             tile_enabled: enabled,
             ..Default::default()
         };
-        let off = Some("tile_enabled is not true");
-        let narrow = Some("supervisor frame is not wider than the detector input");
+        let off = Some("ignored: tile_enabled is not true");
+        let narrow = Some(
+            "crops run but add no resolution: supervisor frame is not wider than the detector input",
+        );
         assert_eq!(
             discovery_cells_inert_reason(&with(vec![], None), 1024, 512),
             None

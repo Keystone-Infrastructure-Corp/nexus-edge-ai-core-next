@@ -112,9 +112,9 @@ pub struct CameraFrameStats {
     /// cascade fired (stage-1 crowd threshold crossed AND `pick_tiles`
     /// returned a non-empty set AND `run_tile_inference` succeeded).
     pub tile_invocations: u64,
-    /// Total stage-2 detections merged into the tracker input across
-    /// all `tile_invocations`. Divide by `tile_invocations` for the
-    /// mean added detections per cascade.
+    /// Total tile boxes stage-1 did not already have (after the merge's
+    /// de-duplication, before `top_k`) across all `tile_invocations`.
+    /// Divide by `tile_invocations` for the mean added per cascade.
     pub tile_detections_added: u64,
     /// The share of `tile_detections_added` found by discovery cells
     /// (`behavior.tile_discovery_cells`); the rest came from density tiles.
