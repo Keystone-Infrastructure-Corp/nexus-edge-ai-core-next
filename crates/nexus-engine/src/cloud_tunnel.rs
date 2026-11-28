@@ -1272,6 +1272,19 @@ async fn pump_rpc_dispatch<H: TunnelHandle>(
 /// `talkdown_rules` says this engine plays a rule's talk-down audio
 /// automatically (ADR-095) and reads `HeartbeatAckPayload.talkdown_auto_allowed`;
 /// the cloud sends that field only to cores advertising it.
+/// `camera_config_snapshot_v1` says this engine serves
+/// `GET /admin/cameras/{id}/config-snapshot` (SPEC-088) and maps it to a
+/// camera `settings.read`; both ship in every build, so it is unconditional.
+/// `recording_activity_v1` says this engine reports and compare-and-sets a
+/// camera's `recording_policy` with its `recording_policy_revision`, and
+/// reports the revision it runs in the camera's stats (SPEC-089); every build
+/// does, so it is unconditional too. `recording_policy_write_v1` says this
+/// engine serves `PUT /admin/cameras/{id}/recording-policy`, the policy-only
+/// write (SPEC-089); also unconditional.
+/// `parking_policy_v2` says this engine takes `ZoneKind::Parking` zones and a
+/// camera's `parking_policy_v2`, restarts the camera when that policy changes,
+/// and reports the tuple it runs as `parking_runtime` in the camera's stats and
+/// `parking_revision` in its config snapshot (SPEC-077); every build does.
 pub(crate) fn heartbeat_caps(
     hd_transport: Option<nexus_types::HdTransport>,
     talkdown_hw_volume: bool,
@@ -1282,6 +1295,10 @@ pub(crate) fn heartbeat_caps(
         "actor_perm_v1".to_string(),
         "talkdown_stored".to_string(),
         "talkdown_rules".to_string(),
+        "camera_config_snapshot_v1".to_string(),
+        "recording_activity_v1".to_string(),
+        "recording_policy_write_v1".to_string(),
+        "parking_policy_v2".to_string(),
     ];
     caps.extend(hd_transport.map(|t| t.cap_tag().to_string()));
     caps.extend(talkdown_hw_volume.then(|| "talkdown_hw_volume".to_string()));
@@ -2809,7 +2826,11 @@ mod health_tests {
                 "live_view",
                 "actor_perm_v1",
                 "talkdown_stored",
-                "talkdown_rules"
+                "talkdown_rules",
+                "camera_config_snapshot_v1",
+                "recording_activity_v1",
+                "recording_policy_write_v1",
+                "parking_policy_v2"
             ]
         );
         for t in nexus_types::HdTransport::all() {
@@ -2820,6 +2841,10 @@ mod health_tests {
                     "actor_perm_v1",
                     "talkdown_stored",
                     "talkdown_rules",
+                    "camera_config_snapshot_v1",
+                    "recording_activity_v1",
+                    "recording_policy_write_v1",
+                    "parking_policy_v2",
                     t.cap_tag()
                 ]
             );
@@ -2837,6 +2862,10 @@ mod health_tests {
                 "actor_perm_v1",
                 "talkdown_stored",
                 "talkdown_rules",
+                "camera_config_snapshot_v1",
+                "recording_activity_v1",
+                "recording_policy_write_v1",
+                "parking_policy_v2",
                 "talkdown_tts"
             ]
         );
@@ -4701,7 +4730,11 @@ mod heartbeat_ack_tests {
                     "live_view",
                     "actor_perm_v1",
                     "talkdown_stored",
-                    "talkdown_rules"
+                    "talkdown_rules",
+                    "camera_config_snapshot_v1",
+                    "recording_activity_v1",
+                    "recording_policy_write_v1",
+                    "parking_policy_v2"
                 ],
                 "{t}"
             );
@@ -4723,6 +4756,10 @@ mod heartbeat_ack_tests {
                 "actor_perm_v1",
                 "talkdown_stored",
                 "talkdown_rules",
+                "camera_config_snapshot_v1",
+                "recording_activity_v1",
+                "recording_policy_write_v1",
+                "parking_policy_v2",
                 "hd_sfu"
             ]
         );
@@ -4743,6 +4780,10 @@ mod heartbeat_ack_tests {
                 "actor_perm_v1",
                 "talkdown_stored",
                 "talkdown_rules",
+                "camera_config_snapshot_v1",
+                "recording_activity_v1",
+                "recording_policy_write_v1",
+                "parking_policy_v2",
                 "hd_moq",
             ]
         } else {
@@ -4751,6 +4792,10 @@ mod heartbeat_ack_tests {
                 "actor_perm_v1",
                 "talkdown_stored",
                 "talkdown_rules",
+                "camera_config_snapshot_v1",
+                "recording_activity_v1",
+                "recording_policy_write_v1",
+                "parking_policy_v2",
             ]
         };
         assert_eq!(

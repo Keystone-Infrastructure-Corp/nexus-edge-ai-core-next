@@ -30,6 +30,9 @@ pub mod param_sets;
 pub mod post_roll;
 pub mod preroll;
 pub mod recorder;
+pub mod recording_activity;
+pub mod recording_controller;
+pub mod recording_diagnostics;
 pub mod recording_health;
 pub mod sink_router;
 pub mod skip_policy;
@@ -39,6 +42,7 @@ pub mod stats;
 pub mod supervisor;
 pub mod tile;
 pub mod tile_executor;
+pub mod zone_application;
 
 #[cfg(feature = "gstreamer")]
 pub mod gst_clip_recorder;

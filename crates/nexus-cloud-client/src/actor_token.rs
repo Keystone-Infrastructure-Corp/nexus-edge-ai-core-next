@@ -326,7 +326,7 @@ fn camera_rpc_permissions(method: &str, tail: &[&str]) -> &'static [&'static str
         ("GET", ["talk-down"]) => &["settings.read", "live.talkdown"],
         ("PUT", ["talk-down"])
         | ("PUT" | "DELETE", [])
-        | ("PUT", ["imaging" | "encoder"])
+        | ("PUT", ["imaging" | "encoder" | "recording-policy"])
         | ("PUT", ["network", "safe"])
         | ("PUT", ["deviceio", "relays"])
         | ("POST", ["device"])
@@ -336,7 +336,7 @@ fn camera_rpc_permissions(method: &str, tail: &[&str]) -> &'static [&'static str
         (
             "GET",
             ["stats" | "imaging" | "encoder" | "snapshot" | "network" | "speakers" | "device"
-            | "visual-prompts"],
+            | "visual-prompts" | "config-snapshot"],
         )
         | ("GET", ["ptz", "presets" | "nodes" | "status" | "config-options"])
         | ("GET", ["media", "profiles"])

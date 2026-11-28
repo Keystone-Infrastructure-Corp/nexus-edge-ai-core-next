@@ -593,6 +593,16 @@ pub fn router(state: ApiState) -> Router {
             "/v1/admin/cameras/{id}",
             put(upsert_camera).delete(delete_camera),
         )
+        .route(
+            "/v1/admin/cameras/{camera_id}/recording-policy",
+            put(put_camera_recording_policy),
+        )
+        // SPEC-088 — the camera's zones bound to their revision, read-only,
+        // behind the same gate as the camera list.
+        .route(
+            "/v1/admin/cameras/{camera_id}/config-snapshot",
+            get(get_camera_config_snapshot),
+        )
         // ADR-091 — IP speakers and each camera's talk-down speaker. Same
         // gate as the camera routes above; see `crate::speakers_admin`.
         .route(
@@ -958,6 +968,10 @@ pub fn router(state: ApiState) -> Router {
         .route("/v1/cloud/status", get(cloud_status))
         .route("/v1/cameras", get(list_cameras).post(create_camera))
         .route("/v1/cameras/{id}", put(upsert_camera).delete(delete_camera))
+        .route(
+            "/v1/cameras/{id}/recording-policy",
+            put(put_camera_recording_policy),
+        )
         .route("/v1/cameras/{id}/frames/latest", get(get_latest_frame_jpeg))
         .route(
             "/v1/cameras/{id}/frames/latest.json",
@@ -1334,6 +1348,73 @@ async fn list_cameras(State(s): State<ApiState>) -> Result<Json<Vec<CameraConfig
     Ok(Json(s.store.list_cameras().await?))
 }
 
+/// SPEC-088 — `GET /v1/admin/cameras/{camera_id}/config-snapshot`. The
+/// revision metadata sits beside `settings`, never inside it. SPEC-077 —
+/// `settings.parking` and `parking_revision` always come together: this
+/// build reports parking, and a reader takes their absence (an older build)
+/// as unsupported, never as a default.
+#[derive(serde::Serialize)]
+struct CameraConfigSnapshot {
+    schema_version: u32,
+    camera_id: CameraId,
+    settings: CameraZoneSettingsView,
+    zones_revision: String,
+    parking_revision: String,
+}
+
+/// The settings the snapshot binds to a revision, copied field by field: no
+/// stream URL, ONVIF or talk-down field, credential or other camera config.
+#[derive(serde::Serialize)]
+struct CameraZoneSettingsView {
+    zones: Vec<nexus_config::ZoneConfig>,
+    parking: CameraParkingSettingsView,
+}
+
+/// SPEC-077 — the rest of the parking tuple: the mode, and the whole v2
+/// policy, an explicit `null` when the camera has none.
+#[derive(serde::Serialize)]
+struct CameraParkingSettingsView {
+    parking_lot_mode: bool,
+    parking_policy_v2: Option<nexus_config::ParkingPolicyV2>,
+}
+
+/// The camera's zones and parking settings and the revisions hashed from
+/// them, all taken from the one stored row this read decodes, so a save
+/// racing the read cannot pair one write's settings with another's revision.
+/// A row this build cannot decode answers a generic error, never the decode
+/// error, which can quote the row.
+async fn get_camera_config_snapshot(
+    State(s): State<ApiState>,
+    Path(id): Path<CameraId>,
+) -> Result<Json<CameraConfigSnapshot>, ApiError> {
+    let (cameras, unreadable) = s.store.list_readable_cameras().await?;
+    let Some(camera) = cameras.into_iter().find(|c| c.id == id) else {
+        return Err(if unreadable.contains(&id) {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "camera config unreadable".into(),
+            )
+        } else {
+            ApiError(StatusCode::NOT_FOUND, "camera not found".into())
+        });
+    };
+    let zones_revision = nexus_pipeline::zone_application::zone_revision(&camera.zones);
+    let parking_revision = nexus_pipeline::zone_application::parking_revision(&camera);
+    Ok(Json(CameraConfigSnapshot {
+        schema_version: 1,
+        camera_id: id,
+        settings: CameraZoneSettingsView {
+            parking: CameraParkingSettingsView {
+                parking_lot_mode: camera.behavior.parking_lot_mode,
+                parking_policy_v2: camera.behavior.parking_policy_v2,
+            },
+            zones: camera.zones,
+        },
+        zones_revision,
+        parking_revision,
+    }))
+}
+
 /// Body for `POST /v1/admin/cameras/reprobe`. An absent list means
 /// every enabled camera.
 #[derive(Debug, Default, serde::Deserialize)]
@@ -1384,7 +1465,10 @@ async fn reprobe_apply(
     let probed = run_reprobe(&s, Some(&ids)).await?;
     // One read for the whole batch. Re-reading inside the loop made this
     // 53 full table scans on a 53-camera core, and opened a
-    // read-modify-write race with any concurrent camera edit.
+    // read-modify-write race with any concurrent camera edit. SPEC-088 —
+    // read and written inside the save boundary, as `upsert_camera`, so a
+    // zone save cannot land between the read and the write and be set back.
+    let saving = s.frame_stats.zone_application().saves().write().await;
     let mut cams = s.store.list_cameras().await?;
     let mut out = Vec::with_capacity(probed.len());
     let mut applied_any = false;
@@ -1416,11 +1500,24 @@ async fn reprobe_apply(
                 )
                 .await?;
                 nexus_store::Store::commit_tx(tx).await?;
+                // SPEC-088 — the row written back carries zones and the
+                // enabled flag too: a save like any other.
+                s.frame_stats.zone_application().request(
+                    cam.id,
+                    &nexus_pipeline::zone_application::zone_revision(&cam.zones),
+                    cam.ingest.enabled,
+                );
+                s.frame_stats.parking_application().request(
+                    cam.id,
+                    &nexus_pipeline::zone_application::parking_revision(cam),
+                    cam.ingest.enabled,
+                );
                 applied_any = true;
             }
         }
         out.push(proposal);
     }
+    drop(saving);
     // The reconciler is the only thing that starts an analysis session on a
     // live engine, and it is driven purely by this event. Without the
     // publish the rows change, the console reports "applied", and not one
@@ -1567,33 +1664,211 @@ fn validate_analysis_url(ingest: &nexus_config::CameraIngest) -> Result<(), ApiE
     Ok(())
 }
 
+/// Query of `PUT /cameras/{id}`.
+#[derive(Debug, serde::Deserialize)]
+struct UpsertCameraQuery {
+    /// SPEC-088 — save only while the stored zones still have this revision
+    /// (the config snapshot's `zones_revision`); otherwise answer 409
+    /// `zones_revision_conflict` with the current one and write nothing.
+    /// Absent, the save is unconditional, as before.
+    expected_zones_revision: Option<String>,
+    /// SPEC-077 — the same for the parking tuple (the snapshot's
+    /// `parking_revision`), checked after the zones, with 409
+    /// `parking_revision_conflict`: a policy-only save moves no zones revision.
+    expected_parking_revision: Option<String>,
+}
+
+/// A camera write's body: the camera, and beside it SPEC-089's request-only
+/// `expected_recording_policy_revision`, which is never saved.
+#[derive(serde::Deserialize)]
+struct CameraWrite {
+    #[serde(default)]
+    expected_recording_policy_revision: Option<String>,
+    #[serde(flatten)]
+    camera: CameraConfig,
+}
+
+fn recording_policy_conflict() -> ApiError {
+    ApiError(StatusCode::CONFLICT, "recording_policy_conflict".into())
+}
+
+/// SPEC-089 — a camera write's `recording_policy` compare-and-set, made under
+/// the save boundary against `current`, the row the write replaces (`None`
+/// when it creates the camera). The revision is the engine's: `cam` leaves
+/// with the current one, or a new one when its policy differs (absent is
+/// legacy). A supplied `expected` revision must be the current one even when
+/// the policy is unchanged, and a change needs it. A refusal names no
+/// revision: the writer reads the camera again.
+fn compare_and_set_recording_policy(
+    current: Option<&CameraConfig>,
+    cam: &mut CameraConfig,
+    expected: Option<&str>,
+) -> Result<(), ApiError> {
+    let Some(saved) = current.map(|c| &c.behavior) else {
+        if expected.is_some() {
+            return Err(recording_policy_conflict());
+        }
+        cam.behavior.recording_policy_revision = nexus_store::new_recording_policy_revision();
+        return Ok(());
+    };
+    let or_legacy = nexus_config::RecordingPolicyConfig::or_legacy;
+    let unchanged = or_legacy(saved.recording_policy) == or_legacy(cam.behavior.recording_policy);
+    if expected.map_or(!unchanged, |e| e != saved.recording_policy_revision) {
+        return Err(recording_policy_conflict());
+    }
+    if unchanged {
+        cam.behavior.recording_policy = saved.recording_policy;
+        cam.behavior.recording_policy_revision = saved.recording_policy_revision.clone();
+    } else {
+        cam.behavior.recording_policy_revision = nexus_store::new_recording_policy_revision();
+    }
+    Ok(())
+}
+
 async fn upsert_camera(
+    State(s): State<ApiState>,
+    Path(id): Path<CameraId>,
+    Query(q): Query<UpsertCameraQuery>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    session: Option<crate::auth::require_role::SessionContext>,
+    Json(write): Json<CameraWrite>,
+) -> Result<Response, ApiError> {
+    let CameraWrite {
+        expected_recording_policy_revision: expected,
+        camera: mut cam,
+    } = write;
+    cam.id = id;
+    validate_analysis_url(&cam.ingest)?;
+    cam.validate_finite()
+        .map_err(|why| ApiError(StatusCode::BAD_REQUEST, why))?;
+    // SPEC-088 — no other save commits, and no read requests, between this
+    // commit and the request below, so the registry sees saves in order.
+    let saving = s.frame_stats.zone_application().saves().write().await;
+    // M6 Phase 4 Step 4.1 — capture pre-state for the audit row so
+    // operators can diff before/after on the per-resource history
+    // panel. `None` on a create; `Some(prev)` on update. Read under the
+    // lock every row writer holds, so no save lands between these checks
+    // and the commit. The list walk is cheap (rules / cameras are tens of
+    // rows), but if it becomes hot we'd switch to a `get_camera(id)` shortcut.
+    let (cameras, unreadable) = s.store.list_readable_cameras().await?;
+    // SPEC-088 — a missing or unreadable row never matches the expected
+    // zones revision.
+    if let Some(want) = q.expected_zones_revision {
+        let current = cameras
+            .iter()
+            .find(|c| c.id == id)
+            .map(|c| nexus_pipeline::zone_application::zone_revision(&c.zones));
+        if current.as_deref() != Some(want.as_str()) {
+            let body = serde_json::json!({
+                "error": "zones_revision_conflict",
+                "zones_revision": current,
+            });
+            return Ok((StatusCode::CONFLICT, Json(body)).into_response());
+        }
+    }
+    // SPEC-077 — and the expected parking revision, in the same read.
+    if let Some(want) = q.expected_parking_revision {
+        let current = cameras
+            .iter()
+            .find(|c| c.id == id)
+            .map(nexus_pipeline::zone_application::parking_revision);
+        if current.as_deref() != Some(want.as_str()) {
+            let body = serde_json::json!({
+                "error": "parking_revision_conflict",
+                "parking_revision": current,
+            });
+            return Ok((StatusCode::CONFLICT, Json(body)).into_response());
+        }
+    }
+    // SPEC-089 — the policy compare-and-set checks the row this write
+    // replaces: a failed read refuses the write, and so does a row this
+    // build cannot read, whose policy is unknown.
+    if unreadable.contains(&id) {
+        return Err(recording_policy_conflict());
+    }
+    let before = cameras.into_iter().find(|c| c.id == id);
+    compare_and_set_recording_policy(before.as_ref(), &mut cam, expected.as_deref())?;
+    commit_camera_write(
+        &s,
+        &headers,
+        peer,
+        session.as_ref(),
+        before.as_ref(),
+        &cam,
+        saving,
+    )
+    .await?;
+    Ok(Json(cam).into_response())
+}
+
+/// Body of `PUT /cameras/{id}/recording-policy`: the policy alone, with the
+/// same compare-and-set revision a camera write takes.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordingPolicyWrite {
+    #[serde(default)]
+    recording_policy: Option<nexus_config::RecordingPolicyConfig>,
+    #[serde(default)]
+    expected_recording_policy_revision: Option<String>,
+}
+
+/// SPEC-089 — `PUT /cameras/{id}/recording-policy`: replace only the stored
+/// camera's `recording_policy`, under the same save lock and compare-and-set
+/// as `upsert_camera`, so a field another operator saved after the caller's
+/// read is never written back. Answers the saved camera, as the camera PUT.
+async fn put_camera_recording_policy(
     State(s): State<ApiState>,
     Path(id): Path<CameraId>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     session: Option<crate::auth::require_role::SessionContext>,
-    Json(mut cam): Json<CameraConfig>,
-) -> Result<Json<CameraConfig>, ApiError> {
-    cam.id = id;
-    validate_analysis_url(&cam.ingest)?;
-    cam.validate_finite()
-        .map_err(|why| ApiError(StatusCode::BAD_REQUEST, why))?;
-    // M6 Phase 4 Step 4.1 — capture pre-state for the audit row so
-    // operators can diff before/after on the per-resource history
-    // panel. `None` on a create, or when this camera's own row cannot
-    // be read; `Some(prev)` on update. The list walk is cheap (rules /
-    // cameras are tens of rows), but if it becomes hot we'd switch to a
-    // `get_camera(id)` shortcut.
-    let before = s
-        .store
-        .list_readable_cameras()
-        .await
-        .ok()
-        .and_then(|(all, _)| all.into_iter().find(|c| c.id == id));
-    let after_str = camera_audit_json(&cam);
-    let before_str = before.as_ref().and_then(camera_audit_json);
+    Json(write): Json<RecordingPolicyWrite>,
+) -> Result<Response, ApiError> {
+    let saving = s.frame_stats.zone_application().saves().write().await;
+    let (cameras, unreadable) = s.store.list_readable_cameras().await?;
+    if unreadable.contains(&id) {
+        return Err(recording_policy_conflict());
+    }
+    let Some(before) = cameras.into_iter().find(|c| c.id == id) else {
+        return Err(ApiError(StatusCode::NOT_FOUND, "camera not found".into()));
+    };
+    let mut cam = before.clone();
+    cam.behavior.recording_policy = write.recording_policy;
+    compare_and_set_recording_policy(
+        Some(&before),
+        &mut cam,
+        write.expected_recording_policy_revision.as_deref(),
+    )?;
+    commit_camera_write(
+        &s,
+        &headers,
+        peer,
+        session.as_ref(),
+        Some(&before),
+        &cam,
+        saving,
+    )
+    .await?;
+    Ok(Json(cam).into_response())
+}
+
+/// Commit a camera write made under `saving` (the SPEC-088 save lock) with
+/// its audit row, request its zones, release the lock and tell the
+/// reconciler, which applies the saved row to the running pipeline.
+async fn commit_camera_write<G>(
+    s: &ApiState,
+    headers: &HeaderMap,
+    peer: SocketAddr,
+    session: Option<&crate::auth::require_role::SessionContext>,
+    before: Option<&CameraConfig>,
+    cam: &CameraConfig,
+    saving: G,
+) -> Result<(), ApiError> {
+    let id = cam.id;
     let resource_id = id.to_string();
+    let after_str = camera_audit_json(cam);
+    let before_str = before.and_then(camera_audit_json);
     // M6 Phase 4 Step 4.1 (tx-merge) — the domain mutation
     // and the success audit row commit together in one SQLite
     // tx. If the audit write fails, the tx drops and the camera
@@ -1601,12 +1876,12 @@ async fn upsert_camera(
     // be missing a row for a mutation that actually landed.
     let tx_res: Result<(), nexus_store::StoreError> = async {
         let mut tx = s.store.begin_tx().await?;
-        s.store.upsert_camera_tx(&mut tx, &cam).await?;
+        s.store.upsert_camera_tx(&mut tx, cam).await?;
         crate::auth::admin_audit::audit_admin_action_in_tx(
             &s.store,
             &mut tx,
-            session.as_ref(),
-            &headers,
+            session,
+            headers,
             peer.ip(),
             "camera.upsert",
             "camera",
@@ -1624,8 +1899,8 @@ async fn upsert_camera(
         // if the in-tx audit was what failed above.
         crate::auth::admin_audit::audit_admin_action(
             &s.store,
-            session.as_ref(),
-            &headers,
+            session,
+            headers,
             peer.ip(),
             "camera.upsert",
             "camera",
@@ -1637,6 +1912,20 @@ async fn upsert_camera(
         .await;
         return Err(e.into());
     }
+    // SPEC-088 — every save is a request, so A→B→A saved before the next
+    // reconcile pass or read still needs a new acknowledgement.
+    s.frame_stats.zone_application().request(
+        id,
+        &nexus_pipeline::zone_application::zone_revision(&cam.zones),
+        cam.ingest.enabled,
+    );
+    // SPEC-077 — and its parking tuple, which a policy-only save changes.
+    s.frame_stats.parking_application().request(
+        id,
+        &nexus_pipeline::zone_application::parking_revision(cam),
+        cam.ingest.enabled,
+    );
+    drop(saving);
     // Fire-and-forget: the engine's `config.changed` reconciler
     // listens for this and hot-starts a supervisor + pre-roll
     // ingester for the new (or modified) camera. `action` lets the
@@ -1648,7 +1937,7 @@ async fn upsert_camera(
             &serde_json::json!({ "kind": "camera", "action": "upsert", "camera_id": id }),
         )
         .await;
-    Ok(Json(cam))
+    Ok(())
 }
 
 /// `POST /cameras` — create a new camera with a server-assigned
@@ -1703,6 +1992,8 @@ async fn create_camera(
             }
         }
     }
+    // SPEC-088 — as `upsert_camera`.
+    let saving = s.frame_stats.zone_application().saves().write().await;
     let tx_res: Result<(), nexus_store::StoreError> = async {
         let mut tx = s.store.begin_tx().await?;
         s.store.create_camera_tx(&mut tx, &mut cam).await?;
@@ -1746,6 +2037,18 @@ async fn create_camera(
         .await;
         return Err(e.into());
     }
+    // SPEC-088 — as `upsert_camera`.
+    s.frame_stats.zone_application().request(
+        cam.id,
+        &nexus_pipeline::zone_application::zone_revision(&cam.zones),
+        cam.ingest.enabled,
+    );
+    s.frame_stats.parking_application().request(
+        cam.id,
+        &nexus_pipeline::zone_application::parking_revision(&cam),
+        cam.ingest.enabled,
+    );
+    drop(saving);
     let _ = s
         .bus
         .publish(
@@ -1775,6 +2078,9 @@ async fn delete_camera(
         .and_then(|(all, _)| all.into_iter().find(|c| c.id == id));
     let before_str = before.as_ref().and_then(camera_audit_json);
     let resource_id = id.to_string();
+    // SPEC-088 — as `upsert_camera`: a re-create cannot commit before the
+    // registry forgot this camera.
+    let saving = s.frame_stats.zone_application().saves().write().await;
     // M6 Phase 4 Step 4.1 (tx-merge) — see upsert_camera.
     let tx_res: Result<(), nexus_store::StoreError> = async {
         let mut tx = s.store.begin_tx().await?;
@@ -1814,6 +2120,10 @@ async fn delete_camera(
     }
     // The delete cascaded its speaker assignment; its stop would now 404.
     s.talkdown.stop_where(|_, camera, _| camera == Some(id));
+    // SPEC-088 — a deleted camera has no zone application left to report.
+    s.frame_stats.zone_application().remove(id);
+    s.frame_stats.parking_application().remove(id);
+    drop(saving);
     // Same channel as upsert — the reconciler diffs the live set
     // against the DB and stops the supervisor for any removed id.
     let _ = s
@@ -2908,18 +3218,174 @@ struct CameraFrameStatsView {
     /// right now (substream vs. mainstream fallback) and at what geometry
     /// / rate. `null` if this camera has no supervisor spawned yet.
     analysis_stream: Option<nexus_pipeline::AnalysisStreamStatus>,
+    /// SPEC-088 — the zone revision and enabled flag saved now against what
+    /// the camera's supervisor generations acknowledged. Absent only for a
+    /// camera that is not saved, which a reader takes as "not reported",
+    /// never as applied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    zones_runtime: Option<ZonesReceipt>,
+    /// SPEC-077 — the same receipt for the camera's parking tuple (zones,
+    /// `parking_lot_mode` and `parking_policy_v2`), from its own registry, so
+    /// a policy-only save is told apart from the unchanged zones. Absent
+    /// exactly when `zones_runtime` is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parking_runtime: Option<ZonesReceipt>,
+    /// SPEC-089 — the recording policy the camera's supervisor runs. Present
+    /// whenever one runs it: legacy (an unsupported tracker included) names
+    /// only its mode, generation, applied revision and clip, with no
+    /// diagnostics. Absent only when no supervisor runs the camera, which a
+    /// reader never takes as legacy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recording_activity: Option<RecordingActivityView>,
 }
 
+/// SPEC-089 — the supervisor's runtime snapshot plus what only the recorder knows.
+#[derive(serde::Serialize)]
+struct RecordingActivityView {
+    #[serde(flatten)]
+    runtime: nexus_pipeline::recording_diagnostics::RecordingActivityRuntime,
+    /// Bytes of legacy's open clip so far; `null` when none is open or the
+    /// recorder cannot tell.
+    active_clip_bytes: Option<u64>,
+    /// The recorder's current motion-recording failure for this camera.
+    recorder_error: Option<String>,
+}
+
+async fn recording_activity(
+    s: &ApiState,
+    id: CameraId,
+    now: std::time::Instant,
+) -> Option<RecordingActivityView> {
+    let runtime = s.frame_stats.recording_activity().snapshot(id, now)?;
+    let active_clip_bytes = match runtime.active_clip_id {
+        Some(clip_id) => {
+            s.recorder
+                .inflight_size_bytes(nexus_pipeline::ClipHandle {
+                    clip_id,
+                    camera_id: id,
+                })
+                .await
+        }
+        None => None,
+    };
+    let recorder_error = s
+        .recorder
+        .recording_degradations()
+        .into_iter()
+        .find(|d| {
+            d.camera_id == id && d.kind == nexus_pipeline::recording_health::RecordingKind::Motion
+        })
+        .map(|d| d.reason);
+    Some(RecordingActivityView {
+        runtime,
+        active_clip_bytes,
+        recorder_error,
+    })
+}
+
+/// SPEC-088 — a camera's `zones_runtime`: its receipt, or `read_error` with
+/// every other key but the schema version `null` when its saved zones could
+/// not be read (the store failed, or this build cannot read its row). A
+/// reader takes that for a failed read, neither applied nor an engine that
+/// does not report zone application, and keeps reading.
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum ZonesReceipt {
+    Read(nexus_pipeline::zone_application::ZonesRuntime),
+    ReadError {
+        schema_version: u32,
+        desired_revision: (),
+        applied_revision: (),
+        generation: (),
+        applied_generation: (),
+        state: &'static str,
+        applied_at: (),
+        error_code: (),
+    },
+}
+
+const ZONES_READ_ERROR: ZonesReceipt = ZonesReceipt::ReadError {
+    schema_version: 1,
+    desired_revision: (),
+    applied_revision: (),
+    generation: (),
+    applied_generation: (),
+    state: "read_error",
+    applied_at: (),
+    error_code: (),
+};
+
+/// A camera's (`zones_runtime`, `parking_runtime`).
+type Receipts = (ZonesReceipt, ZonesReceipt);
+
+const RECEIPTS_READ_ERROR: Receipts = (ZONES_READ_ERROR, ZONES_READ_ERROR);
+
+/// SPEC-088 — each saved camera's zone application status, its desired
+/// revision hashed from the zones in the store now and its enabled flag read
+/// with them, so a read straight after a save already reports the saved
+/// zones, never the running ones as applied. SPEC-077 — beside it, the same
+/// for its parking tuple, read from the same row. `None` when the saved
+/// cameras could not be read: then no camera's status is known, and each
+/// reads [`RECEIPTS_READ_ERROR`].
+async fn zones_runtime(
+    s: &ApiState,
+    now: std::time::Instant,
+) -> Option<std::collections::HashMap<CameraId, Receipts>> {
+    let registry = s.frame_stats.zone_application();
+    let parking = s.frame_stats.parking_application();
+    // No save commits between this read and the requests it makes.
+    let _reading = registry.saves().read().await;
+    let (cameras, unreadable) = match s.store.list_readable_cameras().await {
+        Ok(read) => read,
+        Err(e) => {
+            tracing::warn!(error = %e, "camera stats: saved zones unreadable; zone application reported as a read error");
+            return None;
+        }
+    };
+    let receipts = cameras.iter().map(|cam| {
+        let desired = nexus_pipeline::zone_application::zone_revision(&cam.zones);
+        let receipt = registry.snapshot(cam.id, &desired, cam.ingest.enabled, now);
+        let desired = nexus_pipeline::zone_application::parking_revision(cam);
+        let parking = parking.snapshot(cam.id, &desired, cam.ingest.enabled, now);
+        (
+            cam.id,
+            (ZonesReceipt::Read(receipt), ZonesReceipt::Read(parking)),
+        )
+    });
+    Some(
+        receipts
+            .chain(unreadable.into_iter().map(|id| (id, RECEIPTS_READ_ERROR)))
+            .collect(),
+    )
+}
+
+/// 404 only when there is nothing to report: no frame since the supervisor
+/// last (re)started, and no saved camera to report zone application for (a
+/// failed read of the saved cameras cannot tell, so it reports that). A
+/// restarting camera reads as no frame yet, with its zone status, rather than
+/// as missing.
 async fn get_camera_stats(
     State(s): State<ApiState>,
     Path(id): Path<CameraId>,
 ) -> Result<Json<CameraFrameStatsView>, ApiError> {
-    let snap = s
-        .frame_stats
-        .snapshot(id)
-        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no stats for camera".into()))?;
     let now = std::time::Instant::now();
-    Ok(Json(build_camera_stats_view(&s, id, &snap, now)))
+    let zones = zones_runtime(&s, now)
+        .await
+        .map_or(Some(RECEIPTS_READ_ERROR), |mut zones| zones.remove(&id));
+    let snap = match (s.frame_stats.snapshot(id), &zones) {
+        (Some(snap), _) => snap,
+        (None, Some(_)) => nexus_pipeline::CameraFrameStats::default(),
+        (None, None) => {
+            return Err(ApiError(
+                StatusCode::NOT_FOUND,
+                "no stats for camera".into(),
+            ))
+        }
+    };
+    let activity = recording_activity(&s, id, now).await;
+    Ok(Json(build_camera_stats_view(
+        &s, id, &snap, now, zones, activity,
+    )))
 }
 
 /// Shared by `GET /v1/cameras/:id/stats` and the batch
@@ -2930,7 +3396,10 @@ fn build_camera_stats_view(
     id: CameraId,
     snap: &nexus_pipeline::CameraFrameStats,
     now: std::time::Instant,
+    receipts: Option<Receipts>,
+    recording_activity: Option<RecordingActivityView>,
 ) -> CameraFrameStatsView {
+    let (zones_runtime, parking_runtime) = receipts.unzip();
     // Absent (camera has no RGB tap, or none of its frames have reached the
     // loop guard yet) reads as all-zero rather than 404 — the caller asked
     // for stats, and "no decode health recorded" is a zero, not an error.
@@ -2978,23 +3447,35 @@ fn build_camera_stats_view(
         decode_summary: summary,
         decode_ceiling_fps,
         analysis_stream: analysis,
+        zones_runtime,
+        parking_runtime,
+        recording_activity,
     }
 }
 
 /// SPEC-069 Phase 1 (P2) — batch counterpart to `GET /v1/cameras/:id/stats`.
-/// Returns every camera the frame-stats registry has ever seen a frame
-/// from, in the same shape, so a fleet-wide decode-capacity dashboard
-/// doesn't have to make one request per camera.
+/// Returns every camera the single read answers for, in the same shape, so a
+/// fleet-wide decode-capacity dashboard doesn't have to make one request per
+/// camera.
 async fn get_all_camera_stats(
     State(s): State<ApiState>,
 ) -> Result<Json<Vec<CameraFrameStatsView>>, ApiError> {
     let now = std::time::Instant::now();
-    let views = s
-        .frame_stats
-        .snapshot_all()
-        .into_iter()
-        .map(|(id, snap)| build_camera_stats_view(&s, id, &snap, now))
-        .collect();
+    let mut zones = zones_runtime(&s, now).await;
+    let mut stats = s.frame_stats.snapshot_all();
+    for id in zones.iter().flat_map(|zones| zones.keys()) {
+        stats.entry(*id).or_default();
+    }
+    let mut views = Vec::with_capacity(stats.len());
+    for (id, snap) in stats {
+        let receipt = zones
+            .as_mut()
+            .map_or(Some(RECEIPTS_READ_ERROR), |zones| zones.remove(&id));
+        let activity = recording_activity(&s, id, now).await;
+        views.push(build_camera_stats_view(
+            &s, id, &snap, now, receipt, activity,
+        ));
+    }
     Ok(Json(views))
 }
 
@@ -3523,6 +4004,10 @@ struct StorageResponse {
     /// which USB volumes are attached and whether the recorder
     /// will route new clips to one of them.
     usb: UsbSection,
+    /// SPEC-090 — versioned recording generation / upload-queue /
+    /// delivery snapshot (`schema_version` 1). `null` when it could not
+    /// be read, never zero-filled. Payload bytes, not network usage.
+    recording_delivery: Option<nexus_store::RecordingDeliverySnapshot>,
 }
 
 #[derive(serde::Serialize)]
@@ -3730,12 +4215,31 @@ async fn get_storage(State(s): State<ApiState>) -> Result<Json<StorageResponse>,
         preferred_active,
     };
 
+    // The floor decides the before-enrollment partition, so an unreadable
+    // enrollment yields no snapshot rather than a misclassified one.
+    let recording_delivery = match s.store.get_cloud_enrollment().await {
+        Ok(enrollment) => s
+            .store
+            .recording_delivery_stats(
+                chrono::Utc::now,
+                crate::cold_replicator::upload_floor(enrollment.as_ref()),
+            )
+            .await
+            .inspect_err(|e| tracing::warn!(error = %e, "storage: recording_delivery_stats failed"))
+            .ok(),
+        Err(e) => {
+            tracing::warn!(error = %e, "storage: get_cloud_enrollment failed; no recording_delivery");
+            None
+        }
+    };
+
     Ok(Json(StorageResponse {
         hot,
         cold,
         backends,
         cold_only_count: stats.cold_only_count,
         usb,
+        recording_delivery,
     }))
 }
 
@@ -6562,6 +7066,399 @@ mod tests {
         let _ = to_bytes(res.into_body(), usize::MAX).await;
     }
 
+    /// SPEC-090 — a Media1 camera with a 2592x1520/4096 kbps main encoder
+    /// (`VE_main`, profile `Profile_1`) and a 1280x720/2048 kbps sub encoder
+    /// (`VE_sub`) shared by `Profile_2` and `Profile_3`. Options differ per
+    /// configuration token (no token: a generic 8192 kbps cap). Records
+    /// every SOAP body; `reject_set` faults `SetVideoEncoderConfiguration`.
+    async fn serve_encoder_stub(
+        reject_set: bool,
+    ) -> (SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
+        use axum::response::IntoResponse;
+        fn soap(inner: &str) -> String {
+            format!(
+                r#"<?xml version="1.0"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:trt="http://www.onvif.org/ver10/media/wsdl" xmlns:tt="http://www.onvif.org/ver10/schema"><s:Body>{inner}</s:Body></s:Envelope>"#
+            )
+        }
+        fn options(res: &[(u32, u32)], bitrate_max: u32) -> String {
+            let res: String = res
+                .iter()
+                .map(|(w, h)| format!("<tt:ResolutionsAvailable><tt:Width>{w}</tt:Width><tt:Height>{h}</tt:Height></tt:ResolutionsAvailable>"))
+                .collect();
+            soap(&format!(
+                "<trt:GetVideoEncoderConfigurationOptionsResponse><trt:Options><tt:H264>{res}<tt:GovLengthRange><tt:Min>1</tt:Min><tt:Max>200</tt:Max></tt:GovLengthRange><tt:FrameRateRange><tt:Min>1</tt:Min><tt:Max>25</tt:Max></tt:FrameRateRange></tt:H264><tt:Extension><tt:H264><tt:BitrateRange><tt:Min>32</tt:Min><tt:Max>{bitrate_max}</tt:Max></tt:BitrateRange></tt:H264></tt:Extension></trt:Options></trt:GetVideoEncoderConfigurationOptionsResponse>"
+            ))
+        }
+        fn config(token: &str, w: u32, h: u32, fps: u32, kbps: u32, gov: u32) -> String {
+            format!(
+                "<trt:Configurations token=\"{token}\"><tt:Name>{token}</tt:Name><tt:UseCount>1</tt:UseCount><tt:Encoding>H264</tt:Encoding><tt:Resolution><tt:Width>{w}</tt:Width><tt:Height>{h}</tt:Height></tt:Resolution><tt:Quality>5</tt:Quality><tt:RateControl><tt:FrameRateLimit>{fps}</tt:FrameRateLimit><tt:EncodingInterval>1</tt:EncodingInterval><tt:BitrateLimit>{kbps}</tt:BitrateLimit></tt:RateControl><tt:H264><tt:GovLength>{gov}</tt:GovLength><tt:H264Profile>Main</tt:H264Profile></tt:H264></trt:Configurations>"
+            )
+        }
+        const PROFILES: [(&str, &str, u32); 3] = [
+            ("Profile_1", "VE_main", 101),
+            ("Profile_2", "VE_sub", 102),
+            ("Profile_3", "VE_sub", 103),
+        ];
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let stub = move |body: String| {
+            log.lock().unwrap().push(body.clone());
+            async move {
+                if body.contains("GetVideoEncoderConfigurationOptions") {
+                    let xml = if body.contains("ConfigurationToken>VE_sub<") {
+                        options(&[(1280, 720), (640, 360)], 4096)
+                    } else if body.contains("ConfigurationToken>VE_main<") {
+                        options(&[(2592, 1520), (1920, 1080)], 16384)
+                    } else {
+                        options(&[(2592, 1520), (1280, 720)], 8192)
+                    };
+                    return (StatusCode::OK, xml).into_response();
+                }
+                if body.contains("GetVideoEncoderConfigurations") {
+                    let xml = soap(&format!(
+                        "<trt:GetVideoEncoderConfigurationsResponse>{}{}</trt:GetVideoEncoderConfigurationsResponse>",
+                        config("VE_main", 2592, 1520, 20, 4096, 40),
+                        config("VE_sub", 1280, 720, 15, 2048, 30),
+                    ));
+                    return (StatusCode::OK, xml).into_response();
+                }
+                if body.contains("GetProfiles") {
+                    let profiles: String = PROFILES
+                        .iter()
+                        .map(|(p, ve, _)| format!("<trt:Profiles token=\"{p}\"><tt:Name>{p}</tt:Name><tt:VideoEncoderConfiguration token=\"{ve}\"><tt:Encoding>H264</tt:Encoding></tt:VideoEncoderConfiguration></trt:Profiles>"))
+                        .collect();
+                    let xml = soap(&format!(
+                        "<trt:GetProfilesResponse>{profiles}</trt:GetProfilesResponse>"
+                    ));
+                    return (StatusCode::OK, xml).into_response();
+                }
+                if let Some((_, _, ch)) = PROFILES
+                    .iter()
+                    .find(|(p, _, _)| body.contains(&format!("ProfileToken>{p}<")))
+                {
+                    let xml = soap(&format!(
+                        "<trt:GetStreamUriResponse><trt:MediaUri><tt:Uri>rtsp://192.168.1.64:554/Streaming/Channels/{ch}</tt:Uri></trt:MediaUri></trt:GetStreamUriResponse>"
+                    ));
+                    return (StatusCode::OK, xml).into_response();
+                }
+                if body.contains("SetVideoEncoderConfiguration") && !reject_set {
+                    let xml = soap("<trt:SetVideoEncoderConfigurationResponse/>");
+                    return (StatusCode::OK, xml).into_response();
+                }
+                (StatusCode::INTERNAL_SERVER_ERROR, "rejected").into_response()
+            }
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().fallback(stub);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app.into_make_service()).await;
+        });
+        (addr, seen)
+    }
+
+    /// A camera whose stored recording URL (credentials, implicit port)
+    /// is `VE_sub`'s `Profile_2` stream on the [`serve_encoder_stub`].
+    async fn seed_encoder_camera(store: &Store, id: i64, onvif: SocketAddr) {
+        let cam = nexus_config::CameraConfig {
+            id,
+            name: format!("cam-{id}"),
+            ingest: nexus_config::CameraIngest {
+                url: "rtsp://admin:secret@192.168.1.64/Streaming/Channels/102"
+                    .parse()
+                    .unwrap(),
+                analysis_url: Some(
+                    "rtsp://admin:secret@192.168.1.64/Streaming/Channels/103"
+                        .parse()
+                        .unwrap(),
+                ),
+                enabled: true,
+                max_fps: 0,
+                codec: None,
+            },
+            detector: nexus_config::CameraDetector::default(),
+            behavior: nexus_config::CameraBehavior::default(),
+            onvif: nexus_config::CameraOnvif {
+                endpoint: Some(format!("http://{onvif}/onvif/device_service")),
+                username: Some("admin".into()),
+                password: Some("secret".into()),
+            },
+            talk_down: Default::default(),
+            zones: vec![],
+        };
+        store.upsert_camera(&cam).await.unwrap();
+    }
+
+    async fn encoder_call(
+        app: &axum::Router,
+        token: &str,
+        method: Method,
+        uri: &str,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, String) {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {token}"));
+        let mut req = match body {
+            Some(b) => {
+                builder = builder.header("content-type", "application/json");
+                builder.body(Body::from(b.to_string())).unwrap()
+            }
+            None => builder.body(Body::empty()).unwrap(),
+        };
+        req.extensions_mut().insert(ConnectInfo(loopback_peer()));
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// SPEC-090 D-6 — the encoder GET says which configuration feeds the
+    /// recording stream (not the analysis substream), lists every profile
+    /// sharing it, and carries no stream URI or credential.
+    #[tokio::test]
+    async fn encoder_get_reports_which_configuration_feeds_recording() {
+        const SECRET: &[u8] = b"encoder-bindings-secret";
+        let (onvif, _seen) = serve_encoder_stub(false).await;
+        let (app, store, _dir) = build_test_router(Some(SECRET)).await;
+        seed_encoder_camera(&store, 31, onvif).await;
+        let token = sign_admin_jwt(SECRET);
+        let (status, body) = encoder_call(
+            &app,
+            &token,
+            Method::GET,
+            "/api/v1/admin/cameras/31/encoder",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            v["bindings"],
+            serde_json::json!([
+                { "configuration_token": "VE_main", "profile_tokens": ["Profile_1"], "used_for_recording": false },
+                { "configuration_token": "VE_sub", "profile_tokens": ["Profile_2", "Profile_3"], "used_for_recording": true },
+            ]),
+            "{v}"
+        );
+        assert_eq!(v["bindings_reason"], serde_json::Value::Null, "{v}");
+        assert_eq!(v["configs"].as_array().map(Vec::len), Some(2), "{v}");
+        // Default (no token) options stay today's generic read.
+        assert_eq!(v["options"]["bitrate_range"]["max"], 8192, "{v}");
+        assert!(
+            !body.contains("rtsp"),
+            "no stream URI leaves the edge: {body}"
+        );
+        assert!(
+            !body.contains("secret"),
+            "no credential leaves the edge: {body}"
+        );
+    }
+
+    /// `?configuration_token=` selects whose options come back; a token
+    /// the camera does not list is a `400`, not a silent fallback.
+    #[tokio::test]
+    async fn encoder_get_returns_options_for_the_selected_configuration() {
+        const SECRET: &[u8] = b"encoder-options-secret";
+        let (onvif, _seen) = serve_encoder_stub(false).await;
+        let (app, store, _dir) = build_test_router(Some(SECRET)).await;
+        seed_encoder_camera(&store, 32, onvif).await;
+        let token = sign_admin_jwt(SECRET);
+        let (status, body) = encoder_call(
+            &app,
+            &token,
+            Method::GET,
+            "/api/v1/admin/cameras/32/encoder?configuration_token=VE_sub",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["options"]["bitrate_range"]["max"], 4096, "{v}");
+        assert_eq!(
+            v["options"]["resolutions"],
+            serde_json::json!([[1280, 720], [640, 360]]),
+            "{v}"
+        );
+        let (status, body) = encoder_call(
+            &app,
+            &token,
+            Method::GET,
+            "/api/v1/admin/cameras/32/encoder?configuration_token=VE_nope",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+
+    fn sub_config_json(bitrate: u32) -> serde_json::Value {
+        serde_json::json!({
+            "token": "VE_sub", "name": "VE_sub", "use_count": 1, "encoding": "H264",
+            "width": 1280, "height": 720, "quality": 5.0, "frame_rate_limit": 15,
+            "encoding_interval": 1, "bitrate_limit": bitrate, "gov_length": 30,
+            "profile": "Main"
+        })
+    }
+
+    fn set_bodies(seen: &std::sync::Mutex<Vec<String>>) -> Vec<String> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|b| b.contains("SetVideoEncoderConfiguration"))
+            .cloned()
+            .collect()
+    }
+
+    /// The PUT validates against the *selected* configuration before any
+    /// write: an unknown token, or a bitrate `VE_main`'s (and the generic)
+    /// options allow but `VE_sub`'s do not, is a `400` with no SOAP write.
+    #[tokio::test]
+    async fn encoder_put_rejects_unknown_token_and_out_of_range_values_without_writing() {
+        const SECRET: &[u8] = b"encoder-put-validate-secret";
+        let (onvif, seen) = serve_encoder_stub(false).await;
+        let (app, store, _dir) = build_test_router(Some(SECRET)).await;
+        seed_encoder_camera(&store, 33, onvif).await;
+        let token = sign_admin_jwt(SECRET);
+        let mut unknown = sub_config_json(1536);
+        unknown["token"] = "VE_nope".into();
+        for config in [unknown, sub_config_json(8000)] {
+            let (status, body) = encoder_call(
+                &app,
+                &token,
+                Method::PUT,
+                "/api/v1/admin/cameras/33/encoder",
+                Some(serde_json::json!({ "config": config, "force_persistence": true })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{config}: {body}");
+        }
+        assert!(
+            set_bodies(&seen).is_empty(),
+            "no write may reach the camera"
+        );
+    }
+
+    /// A valid PUT writes only the selected token, keeps the untouched
+    /// fields, forwards `force_persistence` as sent, and audits success.
+    #[tokio::test]
+    async fn encoder_put_writes_only_the_selected_configuration_with_explicit_persistence() {
+        const SECRET: &[u8] = b"encoder-put-write-secret";
+        let (onvif, seen) = serve_encoder_stub(false).await;
+        let (app, store, _dir) = build_test_router(Some(SECRET)).await;
+        seed_encoder_camera(&store, 34, onvif).await;
+        let token = sign_admin_jwt(SECRET);
+        let (status, body) = encoder_call(
+            &app,
+            &token,
+            Method::PUT,
+            "/api/v1/admin/cameras/34/encoder",
+            Some(serde_json::json!({ "config": sub_config_json(1536), "force_persistence": true })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        let sets = set_bodies(&seen);
+        assert_eq!(sets.len(), 1, "{sets:?}");
+        let set = &sets[0];
+        assert!(set.contains("token=\"VE_sub\""), "{set}");
+        assert!(!set.contains("VE_main"), "{set}");
+        assert!(
+            set.contains("<tt:BitrateLimit>1536</tt:BitrateLimit>"),
+            "{set}"
+        );
+        assert!(
+            set.contains("<tt:Width>1280</tt:Width><tt:Height>720</tt:Height>"),
+            "{set}"
+        );
+        assert!(
+            set.contains("<tt:FrameRateLimit>15</tt:FrameRateLimit>"),
+            "{set}"
+        );
+        assert!(set.contains("<tt:GovLength>30</tt:GovLength>"), "{set}");
+        assert!(set.contains("<tt:Encoding>H264</tt:Encoding>"), "{set}");
+        assert!(
+            set.contains("<trt:ForcePersistence>true</trt:ForcePersistence>"),
+            "{set}"
+        );
+        let rows = store
+            .list_audit_for_resource("camera", "34", 10)
+            .await
+            .unwrap();
+        let row = rows
+            .iter()
+            .find(|e| e.action == "camera.onvif.encoder.set")
+            .expect("expected a camera.onvif.encoder.set audit row");
+        assert!(matches!(
+            row.outcome,
+            nexus_store::audit::AuditOutcome::Success
+        ));
+    }
+
+    /// A camera that rejects the write surfaces as `502` and a Failure
+    /// audit row — never a false success.
+    #[tokio::test]
+    async fn encoder_put_reports_camera_rejection() {
+        const SECRET: &[u8] = b"encoder-put-reject-secret";
+        let (onvif, seen) = serve_encoder_stub(true).await;
+        let (app, store, _dir) = build_test_router(Some(SECRET)).await;
+        seed_encoder_camera(&store, 35, onvif).await;
+        let token = sign_admin_jwt(SECRET);
+        let (status, body) = encoder_call(
+            &app,
+            &token,
+            Method::PUT,
+            "/api/v1/admin/cameras/35/encoder",
+            Some(
+                serde_json::json!({ "config": sub_config_json(1536), "force_persistence": false }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert_eq!(set_bodies(&seen).len(), 1);
+        let rows = store
+            .list_audit_for_resource("camera", "35", 10)
+            .await
+            .unwrap();
+        let row = rows
+            .iter()
+            .find(|e| e.action == "camera.onvif.encoder.set")
+            .expect("expected a camera.onvif.encoder.set audit row");
+        assert!(matches!(
+            row.outcome,
+            nexus_store::audit::AuditOutcome::Failure
+        ));
+    }
+
+    /// The encoder surface stays admin-only: an operator's GET and PUT
+    /// are `403` before any camera call.
+    #[tokio::test]
+    async fn encoder_operator_rejected_before_any_camera_call() {
+        const SECRET: &[u8] = b"encoder-operator-secret";
+        let (onvif, seen) = serve_encoder_stub(false).await;
+        let (app, store, _dir) = build_test_router(Some(SECRET)).await;
+        seed_encoder_camera(&store, 36, onvif).await;
+        let token = sign_role_jwt(SECRET, "operator");
+        let (status, _) = encoder_call(
+            &app,
+            &token,
+            Method::GET,
+            "/api/v1/admin/cameras/36/encoder?configuration_token=VE_sub",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = encoder_call(
+            &app,
+            &token,
+            Method::PUT,
+            "/api/v1/admin/cameras/36/encoder",
+            Some(serde_json::json!({ "config": sub_config_json(1536), "force_persistence": true })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(seen.lock().unwrap().is_empty(), "no SOAP call before RBAC");
+    }
+
     /// `/speakers` is operator-readable (talk-down is an operator
     /// action, like PTZ) and returns the stored talk-down capability.
     /// With no ONVIF endpoint the live `GetAudioOutputs` probe is
@@ -7008,6 +7905,146 @@ mod tests {
         assert!(matches!(
             row.outcome,
             nexus_store::audit::AuditOutcome::Failure
+        ));
+    }
+
+    /// SPEC-088 — a camera edit (new ONVIF credentials and endpoint path)
+    /// that lands after the dangerous write first loads the camera but
+    /// before its lockstep persist is kept, host-rewritten, by that
+    /// persist; the re-probe must then use the persisted camera, not the
+    /// stale first load. The stub makes that edit while answering
+    /// `SetNetworkInterfaces`, and answers the `GetSystemDateAndTime`
+    /// re-probe only at the new path with a WS-Security digest of the new
+    /// credentials — a probe built from the first load gets `401`s, `502`.
+    #[tokio::test]
+    async fn network_dangerous_write_reprobes_with_the_persisted_camera() {
+        use axum::extract::State;
+        use axum::response::IntoResponse;
+        use base64::Engine as _;
+
+        fn between<'a>(s: &'a str, open: &str, close: &str) -> &'a str {
+            s.split_once(open)
+                .and_then(|(_, rest)| rest.split_once(close))
+                .map_or("", |(v, _)| v)
+        }
+
+        async fn onvif_stub(
+            State((store, edited)): State<(Arc<Store>, nexus_config::CameraConfig)>,
+            uri: axum::http::Uri,
+            body: String,
+        ) -> axum::response::Response {
+            if body.contains("SetNetworkInterfaces") {
+                store.upsert_camera(&edited).await.unwrap();
+                let soap = r#"<?xml version="1.0"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:tds="http://www.onvif.org/ver10/device/wsdl"><s:Body><tds:SetNetworkInterfacesResponse><tds:RebootNeeded>false</tds:RebootNeeded></tds:SetNetworkInterfacesResponse></s:Body></s:Envelope>"#;
+                return (StatusCode::OK, soap).into_response();
+            }
+            if body.contains("GetSystemDateAndTime") {
+                let nonce = base64::engine::general_purpose::STANDARD
+                    .decode(between(&body, "Base64Binary\">", "</wsse:Nonce>"))
+                    .unwrap_or_default();
+                let created = between(&body, "<wsu:Created>", "</wsu:Created>");
+                let digest = crate::discovery::onvif_soap::compute_password_digest(
+                    &nonce,
+                    created,
+                    edited.onvif.password.as_deref().unwrap(),
+                );
+                let accepted = uri.path() == "/onvif/v2/device_service"
+                    && between(&body, "<wsse:Username>", "</wsse:Username>") == "admin2"
+                    && between(&body, "PasswordDigest\">", "</wsse:Password>") == digest;
+                if !accepted {
+                    return (StatusCode::UNAUTHORIZED, "stale path or credentials").into_response();
+                }
+            }
+            (StatusCode::OK, "<ok/>").into_response()
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        const SECRET: &[u8] = b"network-reprobe-persisted-secret";
+        let (app, store, _dir) = build_test_router(Some(SECRET)).await;
+        let cam = nexus_config::CameraConfig {
+            id: 22,
+            name: "cam-22".into(),
+            ingest: nexus_config::CameraIngest {
+                url: "rtsp://192.168.50.50:554/stream".parse().unwrap(),
+                analysis_url: None,
+                enabled: true,
+                max_fps: 0,
+                codec: None,
+            },
+            detector: nexus_config::CameraDetector::default(),
+            behavior: nexus_config::CameraBehavior::default(),
+            onvif: nexus_config::CameraOnvif {
+                endpoint: Some(format!("http://{addr}/onvif/device_service")),
+                username: Some("admin".into()),
+                password: Some(uuid::Uuid::now_v7().to_string()),
+            },
+            talk_down: Default::default(),
+            zones: vec![],
+        };
+        store.upsert_camera(&cam).await.unwrap();
+        let mut edited = cam.clone();
+        edited.onvif = nexus_config::CameraOnvif {
+            endpoint: Some(format!("http://{addr}/onvif/v2/device_service")),
+            username: Some("admin2".into()),
+            password: Some(uuid::Uuid::now_v7().to_string()),
+        };
+        let stub = axum::Router::new()
+            .fallback(onvif_stub)
+            .with_state((store.clone(), edited));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, stub.into_make_service()).await;
+        });
+
+        let token = sign_admin_jwt(SECRET);
+        let mut req = Request::builder()
+            .method(Method::PUT)
+            .uri("/api/v1/admin/cameras/22/network/interface")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::from(
+                serde_json::json!({
+                    "interface": { "token": "eth0", "dhcp": false, "address": "192.168.50.77", "prefix_length": 24 },
+                    "new_endpoint_host": "127.0.0.1"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(loopback_peer()));
+        let res = app.oneshot(req).await.unwrap();
+        let status = res.status();
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(status, StatusCode::OK, "body: {body:?}");
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["reachable"], true);
+
+        // The persist kept the concurrent edit and still rewrote the host.
+        let after = store
+            .list_cameras()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == 22)
+            .unwrap();
+        assert_eq!(after.ingest.url.host_str(), Some("127.0.0.1"));
+        assert_eq!(
+            after.onvif.endpoint.as_deref(),
+            Some(format!("http://{addr}/onvif/v2/device_service").as_str())
+        );
+        assert_eq!(after.onvif.username.as_deref(), Some("admin2"));
+
+        let rows = store
+            .list_audit_for_resource("camera", "22", 10)
+            .await
+            .unwrap();
+        let row = rows
+            .iter()
+            .find(|e| e.action == "camera.onvif.network.interface")
+            .expect("expected a camera.onvif.network.interface audit row");
+        assert!(matches!(
+            row.outcome,
+            nexus_store::audit::AuditOutcome::Success
         ));
     }
 
@@ -7511,6 +8548,497 @@ mod tests {
         );
     }
 
+    /// `GET /api/v1/admin/cameras/{id}/config-snapshot`: status and body.
+    async fn get_config_snapshot(
+        app: &axum::Router,
+        id: &str,
+        bearer: Option<&str>,
+        peer: SocketAddr,
+    ) -> (StatusCode, String) {
+        let mut req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("/api/v1/admin/cameras/{id}/config-snapshot"));
+        if let Some(token) = bearer {
+            req = req.header("authorization", format!("Bearer {token}"));
+        }
+        let mut req = req.body(Body::empty()).unwrap();
+        req.extensions_mut().insert(ConnectInfo(peer));
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// An admitted snapshot read, parsed.
+    async fn read_config_snapshot(app: &axum::Router, id: &str, token: &str) -> serde_json::Value {
+        let (status, body) = get_config_snapshot(app, id, Some(token), loopback_peer()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        serde_json::from_str(&body).unwrap()
+    }
+
+    /// The snapshot's zones, decoded as the console would read them.
+    fn snapshot_zones(snap: &serde_json::Value) -> Vec<nexus_config::ZoneConfig> {
+        serde_json::from_value(snap["settings"]["zones"].clone()).unwrap()
+    }
+
+    /// SPEC-077 — what the snapshot's `settings.parking` must hold for
+    /// `camera`: its mode and its whole policy, `null` when it has none.
+    fn snapshot_parking(camera: &nexus_config::CameraConfig) -> serde_json::Value {
+        serde_json::json!({
+            "parking_lot_mode": camera.behavior.parking_lot_mode,
+            "parking_policy_v2": camera.behavior.parking_policy_v2,
+        })
+    }
+
+    /// SPEC-077 — `camera` with parking-lot mode, a v2 policy and a parking
+    /// zone added to its zones.
+    fn snapshot_parked(mut camera: nexus_config::CameraConfig) -> nexus_config::CameraConfig {
+        camera.behavior.parking_lot_mode = true;
+        camera.behavior.parking_policy_v2 = Some(nexus_config::ParkingPolicyV2 {
+            dwell_secs: 10.0,
+            max_speed_box_diagonals_per_sec: 0.05,
+            max_displacement_box_diagonals: 0.10,
+            max_observation_gap_secs: 3.0,
+        });
+        camera.zones.push(nexus_config::ZoneConfig {
+            kind: nexus_config::ZoneKind::Parking,
+            min_bbox_area_px_override: None,
+            ..snapshot_zone("stalls", 0.3)
+        });
+        camera
+    }
+
+    fn snapshot_zone(id: &str, x: f32) -> nexus_config::ZoneConfig {
+        nexus_config::ZoneConfig {
+            id: id.into(),
+            name: format!("zone {id}"),
+            polygon: vec![(x, 0.1), (0.9, 0.1), (0.5, 0.9)],
+            kind: nexus_config::ZoneKind::Exclusion,
+            min_bbox_area_px_override: Some(64),
+        }
+    }
+
+    /// Every value any span or event records while installed, at every level.
+    struct CapturedLogs(Arc<std::sync::Mutex<String>>);
+
+    impl CapturedLogs {
+        fn push(&self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            let mut logs = self.0.lock().unwrap();
+            logs.push_str(&format!("{}={value:?}\n", field.name()));
+        }
+    }
+
+    impl tracing::Subscriber for CapturedLogs {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, attrs: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            attrs.record(&mut |f: &tracing::field::Field, v: &dyn std::fmt::Debug| self.push(f, v));
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, values: &tracing::span::Record<'_>) {
+            values
+                .record(&mut |f: &tracing::field::Field, v: &dyn std::fmt::Debug| self.push(f, v));
+        }
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            event.record(&mut |f: &tracing::field::Field, v: &dyn std::fmt::Debug| self.push(f, v));
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// SPEC-088 — the config snapshot is the camera's zones and their
+    /// revision, and nothing else the stored camera holds: no stream URL, no
+    /// ONVIF or talk-down field, no name, no credential, in the body or in
+    /// what the request logs. The legacy list still returns them all
+    /// (BUG-311 stays open); this view does not claim to fix it. SPEC-077 —
+    /// with the parking mode and v2 policy and their revision beside them,
+    /// and still nothing else.
+    #[tokio::test]
+    async fn camera_config_snapshot_is_the_zones_and_never_a_credential() {
+        use nexus_pipeline::zone_application::{parking_revision, zone_revision};
+        const ADMIN_SECRET: &[u8] = b"camera-config-snapshot-sentinel-secret";
+        const SENTINELS: [&str; 14] = [
+            "name-sentinel-n0",
+            "main-user-s1",
+            "main-pass-s2",
+            "main-host-s3",
+            "ana-user-s4",
+            "ana-pass-s5",
+            "ana-host-s6",
+            "onvif-host-s7",
+            "onvif-user-s8",
+            "onvif-pass-s9",
+            "talk-codec-s10",
+            "talk-user-s11",
+            "talk-pass-s12",
+            "talk-host-s13",
+        ];
+        let (app, store, _dir) = build_test_router(Some(ADMIN_SECRET)).await;
+        store_default_camera(&store, true).await;
+        let mut camera = store.list_cameras().await.unwrap()[0].clone();
+        camera.name = "name-sentinel-n0".into();
+        camera.ingest.url = "rtsp://main-user-s1:main-pass-s2@main-host-s3.test/main"
+            .parse()
+            .unwrap();
+        camera.ingest.analysis_url = Some(
+            "rtsp://ana-user-s4:ana-pass-s5@ana-host-s6.test/sub"
+                .parse()
+                .unwrap(),
+        );
+        camera.onvif.endpoint = Some("http://onvif-host-s7.test/onvif/device_service".into());
+        camera.onvif.username = Some("onvif-user-s8".into());
+        camera.onvif.password = Some("onvif-pass-s9".into());
+        camera.talk_down.speaker_present = true;
+        camera.talk_down.backchannel_codec = Some("talk-codec-s10".into());
+        camera.talk_down.backchannel_url =
+            Some("rtsp://talk-user-s11:talk-pass-s12@talk-host-s13.test/back".into());
+        camera.zones = vec![snapshot_zone("door", 0.1), snapshot_zone("drive", 0.2)];
+        let camera = snapshot_parked(camera);
+        store.upsert_camera(&camera).await.unwrap();
+        let token = sign_admin_jwt(ADMIN_SECRET);
+        let (status, legacy) = {
+            let mut req = Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/admin/cameras")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(loopback_peer()));
+            let res = app.clone().oneshot(req).await.unwrap();
+            let status = res.status();
+            let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            (status, String::from_utf8_lossy(&bytes).into_owned())
+        };
+        assert_eq!(status, StatusCode::OK, "{legacy}");
+        for sentinel in SENTINELS {
+            assert!(
+                legacy.contains(sentinel),
+                "fixture: the legacy list returns the stored {sentinel} (BUG-311)"
+            );
+        }
+
+        let logs = Arc::new(std::sync::Mutex::new(String::new()));
+        let guard = tracing::subscriber::set_default(CapturedLogs(logs.clone()));
+        let (status, body) =
+            get_config_snapshot(&app, &camera.id.to_string(), Some(&token), loopback_peer()).await;
+        drop(guard);
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let logs = logs.lock().unwrap().clone();
+        assert!(
+            logs.contains("config-snapshot"),
+            "fixture: the capture saw the request: {logs}"
+        );
+        for sentinel in SENTINELS {
+            assert!(
+                !body.contains(sentinel),
+                "{sentinel} in the snapshot: {body}"
+            );
+            assert!(!logs.contains(sentinel), "{sentinel} in the logs: {logs}");
+        }
+
+        let snap: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let keys = |v: &serde_json::Value| {
+            let mut keys: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+            keys.sort();
+            keys
+        };
+        assert_eq!(
+            keys(&snap),
+            [
+                "camera_id",
+                "parking_revision",
+                "schema_version",
+                "settings",
+                "zones_revision"
+            ]
+        );
+        assert_eq!(keys(&snap["settings"]), ["parking", "zones"]);
+        assert_eq!(
+            keys(&snap["settings"]["parking"]),
+            ["parking_lot_mode", "parking_policy_v2"]
+        );
+        assert_eq!(snap["schema_version"], 1);
+        assert_eq!(snap["camera_id"], camera.id);
+        assert_eq!(snapshot_zones(&snap), camera.zones);
+        assert_eq!(snap["zones_revision"], zone_revision(&camera.zones));
+        assert_eq!(snap["settings"]["parking"], snapshot_parking(&camera));
+        assert_eq!(snap["parking_revision"], parking_revision(&camera));
+    }
+
+    /// SPEC-088 — one snapshot's zones and revision come from one stored
+    /// object: after each of A → B → A the read answers that write, and
+    /// reads racing a writer flipping A and B never pair one write's zones
+    /// with the other's revision. SPEC-077 — nor its parking projection and
+    /// revision: A has no v2, which reads as explicit absence, and B has one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn camera_config_snapshot_pairs_zones_with_their_revision_under_writes() {
+        use nexus_pipeline::zone_application::{parking_revision, zone_revision};
+        const ADMIN_SECRET: &[u8] = b"camera-config-snapshot-pairing-secret";
+        let (app, store, _dir) = build_test_router(Some(ADMIN_SECRET)).await;
+        store_default_camera(&store, true).await;
+        let mut a = store.list_cameras().await.unwrap()[0].clone();
+        a.zones = vec![snapshot_zone("a", 0.1)];
+        a.behavior.parking_lot_mode = false;
+        a.behavior.parking_policy_v2 = None;
+        let mut b = a.clone();
+        b.zones = vec![snapshot_zone("b", 0.3), snapshot_zone("c", 0.4)];
+        let b = snapshot_parked(b);
+        let (rev_a, rev_b) = (zone_revision(&a.zones), zone_revision(&b.zones));
+        assert_ne!(rev_a, rev_b);
+        assert_ne!(parking_revision(&a), parking_revision(&b));
+        let token = sign_admin_jwt(ADMIN_SECRET);
+        let id = a.id.to_string();
+
+        for (camera, rev) in [(&a, &rev_a), (&b, &rev_b), (&a, &rev_a)] {
+            store.upsert_camera(camera).await.unwrap();
+            let snap = read_config_snapshot(&app, &id, &token).await;
+            assert_eq!(snapshot_zones(&snap), camera.zones);
+            assert_eq!(snap["zones_revision"], **rev);
+            assert_eq!(snap["settings"]["parking"], snapshot_parking(camera));
+            assert_eq!(snap["parking_revision"], parking_revision(camera));
+        }
+        assert_eq!(
+            read_config_snapshot(&app, &id, &token).await["settings"]["parking"],
+            serde_json::json!({ "parking_lot_mode": false, "parking_policy_v2": null }),
+            "a camera with no v2 reports its absence explicitly"
+        );
+
+        let [a_tuple, b_tuple] =
+            [&a, &b].map(|c| (snapshot_parking(c), serde_json::json!(parking_revision(c))));
+        let writer = {
+            let store = store.clone();
+            tokio::spawn(async move {
+                for i in 0..40 {
+                    store
+                        .upsert_camera(if i % 2 == 0 { &b } else { &a })
+                        .await
+                        .unwrap();
+                }
+            })
+        };
+        for _ in 0..40 {
+            let snap = read_config_snapshot(&app, &id, &token).await;
+            let rev = snap["zones_revision"].as_str().unwrap();
+            assert_eq!(rev, zone_revision(&snapshot_zones(&snap)), "{snap}");
+            assert!(rev == rev_a || rev == rev_b, "{snap}");
+            let written = if rev == rev_a { &a_tuple } else { &b_tuple };
+            assert_eq!(
+                (&snap["settings"]["parking"], &snap["parking_revision"]),
+                (&written.0, &written.1),
+                "{snap}"
+            );
+        }
+        writer.await.unwrap();
+    }
+
+    /// SPEC-088 — the snapshot sits behind the admin gate the camera list
+    /// does, answers only for the camera it names, and a refusal carries no
+    /// camera config in place of the snapshot.
+    #[tokio::test]
+    async fn camera_config_snapshot_keeps_the_admin_gate_and_its_camera() {
+        const ADMIN_SECRET: &[u8] = b"camera-config-snapshot-gate-secret";
+        let (app, store, _dir) = build_test_router(Some(ADMIN_SECRET)).await;
+        store_default_camera(&store, true).await;
+        let mut camera = store.list_cameras().await.unwrap()[0].clone();
+        camera.zones = vec![snapshot_zone("gate", 0.1)];
+        store.upsert_camera(&camera).await.unwrap();
+        let id = camera.id.to_string();
+        let stranger = sign_admin_jwt(b"some-other-box-secret");
+        for (bearer, peer) in [
+            (None, remote_peer()),
+            (None, loopback_peer()),
+            (Some(stranger.as_str()), loopback_peer()),
+        ] {
+            let (status, body) = get_config_snapshot(&app, &id, bearer, peer).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+            assert!(!body.contains("gate") && !body.contains("rtsp"), "{body}");
+        }
+
+        let token = sign_admin_jwt(ADMIN_SECRET);
+        let other = (camera.id + 1000).to_string();
+        let (status, body) = get_config_snapshot(&app, &other, Some(&token), loopback_peer()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert!(!body.contains("gate") && !body.contains("rtsp"), "{body}");
+        assert_eq!(
+            read_config_snapshot(&app, &id, &token).await["camera_id"],
+            camera.id
+        );
+    }
+
+    /// SPEC-088 — a row this build cannot decode answers its own read with a
+    /// generic error, not as missing and not with the decode error, which can
+    /// quote the row; every other camera's snapshot still answers.
+    #[tokio::test]
+    async fn camera_config_snapshot_of_an_unreadable_row_is_an_error_not_missing() {
+        const ADMIN_SECRET: &[u8] = b"camera-config-snapshot-unreadable-secret";
+        let (app, store, _dir) = build_test_router(Some(ADMIN_SECRET)).await;
+        store_default_camera(&store, true).await;
+        let camera = store.list_cameras().await.unwrap()[0].clone();
+        let mut other = camera.clone();
+        other.id += 1;
+        store.upsert_camera(&other).await.unwrap();
+        sqlx::query(
+            "UPDATE cameras SET config_json = json_set(config_json, '$.codec', 'av1') WHERE id = ?",
+        )
+        .bind(other.id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let token = sign_admin_jwt(ADMIN_SECRET);
+        let (status, body) =
+            get_config_snapshot(&app, &other.id.to_string(), Some(&token), loopback_peer()).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body, r#"{"error":"camera config unreadable"}"#);
+        assert_eq!(
+            read_config_snapshot(&app, &camera.id.to_string(), &token).await["camera_id"],
+            camera.id
+        );
+    }
+
+    /// SPEC-089 — `recording_activity_v1` is on the heartbeat, and a camera
+    /// write carrying a policy and its expected revision keeps the cloud's
+    /// camera `settings.write` mapping: a reader cannot make it.
+    #[test]
+    fn recording_activity_capability_keeps_the_camera_write_permission() {
+        use nexus_cloud_client::actor_token::{EnvelopeContext, VerifiedActor};
+        assert!(crate::cloud_tunnel::heartbeat_caps(None, false, false)
+            .iter()
+            .any(|c| c == "recording_activity_v1"));
+        let body = serde_json::json!({
+            "id": 7,
+            "name": "c",
+            "url": "virtual://local",
+            "recording_policy": { "mode": "observed" },
+            "expected_recording_policy_revision": "r",
+        })
+        .to_string();
+        let envelope = EnvelopeContext {
+            method: "PUT",
+            path: "/admin/cameras/7",
+        };
+        let allows = |perm: &str| {
+            VerifiedActor {
+                sub: "human".into(),
+                role: "viewer".into(),
+                perm: Some(perm.into()),
+                jti: "jti".into(),
+                org_id: "org".into(),
+                actor_org_id: None,
+            }
+            .allows_rpc(envelope, Some(body.as_bytes()), false)
+        };
+        assert!(allows("settings.write"));
+        assert!(!allows("settings.read"));
+    }
+
+    /// SPEC-088 — `camera_config_snapshot_v1` is on the heartbeat, and both
+    /// things it promises exist: the gated route and the cloud's camera
+    /// `settings.read` mapping for it.
+    #[tokio::test]
+    async fn camera_config_snapshot_capability_has_its_route_and_permission() {
+        use nexus_cloud_client::actor_token::{EnvelopeContext, VerifiedActor};
+        assert!(crate::cloud_tunnel::heartbeat_caps(None, false, false)
+            .iter()
+            .any(|c| c == "camera_config_snapshot_v1"));
+        let reader = VerifiedActor {
+            sub: "human".into(),
+            role: "viewer".into(),
+            perm: Some("settings.read".into()),
+            jti: "jti".into(),
+            org_id: "org".into(),
+            actor_org_id: None,
+        };
+        assert!(reader.allows_rpc(
+            EnvelopeContext {
+                method: "GET",
+                path: "/admin/cameras/7/config-snapshot",
+            },
+            None,
+            false
+        ));
+        const ADMIN_SECRET: &[u8] = b"camera-config-snapshot-cap-secret";
+        let (app, store, _dir) = build_test_router(Some(ADMIN_SECRET)).await;
+        store_default_camera(&store, true).await;
+        let id = store.list_cameras().await.unwrap()[0].id.to_string();
+        let snap = read_config_snapshot(&app, &id, &sign_admin_jwt(ADMIN_SECRET)).await;
+        assert_eq!(snap["schema_version"], 1);
+    }
+
+    /// SPEC-077 — `parking_policy_v2` is on the heartbeat now that both things
+    /// it promises exist: a policy change restarts the camera (the
+    /// reconciler's tests) and its `parking_runtime` receipt is reported. The
+    /// receipt and the snapshot's parking tuple keep the camera
+    /// `settings.read` mapping, and a policy save keeps `settings.write`.
+    #[tokio::test]
+    async fn parking_policy_v2_capability_has_its_receipt_snapshot_and_permissions() {
+        use nexus_cloud_client::actor_token::{EnvelopeContext, VerifiedActor};
+        assert!(crate::cloud_tunnel::heartbeat_caps(None, false, false)
+            .iter()
+            .any(|c| c == "parking_policy_v2"));
+        let actor = |perm: &str| VerifiedActor {
+            sub: "human".into(),
+            role: "viewer".into(),
+            perm: Some(perm.into()),
+            jti: "jti".into(),
+            org_id: "org".into(),
+            actor_org_id: None,
+        };
+        for path in ["/admin/cameras/7/config-snapshot", "/admin/cameras/7/stats"] {
+            let envelope = EnvelopeContext {
+                method: "GET",
+                path,
+            };
+            assert!(
+                actor("settings.read").allows_rpc(envelope, None, false),
+                "{path}"
+            );
+        }
+        let policy_save = serde_json::json!({
+            "id": 7,
+            "name": "c",
+            "url": "virtual://local",
+            "parking_lot_mode": true,
+            "parking_policy_v2": {
+                "dwell_secs": 10.0,
+                "max_speed_box_diagonals_per_sec": 0.05,
+                "max_displacement_box_diagonals": 0.1,
+                "max_observation_gap_secs": 3.0
+            },
+        })
+        .to_string();
+        let put = EnvelopeContext {
+            method: "PUT",
+            path: "/admin/cameras/7",
+        };
+        assert!(actor("settings.write").allows_rpc(put, Some(policy_save.as_bytes()), false));
+        assert!(!actor("settings.read").allows_rpc(put, Some(policy_save.as_bytes()), false));
+
+        const ADMIN_SECRET: &[u8] = b"parking-policy-v2-cap-secret";
+        let (app, store, _dir) = build_test_router(Some(ADMIN_SECRET)).await;
+        store_default_camera(&store, true).await;
+        let id = store.list_cameras().await.unwrap()[0].id.to_string();
+        let token = sign_admin_jwt(ADMIN_SECRET);
+        let snap = read_config_snapshot(&app, &id, &token).await;
+        assert!(
+            snap["settings"]["parking"].is_object() && snap["parking_revision"].is_string(),
+            "{snap}"
+        );
+        let mut req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("/api/v1/admin/cameras/{id}/stats"))
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(loopback_peer()));
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let stats: serde_json::Value =
+            serde_json::from_slice(&to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(stats["parking_runtime"]["schema_version"], 1, "{stats}");
+    }
+
     /// SPEC-069 Phase 1 — the decode/analysis telemetry is only useful
     /// if the cloud console can actually fetch it, and the console
     /// reaches a core ONLY via `admin_proxy`'s `/admin/{tail}` rewrite.
@@ -7589,6 +9117,2050 @@ mod tests {
             StatusCode::OK,
             "GET /api/v1/admin/cameras/stats must serve the batch roster"
         );
+    }
+
+    /// SPEC-089 — `recording_activity` on the camera-stats read: absent while
+    /// no supervisor runs the camera, so absence never reads as legacy; a
+    /// legacy supervisor's mode, generation and applied revision with no
+    /// shadow diagnostics; every key present (explicit `null`s) while a
+    /// shadow supervisor runs, the open legacy clip's bytes read from the
+    /// recorder, the single and the batch read agreeing, and absent again
+    /// once that supervisor ends.
+    #[tokio::test]
+    async fn camera_stats_report_shadow_recording_activity_in_the_agreed_shape() {
+        use nexus_pipeline::recording_activity::AnalysisOutcome;
+        use nexus_pipeline::recording_diagnostics::{EvidenceCounts, ShadowRecording};
+        use serde_json::json;
+
+        async fn activity(
+            app: &axum::Router,
+            id: nexus_types::CameraId,
+        ) -> Option<serde_json::Value> {
+            let mut reads = Vec::new();
+            for uri in [
+                format!("/api/v1/cameras/{id}/stats"),
+                "/api/v1/cameras/stats".into(),
+            ] {
+                let mut req = Request::builder()
+                    .method(Method::GET)
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap();
+                req.extensions_mut().insert(ConnectInfo(loopback_peer()));
+                let res = app.clone().oneshot(req).await.unwrap();
+                assert_eq!(res.status(), StatusCode::OK);
+                let body: serde_json::Value =
+                    serde_json::from_slice(&to_bytes(res.into_body(), usize::MAX).await.unwrap())
+                        .unwrap();
+                let row = match body.as_array() {
+                    Some(rows) => rows.iter().find(|r| r["camera_id"] == id).cloned().unwrap(),
+                    None => body,
+                };
+                reads.push(row.get("recording_activity").cloned());
+            }
+            let batch = reads.pop().unwrap();
+            let mut single = reads.pop().unwrap();
+            // Each read ages the same frame from its own `now`, so the later
+            // batch read's times may only have grown, and by a moment.
+            let mut timed: Vec<String> = [
+                "last_success_age_ms",
+                "last_qualifying_age_ms",
+                "last_failure_age_ms",
+                "legacy_recorded_ms",
+                "shadow_recorded_ms",
+            ]
+            .map(|key| format!("/{key}"))
+            .into();
+            for side in ["legacy_open", "legacy_closed"] {
+                for reason in ["activity", "post_roll", "degraded_coverage", "quiet"] {
+                    timed.push(format!("/elapsed/{side}/{reason}"));
+                }
+            }
+            if let (Some(s), Some(b)) = (single.as_mut(), batch.as_ref()) {
+                for path in &timed {
+                    let x = s.pointer(path).and_then(serde_json::Value::as_u64);
+                    let y = b.pointer(path).and_then(serde_json::Value::as_u64);
+                    if let (Some(x), Some(y)) = (x, y) {
+                        assert!(
+                            (x..=x + 1_000).contains(&y),
+                            "{path}: batch read {y} ms is not a moment after single read {x} ms"
+                        );
+                        *s.pointer_mut(path).unwrap() = y.into();
+                    }
+                }
+            }
+            assert_eq!(single, batch, "the batch and the single read disagree");
+            batch
+        }
+
+        let (state, store, _dir, _reg, _bus) = build_test_state(None).await;
+        store_default_camera(&store, true).await;
+        let id = store.list_cameras().await.unwrap()[0].id;
+        let frame_stats = state.frame_stats.clone();
+        let recorder = state.recorder.clone();
+        let app = super::router(state);
+        assert_eq!(activity(&app, id).await, None, "nothing runs the camera");
+
+        use nexus_pipeline::recording_controller::{RecordingCommand, COMMAND_TIMEOUT};
+        let (_stop, stop_rx) = tokio::sync::watch::channel(false);
+        let (control, _guard) = nexus_pipeline::recording_controller::spawn(
+            nexus_pipeline::recording_controller::ControllerConfig {
+                camera_id: id,
+                generation: 6,
+                policy: None,
+                policy_revision: "rev-6".into(),
+                tracker: "bytetrack".into(),
+                post_roll_secs: 2,
+                pre_roll_secs: 5,
+                max_clip_bytes: 0,
+                record_motion_clip_on_alert: false,
+                frame_width: 512,
+                frame_height: 288,
+            },
+            recorder.clone(),
+            store.clone(),
+            frame_stats.clone(),
+            stop_rx,
+        );
+        assert_eq!(
+            activity(&app, id).await,
+            Some(json!({
+                "schema_version": 1,
+                "mode": "legacy",
+                "generation": 6,
+                "policy_revision": "rev-6",
+                "active_clip_id": null,
+                "active_clip_bytes": null,
+                "recorder_error": null,
+            })),
+            "a supervisor running legacy says so"
+        );
+        control
+            .request(RecordingCommand::Stop, COMMAND_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(activity(&app, id).await, None, "its supervisor stopped");
+
+        let policy = nexus_config::RecordingPolicyConfig {
+            mode: nexus_config::RecordingPolicyMode::Shadow,
+            analysis_stale_after_ms: 10_000,
+        };
+        let mut shadow = ShadowRecording::start(
+            frame_stats.recording_activity(),
+            id,
+            7,
+            Some(policy),
+            "rev-7",
+            "bytetrack",
+            2,
+            5,
+        )
+        .expect("bytetrack has an observed/predicted contract");
+        let clip = recorder
+            .open(nexus_pipeline::OpenClip {
+                camera_id: id,
+                started_at: chrono::Utc::now(),
+                frame_width: 512,
+                frame_height: 288,
+            })
+            .await
+            .unwrap();
+        let counts = EvidenceCounts {
+            observed: 1,
+            predicted: 2,
+            stationary: 3,
+            excluded: 4,
+        };
+        let writes = shadow.frame(
+            std::time::Instant::now(),
+            chrono::Utc::now(),
+            AnalysisOutcome::Success,
+            counts,
+            false,
+            Some(clip.clip_id),
+        );
+        assert!(writes.minutes.is_empty() && writes.episode.is_none());
+
+        let mut got = activity(&app, id).await.expect("a shadow camera reports");
+        // Ages and elapsed time count from the frame to the read.
+        for age in ["last_success_age_ms", "last_qualifying_age_ms"] {
+            assert!(got[age].is_u64(), "{age}: {got}");
+            got[age] = json!(0);
+        }
+        let open_ms = got["elapsed"]["legacy_open"]["degraded_coverage"].take();
+        assert!(open_ms.is_u64(), "{got}");
+        for recorded in ["legacy_recorded_ms", "shadow_recorded_ms"] {
+            // Five seconds of pre-roll before the frame, plus the elapsed time.
+            assert_eq!(
+                got[recorded].take(),
+                json!(5_000 + open_ms.as_u64().unwrap())
+            );
+        }
+        let none = json!({"activity": 0, "post_roll": 0, "degraded_coverage": 0, "quiet": 0});
+        assert_eq!(
+            got,
+            json!({
+                "schema_version": 1,
+                "mode": "shadow",
+                "generation": 7,
+                "policy_revision": "rev-7",
+                "active_clip_id": clip.clip_id,
+                "legacy_open": true,
+                "shadow_open": true,
+                "reason": "degraded_coverage",
+                "last_success_age_ms": 0,
+                "last_qualifying_age_ms": 0,
+                "last_failure_age_ms": null,
+                "counts": {"observed": 1, "predicted": 2, "static": 3, "excluded": 4},
+                "transitions": 1,
+                "trace_incomplete": false,
+                "collector_error": null,
+                "elapsed": {
+                    "legacy_open": {"activity": 0, "post_roll": 0, "degraded_coverage": null, "quiet": 0},
+                    "legacy_closed": none,
+                },
+                "legacy_recorded_ms": null,
+                "shadow_recorded_ms": null,
+                "active_clip_bytes": 0,
+                "recorder_error": null,
+            })
+        );
+
+        drop(shadow);
+        assert_eq!(
+            activity(&app, id).await,
+            None,
+            "an ended supervisor reports nothing"
+        );
+    }
+
+    /// SPEC-089 — the explicit diagnostics bundle carries a shadow camera's
+    /// retained transitions on the policy clock, each with the wall clock
+    /// read at its capture, so each shadow interval inside one minute can be
+    /// placed on capture time against labeled events; and it says when the
+    /// ring dropped some.
+    #[tokio::test]
+    async fn diagnostics_bundle_exports_each_shadow_interval_of_the_trace() {
+        use nexus_pipeline::recording_activity::AnalysisOutcome;
+        use nexus_pipeline::recording_diagnostics::{
+            EvidenceCounts, ShadowRecording, TRANSITION_RING,
+        };
+        use serde_json::json;
+        use std::io::Read as _;
+        use std::time::{Duration, Instant};
+
+        const ADMIN_SECRET: &[u8] = b"diagnostics-bundle-shadow-trace-secret";
+
+        /// The camera's `recording_activity_trace` in the bundle's camera-stats.json.
+        async fn trace(app: &axum::Router, id: nexus_types::CameraId) -> serde_json::Value {
+            let mut req = Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/admin/diagnostics/export?log_lines=0")
+                .header(
+                    "authorization",
+                    format!("Bearer {}", sign_admin_jwt(ADMIN_SECRET)),
+                )
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(loopback_peer()));
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let gz = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(&gz[..]));
+            for entry in archive.entries().unwrap() {
+                let mut entry = entry.unwrap();
+                if entry.path().unwrap().to_str() == Some("camera-stats.json") {
+                    let mut body = String::new();
+                    entry.read_to_string(&mut body).unwrap();
+                    let rows: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+                    let row = rows.iter().find(|r| r["camera_id"] == id).unwrap();
+                    return row
+                        .get("recording_activity_trace")
+                        .cloned()
+                        .unwrap_or_else(|| panic!("no trace key: {row}"));
+                }
+            }
+            panic!("camera-stats.json missing from the bundle");
+        }
+
+        let (state, store, _dir, _reg, _bus) = build_test_state(Some(ADMIN_SECRET)).await;
+        store_default_camera(&store, true).await;
+        let id = store.list_cameras().await.unwrap()[0].id;
+        let frame_stats = state.frame_stats.clone();
+        let epoch = frame_stats.begin_session(id);
+        frame_stats.observe_frame(id, epoch, chrono::Utc::now(), 512, 288);
+        let app = super::router(state);
+        assert_eq!(trace(&app, id).await, json!(null), "nothing runs a policy");
+
+        let policy = nexus_config::RecordingPolicyConfig {
+            mode: nexus_config::RecordingPolicyMode::Shadow,
+            analysis_stale_after_ms: 10_000,
+        };
+        let mut shadow = ShadowRecording::start(
+            frame_stats.recording_activity(),
+            id,
+            7,
+            Some(policy),
+            "rev-7",
+            "bytetrack",
+            2,
+            5,
+        )
+        .unwrap();
+        let before = trace(&app, id).await;
+        assert_eq!(
+            before["clock"],
+            json!(null),
+            "no frame has started the clock"
+        );
+        assert_eq!(before["transitions"], json!([]));
+
+        // One minute of frames captured up to now; a person at 10, 20 and 30 s.
+        let t0 = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+        let w0 = chrono::Utc::now() - chrono::Duration::seconds(60);
+        let mut frame = |ms: u64, observed: u32, legacy_clip: Option<nexus_store::ClipId>| {
+            shadow.frame(
+                t0 + Duration::from_millis(ms),
+                w0 + chrono::Duration::milliseconds(ms as i64),
+                AnalysisOutcome::Success,
+                EvidenceCounts {
+                    observed,
+                    ..EvidenceCounts::default()
+                },
+                false,
+                legacy_clip,
+            );
+        };
+        for ms in [0, 1_000, 2_000, 3_000, 4_000] {
+            frame(ms, 0, None);
+        }
+        for start in [10_000, 20_000, 30_000] {
+            frame(start, 1, None);
+            frame(start + 1_000, 0, None);
+            frame(start + 2_000, 0, None);
+        }
+
+        let got = trace(&app, id).await;
+        assert_eq!(
+            (
+                &got["mode"],
+                &got["generation"],
+                &got["policy_revision"],
+                &got["trace_incomplete"],
+                &got["dropped_transitions"],
+            ),
+            (
+                &json!("shadow"),
+                &json!(7),
+                &json!("rev-7"),
+                &json!(false),
+                &json!(0)
+            )
+        );
+        // Each transition carries the wall clock of its frame's capture.
+        let t = |at_ms: u64, shadow_open: bool, reason: &str| {
+            json!({
+                "at_ms": at_ms,
+                "wall_at": w0 + chrono::Duration::milliseconds(at_ms as i64),
+                "legacy_open": false,
+                "shadow_open": shadow_open,
+                "reason": reason,
+            })
+        };
+        assert_eq!(
+            got["transitions"],
+            json!([
+                // Degraded until three passes over two seconds recover it.
+                t(0, true, "degraded_coverage"),
+                t(2_000, true, "activity"),
+                t(3_000, true, "post_roll"),
+                t(4_000, false, "quiet"),
+                t(10_000, true, "activity"),
+                t(11_000, true, "post_roll"),
+                t(12_000, false, "quiet"),
+                t(20_000, true, "activity"),
+                t(21_000, true, "post_roll"),
+                t(22_000, false, "quiet"),
+                t(30_000, true, "activity"),
+                t(31_000, true, "post_roll"),
+                t(32_000, false, "quiet"),
+            ]),
+            "{got}"
+        );
+        // With no wall-clock correction, the export's clock pair agrees.
+        let policy_ms = got["clock"]["policy_ms"].as_u64().unwrap();
+        let wall_at: chrono::DateTime<chrono::Utc> =
+            serde_json::from_value(got["clock"]["wall_at"].clone()).unwrap();
+        assert!(policy_ms >= 60_000, "{got}");
+        for tr in got["transitions"].as_array().unwrap() {
+            let at_ms = tr["at_ms"].as_u64().unwrap();
+            let placed = wall_at - chrono::Duration::milliseconds((policy_ms - at_ms) as i64);
+            let captured = w0 + chrono::Duration::milliseconds(at_ms as i64);
+            assert!(
+                (placed - captured).num_milliseconds().abs() < 1_000,
+                "{at_ms} placed at {placed}, captured at {captured}"
+            );
+        }
+
+        // Legacy opening and closing every frame overruns the ring.
+        for k in 0..300u64 {
+            frame(33_000 + k * 10, 0, (k % 2 == 0).then_some(1));
+        }
+        let got = trace(&app, id).await;
+        assert_eq!(got["trace_incomplete"], json!(true), "{got}");
+        assert_eq!(
+            got["dropped_transitions"],
+            json!(13 + 300 - TRANSITION_RING)
+        );
+        assert_eq!(
+            got["transitions"].as_array().map(Vec::len),
+            Some(TRANSITION_RING)
+        );
+        // The 13 shadow transitions and the first 44 toggles were dropped.
+        assert_eq!(got["transitions"][0]["at_ms"], json!(33_000 + 44 * 10));
+    }
+
+    /// SPEC-088 — `zones_runtime` on the camera-stats read, in the shape the
+    /// cloud console is built against: all eight keys with explicit `null`s,
+    /// the desired revision and enabled flag read from the store now, and the
+    /// batch and the single read agreeing. Every saved camera answers, an
+    /// enabled one with no generation yet included, so a pending or failed
+    /// application is not hidden; a disabled one is inactive. Each save is a
+    /// new request, so A→B→A saved with no read between still needs a new
+    /// acknowledgement. A deleted camera is forgotten.
+    #[tokio::test]
+    async fn camera_stats_report_zone_application_in_the_agreed_shape() {
+        use nexus_pipeline::zone_application::{zone_revision, ZoneApplicationError};
+        use serde_json::json;
+
+        async fn get(app: &axum::Router, uri: &str) -> (StatusCode, serde_json::Value) {
+            let mut req = Request::builder()
+                .method(Method::GET)
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(loopback_peer()));
+            let res = app.clone().oneshot(req).await.unwrap();
+            let status = res.status();
+            let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            let body = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+            (status, body)
+        }
+        /// The single read's `zones_runtime`, once the batch row agrees.
+        async fn zones_runtime(
+            app: &axum::Router,
+            id: nexus_types::CameraId,
+        ) -> Option<serde_json::Value> {
+            let (status, one) = get(app, &format!("/api/v1/cameras/{id}/stats")).await;
+            assert_eq!(status, StatusCode::OK, "{one}");
+            let (status, all) = get(app, "/api/v1/cameras/stats").await;
+            assert_eq!(status, StatusCode::OK, "{all}");
+            let row = all
+                .as_array()
+                .and_then(|rows| rows.iter().find(|r| r["camera_id"] == id))
+                .cloned()
+                .unwrap_or_else(|| panic!("camera {id} has a batch row: {all}"));
+            assert_eq!(
+                row.get("zones_runtime"),
+                one.get("zones_runtime"),
+                "the batch and the single read disagree"
+            );
+            one.get("zones_runtime").cloned()
+        }
+        /// Save `camera` through the API, as an operator does.
+        async fn put(app: &axum::Router, camera: &nexus_config::CameraConfig) {
+            let mut req = Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/api/v1/cameras/{}", camera.id))
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_string(camera).unwrap()))
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(loopback_peer()));
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert!(res.status().is_success(), "save: {}", res.status());
+        }
+
+        let (state, store, _dir, _reg, _bus) = build_test_state(None).await;
+        store_default_camera(&store, true).await;
+        let mut camera = store.list_cameras().await.expect("list cameras")[0].clone();
+        let id = camera.id;
+        let frame_stats = state.frame_stats.clone();
+        let registry = || frame_stats.zone_application();
+        let app = super::router(state);
+        let applied_at =
+            chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 11, 24, 16, 30, 0).unwrap();
+
+        assert_eq!(
+            get(&app, &format!("/api/v1/cameras/{}/stats", id + 1))
+                .await
+                .0,
+            StatusCode::NOT_FOUND,
+            "a camera that is not saved and has no frame has nothing to report"
+        );
+
+        let a = zone_revision(&camera.zones);
+        let unstarted = zones_runtime(&app, id)
+            .await
+            .expect("an enabled camera with no generation is reported");
+        let g0 = unstarted["generation"].as_u64().expect("a generation");
+        assert_eq!(
+            unstarted,
+            json!({
+                "schema_version": 1,
+                "desired_revision": a,
+                "applied_revision": null,
+                "generation": g0,
+                "applied_generation": null,
+                "state": "applying",
+                "applied_at": null,
+                "error_code": null,
+            })
+        );
+
+        let g1 = registry().start(id, &a);
+        assert!(g1 > g0, "a start is a newer generation");
+        assert_eq!(
+            zones_runtime(&app, id).await,
+            Some(json!({
+                "schema_version": 1,
+                "desired_revision": a,
+                "applied_revision": null,
+                "generation": g1,
+                "applied_generation": null,
+                "state": "applying",
+                "applied_at": null,
+                "error_code": null,
+            }))
+        );
+
+        let first = registry()
+            .current_request(id, g1)
+            .expect("g1 runs the saved zones");
+        registry().acknowledge(id, g1, first, &a, applied_at);
+        let applied_a = json!({
+            "schema_version": 1,
+            "desired_revision": a,
+            "applied_revision": a,
+            "generation": g1,
+            "applied_generation": g1,
+            "state": "applied",
+            "applied_at": "2026-11-24T16:30:00Z",
+            "error_code": null,
+        });
+        assert_eq!(zones_runtime(&app, id).await, Some(applied_a.clone()));
+
+        // A→B→A through the API's save, with no read or reconcile between.
+        let a_camera = camera.clone();
+        camera.zones = vec![nexus_config::ZoneConfig {
+            id: "z1".into(),
+            name: "Driveway".into(),
+            polygon: vec![(0.1, 0.1), (0.9, 0.1), (0.5, 0.9)],
+            kind: nexus_config::ZoneKind::Exclusion,
+            min_bbox_area_px_override: None,
+        }];
+        let b = zone_revision(&camera.zones);
+        assert!(b.starts_with("sha256:") && b.len() == 7 + 64 && b != a);
+        put(&app, &camera).await;
+        put(&app, &a_camera).await;
+        let again = registry().current_request(id, g1).expect("g1 runs A");
+        assert_ne!(again, first, "the API's saves of B and A were no requests");
+        let reapplying = json!({
+            "schema_version": 1,
+            "desired_revision": a,
+            "applied_revision": a,
+            "generation": g1,
+            "applied_generation": g1,
+            "state": "applying",
+            "applied_at": "2026-11-24T16:30:00Z",
+            "error_code": null,
+        });
+        assert_eq!(
+            zones_runtime(&app, id).await,
+            Some(reapplying.clone()),
+            "the A acknowledged before B was credited to the A saved after it"
+        );
+        registry().acknowledge(id, g1, first, &a, applied_at);
+        assert_eq!(
+            zones_runtime(&app, id).await,
+            Some(reapplying),
+            "a stale token counted"
+        );
+        registry().acknowledge(id, g1, again, &a, applied_at);
+        assert_eq!(zones_runtime(&app, id).await, Some(applied_a));
+
+        put(&app, &camera).await;
+        assert_eq!(
+            zones_runtime(&app, id).await,
+            Some(json!({
+                "schema_version": 1,
+                "desired_revision": b,
+                "applied_revision": a,
+                "generation": g1,
+                "applied_generation": g1,
+                "state": "applying",
+                "applied_at": "2026-11-24T16:30:00Z",
+                "error_code": null,
+            })),
+            "a read straight after a save reports the saved zones, not the old verdict"
+        );
+
+        let g2 = registry().start(id, &b);
+        let request = registry().current_request(id, g2).expect("g2 runs B");
+        registry().fail(id, g2, request, ZoneApplicationError::SupervisorExited);
+        assert_eq!(
+            zones_runtime(&app, id).await,
+            Some(json!({
+                "schema_version": 1,
+                "desired_revision": b,
+                "applied_revision": a,
+                "generation": g2,
+                "applied_generation": g1,
+                "state": "failed",
+                "applied_at": "2026-11-24T16:30:00Z",
+                "error_code": "supervisor_exited",
+            }))
+        );
+
+        camera.ingest.enabled = false;
+        put(&app, &camera).await;
+        assert_eq!(
+            zones_runtime(&app, id).await,
+            Some(json!({
+                "schema_version": 1,
+                "desired_revision": b,
+                "applied_revision": a,
+                "generation": g2,
+                "applied_generation": g1,
+                "state": "inactive",
+                "applied_at": "2026-11-24T16:30:00Z",
+                "error_code": null,
+            })),
+            "a disabled camera is inactive, neither applied nor failed"
+        );
+
+        let mut req = Request::builder()
+            .method(Method::DELETE)
+            .uri(format!("/api/v1/cameras/{id}"))
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(loopback_peer()));
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert!(res.status().is_success(), "delete: {}", res.status());
+        let epoch = frame_stats.begin_session(id);
+        frame_stats.observe_frame(id, epoch, chrono::Utc::now(), 512, 288);
+        assert_eq!(
+            zones_runtime(&app, id).await,
+            None,
+            "a camera that is not saved omits the object"
+        );
+        assert_eq!(
+            registry()
+                .snapshot(id, &b, true, std::time::Instant::now())
+                .applied_revision,
+            None,
+            "the delete kept the camera's history"
+        );
+    }
+
+    /// SPEC-077 — `parking_runtime` on the camera-stats read, beside and in
+    /// the shape of `zones_runtime`: all eight keys with explicit `null`s, its
+    /// desired revision the parking tuple saved now, the batch and the single
+    /// read agreeing. A policy-only save through the API changes no zone, so
+    /// the zone receipt stays applied while parking reads applying: zone
+    /// success never certifies parking. Policy A→B→A saved with no read
+    /// between is a new request, which a matching historical digest and an
+    /// earlier token cannot satisfy. Disabled reads inactive; a deleted
+    /// camera omits it.
+    #[tokio::test]
+    async fn camera_stats_report_parking_application_in_the_agreed_shape() {
+        use nexus_pipeline::zone_application::{parking_revision, zone_revision};
+        use serde_json::json;
+
+        async fn get(app: &axum::Router, uri: &str) -> (StatusCode, serde_json::Value) {
+            let mut req = Request::builder()
+                .method(Method::GET)
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(loopback_peer()));
+            let res = app.clone().oneshot(req).await.unwrap();
+            let status = res.status();
+            let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            let body = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+            (status, body)
+        }
+        /// The single read's (`zones_runtime`, `parking_runtime`), once the
+        /// batch row agrees.
+        async fn runtimes(
+            app: &axum::Router,
+            id: nexus_types::CameraId,
+        ) -> (Option<serde_json::Value>, Option<serde_json::Value>) {
+            let (status, one) = get(app, &format!("/api/v1/cameras/{id}/stats")).await;
+            assert_eq!(status, StatusCode::OK, "{one}");
+            let (status, all) = get(app, "/api/v1/cameras/stats").await;
+            assert_eq!(status, StatusCode::OK, "{all}");
+            let row = all
+                .as_array()
+                .and_then(|rows| rows.iter().find(|r| r["camera_id"] == id))
+                .cloned()
+                .unwrap_or_else(|| panic!("camera {id} has a batch row: {all}"));
+            for key in ["zones_runtime", "parking_runtime"] {
+                assert_eq!(
+                    row.get(key),
+                    one.get(key),
+                    "{key}: the batch and the single read disagree"
+                );
+            }
+            (
+                one.get("zones_runtime").cloned(),
+                one.get("parking_runtime").cloned(),
+            )
+        }
+        async fn put(app: &axum::Router, camera: &nexus_config::CameraConfig) {
+            let mut req = Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/api/v1/cameras/{}", camera.id))
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_string(camera).unwrap()))
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(loopback_peer()));
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert!(res.status().is_success(), "save: {}", res.status());
+        }
+        let receipt = |desired: &str,
+                       applied: Option<&str>,
+                       generation: u64,
+                       applied_generation: Option<u64>,
+                       state: &str| {
+            json!({
+                "schema_version": 1,
+                "desired_revision": desired,
+                "applied_revision": applied,
+                "generation": generation,
+                "applied_generation": applied_generation,
+                "state": state,
+                "applied_at": applied.map(|_| "2026-11-24T16:30:00Z"),
+                "error_code": null,
+            })
+        };
+
+        let (state, store, _dir, _reg, _bus) = build_test_state(None).await;
+        store_default_camera(&store, true).await;
+        let mut a_cam = store.list_cameras().await.expect("list cameras")[0].clone();
+        a_cam.behavior.parking_lot_mode = true;
+        a_cam.behavior.parking_policy_v2 = Some(nexus_config::ParkingPolicyV2 {
+            dwell_secs: 10.0,
+            max_speed_box_diagonals_per_sec: 0.05,
+            max_displacement_box_diagonals: 0.10,
+            max_observation_gap_secs: 3.0,
+        });
+        a_cam.zones = vec![nexus_config::ZoneConfig {
+            kind: nexus_config::ZoneKind::Parking,
+            min_bbox_area_px_override: None,
+            ..snapshot_zone("stalls", 0.1)
+        }];
+        let mut b_cam = a_cam.clone();
+        if let Some(policy) = b_cam.behavior.parking_policy_v2.as_mut() {
+            policy.dwell_secs = 20.0;
+        }
+        let id = a_cam.id;
+        let (a, b, z) = (
+            parking_revision(&a_cam),
+            parking_revision(&b_cam),
+            zone_revision(&a_cam.zones),
+        );
+        let frame_stats = state.frame_stats.clone();
+        let (zones, parking) = (
+            || frame_stats.zone_application(),
+            || frame_stats.parking_application(),
+        );
+        let app = super::router(state);
+        let applied_at =
+            chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 11, 24, 16, 30, 0).unwrap();
+        put(&app, &a_cam).await;
+
+        let (_, unstarted) = runtimes(&app, id).await;
+        let unstarted = unstarted.expect("an enabled camera with no generation is reported");
+        let p0 = unstarted["generation"].as_u64().expect("a generation");
+        assert_eq!(unstarted, receipt(&a, None, p0, None, "applying"));
+
+        let (g1, p1) = (zones().start(id, &z), parking().start(id, &a));
+        assert!(p1 > p0, "a start is a newer generation");
+        let zone_token = zones().current_request(id, g1).expect("g1 runs Z");
+        zones().acknowledge(id, g1, zone_token, &z, applied_at);
+        let first = parking().current_request(id, p1).expect("p1 runs A");
+        parking().acknowledge(id, p1, first, &a, applied_at);
+        let zones_applied = receipt(&z, Some(&z), g1, Some(g1), "applied");
+        let applied_a = receipt(&a, Some(&a), p1, Some(p1), "applied");
+        assert_eq!(
+            runtimes(&app, id).await,
+            (Some(zones_applied.clone()), Some(applied_a.clone()))
+        );
+
+        put(&app, &b_cam).await;
+        assert_eq!(
+            runtimes(&app, id).await,
+            (
+                Some(zones_applied.clone()),
+                Some(receipt(&b, Some(&a), p1, Some(p1), "applying"))
+            ),
+            "a policy-only save kept the parking verdict, or moved the zones"
+        );
+
+        // Policy A→B→A through the API's save, with no read between.
+        put(&app, &a_cam).await;
+        put(&app, &b_cam).await;
+        put(&app, &a_cam).await;
+        let again = parking().current_request(id, p1).expect("p1 runs A");
+        assert_ne!(again, first, "the API's saves of B and A were no requests");
+        let reapplying = receipt(&a, Some(&a), p1, Some(p1), "applying");
+        assert_eq!(
+            runtimes(&app, id).await,
+            (Some(zones_applied.clone()), Some(reapplying.clone())),
+            "the A acknowledged before B was credited to the A saved after it"
+        );
+        parking().acknowledge(id, p1, first, &a, applied_at);
+        assert_eq!(
+            runtimes(&app, id).await.1,
+            Some(reapplying),
+            "a stale token counted"
+        );
+        parking().acknowledge(id, p1, again, &a, applied_at);
+        assert_eq!(runtimes(&app, id).await.1, Some(applied_a));
+
+        let mut disabled = b_cam.clone();
+        disabled.ingest.enabled = false;
+        put(&app, &disabled).await;
+        assert_eq!(
+            runtimes(&app, id).await.1,
+            Some(receipt(&b, Some(&a), p1, Some(p1), "inactive")),
+            "a disabled camera is inactive, neither applied nor failed"
+        );
+
+        let mut req = Request::builder()
+            .method(Method::DELETE)
+            .uri(format!("/api/v1/cameras/{id}"))
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(loopback_peer()));
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert!(res.status().is_success(), "delete: {}", res.status());
+        let epoch = frame_stats.begin_session(id);
+        frame_stats.observe_frame(id, epoch, chrono::Utc::now(), 512, 288);
+        assert_eq!(
+            runtimes(&app, id).await,
+            (None, None),
+            "a camera that is not saved omits both objects"
+        );
+        assert_eq!(
+            parking()
+                .snapshot(id, &b, true, std::time::Instant::now())
+                .applied_revision,
+            None,
+            "the delete kept the camera's parking history"
+        );
+    }
+
+    /// SPEC-088 — the registry sees saves in commit order. With A applied
+    /// by g1, B is committed by a save that has not told the registry yet,
+    /// and A is saved through the API meanwhile: A cannot commit before B's
+    /// save has told the registry, so A is a new request, and g1's
+    /// acknowledgement from before B cannot certify it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_save_behind_a_paused_save_is_a_new_request() {
+        use nexus_pipeline::zone_application::zone_revision;
+
+        async fn put(app: axum::Router, camera: nexus_config::CameraConfig) -> StatusCode {
+            let mut req = Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/api/v1/cameras/{}", camera.id))
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_string(&camera).unwrap()))
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(loopback_peer()));
+            app.oneshot(req).await.unwrap().status()
+        }
+        async fn state_of(app: &axum::Router, id: nexus_types::CameraId) -> serde_json::Value {
+            let mut req = Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/cameras/{id}/stats"))
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(loopback_peer()));
+            let res = app.clone().oneshot(req).await.unwrap();
+            let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["zones_runtime"]["state"]
+                .clone()
+        }
+
+        let (state, store, _dir, _reg, _bus) = build_test_state(None).await;
+        store_default_camera(&store, true).await;
+        let a_camera = store.list_cameras().await.expect("list cameras")[0].clone();
+        let id = a_camera.id;
+        let mut b_camera = a_camera.clone();
+        b_camera.zones = vec![snapshot_zone("b", 0.3)];
+        let (a, b) = (
+            zone_revision(&a_camera.zones),
+            zone_revision(&b_camera.zones),
+        );
+        let frame_stats = state.frame_stats.clone();
+        let registry = frame_stats.zone_application();
+        let app = super::router(state);
+        registry.request(id, &a, true);
+        let g1 = registry.start(id, &a);
+        let first = registry.current_request(id, g1).expect("g1 runs A");
+        registry.acknowledge(id, g1, first, &a, chrono::Utc::now());
+        assert_eq!(state_of(&app, id).await, "applied");
+
+        // B's save: committed, and paused before it tells the registry,
+        // holding the lock. Held for reading, so a save of A has to queue for
+        // it, and once it has (a queued writer takes every free permit, so
+        // `try_read` fails) it must not have committed.
+        let paused = registry.saves().read().await;
+        store.upsert_camera(&b_camera).await.expect("commit B");
+        let save_a = tokio::spawn(put(app.clone(), a_camera.clone()));
+        while registry.saves().try_read().is_ok() && !save_a.is_finished() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let a_committed_while_b_paused = save_a.is_finished();
+        let b_still_saved = store.list_cameras().await.expect("list cameras")[0]
+            .zones
+            .clone();
+        registry.request(id, &b, true);
+        drop(paused);
+        assert_eq!(save_a.await.expect("save A"), StatusCode::OK);
+
+        assert!(
+            !a_committed_while_b_paused && b_still_saved == b_camera.zones,
+            "A committed while B's save had not told the registry"
+        );
+        let again = registry.current_request(id, g1);
+        assert!(
+            again.is_some() && again != Some(first),
+            "the save of A is not the latest request, or is the one g1 acknowledged before B"
+        );
+        assert_eq!(
+            state_of(&app, id).await,
+            "applying",
+            "g1's acknowledgement from before B certified the A saved after it"
+        );
+    }
+
+    /// `PUT /api/v1/cameras/{id}` of `camera`, naming the zones revision it
+    /// expects saved when given: status and body.
+    async fn put_camera_expecting(
+        app: axum::Router,
+        camera: nexus_config::CameraConfig,
+        expected: Option<String>,
+    ) -> (StatusCode, serde_json::Value) {
+        put_camera_expecting_revisions(app, camera, expected, None).await
+    }
+
+    /// `PUT /api/v1/cameras/{id}` of `camera`, naming the zones and the
+    /// parking revisions it expects saved, each when given: status and body.
+    async fn put_camera_expecting_revisions(
+        app: axum::Router,
+        camera: nexus_config::CameraConfig,
+        zones: Option<String>,
+        parking: Option<String>,
+    ) -> (StatusCode, serde_json::Value) {
+        let params: Vec<String> = [
+            ("expected_zones_revision", zones),
+            ("expected_parking_revision", parking),
+        ]
+        .into_iter()
+        .filter_map(|(key, rev)| rev.map(|rev| format!("{key}={rev}")))
+        .collect();
+        let query = if params.is_empty() {
+            String::new()
+        } else {
+            format!("?{}", params.join("&"))
+        };
+        let mut req = Request::builder()
+            .method(Method::PUT)
+            .uri(format!("/api/v1/cameras/{}{query}", camera.id))
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_string(&camera).unwrap()))
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(loopback_peer()));
+        let res = app.oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let body = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, body)
+    }
+
+    /// SPEC-088 — a camera save naming the zones revision it expects saves
+    /// only while the stored zones still have it. A stale one answers 409
+    /// `zones_revision_conflict` with the current revision and writes
+    /// nothing; the current one saves; a save naming none saves as before.
+    #[tokio::test]
+    async fn a_camera_save_expecting_a_stale_zones_revision_conflicts_and_writes_nothing() {
+        use nexus_pipeline::zone_application::zone_revision;
+        async fn stored(store: &Store) -> (String, Vec<nexus_config::ZoneConfig>) {
+            let cam = store.list_cameras().await.unwrap()[0].clone();
+            (cam.name, cam.zones)
+        }
+        let (app, store, _dir) = build_test_router(None).await;
+        store_default_camera(&store, true).await;
+        let mut saved = store.list_cameras().await.unwrap()[0].clone();
+        saved.zones = vec![snapshot_zone("a", 0.1)];
+        store.upsert_camera(&saved).await.unwrap();
+        let current = zone_revision(&saved.zones);
+
+        let mut edit = saved.clone();
+        edit.name = "renamed".into();
+        edit.zones = vec![snapshot_zone("b", 0.2)];
+        let stale = Some(zone_revision(&[]));
+        let (status, body) = put_camera_expecting(app.clone(), edit.clone(), stale).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(
+            body,
+            serde_json::json!({ "error": "zones_revision_conflict", "zones_revision": current })
+        );
+        assert_eq!(
+            stored(&store).await,
+            (saved.name.clone(), saved.zones.clone()),
+            "a refused save wrote"
+        );
+
+        let (status, body) = put_camera_expecting(app.clone(), edit.clone(), Some(current)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            stored(&store).await,
+            (edit.name.clone(), edit.zones.clone())
+        );
+
+        edit.zones.clear();
+        let (status, body) = put_camera_expecting(app, edit.clone(), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(stored(&store).await, (edit.name, edit.zones));
+    }
+
+    /// SPEC-088 — the expectation is checked inside the camera save lock: a
+    /// save another writer commits while this one waits for the lock is seen,
+    /// so the waiting save conflicts instead of overwriting it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_zones_revision_expectation_is_checked_inside_the_save_lock() {
+        use nexus_pipeline::zone_application::zone_revision;
+        let (state, store, _dir, _reg, _bus) = build_test_state(None).await;
+        store_default_camera(&store, true).await;
+        let mine = store.list_cameras().await.unwrap()[0].clone();
+        let mut theirs = mine.clone();
+        theirs.zones = vec![snapshot_zone("b", 0.3)];
+        let frame_stats = state.frame_stats.clone();
+        let registry = frame_stats.zone_application();
+        let app = super::router(state);
+
+        // Another writer is mid-save, holding the lock (for reading, so the
+        // save queued behind it shows: a queued writer makes `try_read` fail).
+        let other = registry.saves().read().await;
+        let expected = Some(zone_revision(&mine.zones));
+        let save = tokio::spawn(put_camera_expecting(app.clone(), mine.clone(), expected));
+        while registry.saves().try_read().is_ok() && !save.is_finished() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        store.upsert_camera(&theirs).await.unwrap();
+        drop(other);
+
+        let (status, body) = save.await.unwrap();
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["zones_revision"], zone_revision(&theirs.zones));
+        assert_eq!(
+            store.list_cameras().await.unwrap()[0].zones,
+            theirs.zones,
+            "the queued save overwrote the zones saved ahead of it"
+        );
+    }
+
+    /// `camera` with its v2 dwell set to `dwell_secs`: a policy-only edit.
+    fn with_dwell(
+        mut camera: nexus_config::CameraConfig,
+        dwell_secs: f64,
+    ) -> nexus_config::CameraConfig {
+        if let Some(policy) = camera.behavior.parking_policy_v2.as_mut() {
+            policy.dwell_secs = dwell_secs;
+        }
+        camera
+    }
+
+    /// SPEC-077 — a camera save naming the parking revision it expects saves
+    /// only while the stored parking tuple still has it, checked after the
+    /// zones revision. A policy-only save moves no zones revision, so only
+    /// this sees it: a stale one answers 409 `parking_revision_conflict` with
+    /// the current revision and writes nothing; the current one saves; a save
+    /// naming none saves as before; a camera not stored never matches.
+    #[tokio::test]
+    async fn a_camera_save_expecting_a_stale_parking_revision_conflicts_and_writes_nothing() {
+        use nexus_pipeline::zone_application::{parking_revision, zone_revision};
+        async fn stored(store: &Store) -> (String, Option<nexus_config::ParkingPolicyV2>) {
+            let cams = store.list_cameras().await.unwrap();
+            assert_eq!(cams.len(), 1, "a refused save created a camera");
+            (cams[0].name.clone(), cams[0].behavior.parking_policy_v2)
+        }
+        let (app, store, _dir) = build_test_router(None).await;
+        store_default_camera(&store, true).await;
+        let saved = snapshot_parked(store.list_cameras().await.unwrap()[0].clone());
+        store.upsert_camera(&saved).await.unwrap();
+        let (zones, current) = (zone_revision(&saved.zones), parking_revision(&saved));
+        let before = (saved.name.clone(), saved.behavior.parking_policy_v2);
+
+        let mut edit = with_dwell(saved.clone(), 20.0);
+        edit.name = "renamed".into();
+        let stale = Some(parking_revision(&with_dwell(saved.clone(), 5.0)));
+        let put = |camera, zones, parking| {
+            put_camera_expecting_revisions(app.clone(), camera, zones, parking)
+        };
+        let (status, body) = put(edit.clone(), Some(zones.clone()), stale.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(
+            body,
+            serde_json::json!({ "error": "parking_revision_conflict", "parking_revision": current })
+        );
+        assert_eq!(stored(&store).await, before, "a refused save wrote");
+
+        // The zones are checked first.
+        let (status, body) = put(edit.clone(), Some(zone_revision(&[])), stale).await;
+        assert_eq!(body["error"], "zones_revision_conflict", "{body}");
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(stored(&store).await, before, "a refused save wrote");
+
+        let (status, body) = put(edit.clone(), Some(zones), Some(current)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            stored(&store).await,
+            (edit.name.clone(), edit.behavior.parking_policy_v2)
+        );
+
+        let edit = with_dwell(edit, 30.0);
+        let (status, body) = put(edit.clone(), None, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let after = (edit.name.clone(), edit.behavior.parking_policy_v2);
+        assert_eq!(stored(&store).await, after);
+
+        let mut missing = edit.clone();
+        missing.id += 1;
+        let (status, body) = put(missing, None, Some(parking_revision(&edit))).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(
+            body,
+            serde_json::json!({ "error": "parking_revision_conflict", "parking_revision": null })
+        );
+        assert_eq!(stored(&store).await, after, "a refused save wrote");
+    }
+
+    /// SPEC-077 — the parking expectation is checked inside the same save
+    /// lock: a policy-only save another writer commits while this one waits
+    /// for the lock is seen, so the waiting save conflicts instead of
+    /// overwriting it, though the zones revision it expects still holds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_parking_revision_expectation_is_checked_inside_the_save_lock() {
+        use nexus_pipeline::zone_application::{parking_revision, zone_revision};
+        let (state, store, _dir, _reg, _bus) = build_test_state(None).await;
+        store_default_camera(&store, true).await;
+        let mine = snapshot_parked(store.list_cameras().await.unwrap()[0].clone());
+        store.upsert_camera(&mine).await.unwrap();
+        let theirs = with_dwell(mine.clone(), 20.0);
+        let frame_stats = state.frame_stats.clone();
+        let registry = frame_stats.zone_application();
+        let app = super::router(state);
+
+        // Another writer is mid-save, holding the lock (for reading, so the
+        // save queued behind it shows: a queued writer makes `try_read` fail).
+        let other = registry.saves().read().await;
+        let save = tokio::spawn(put_camera_expecting_revisions(
+            app.clone(),
+            mine.clone(),
+            Some(zone_revision(&mine.zones)),
+            Some(parking_revision(&mine)),
+        ));
+        while registry.saves().try_read().is_ok() && !save.is_finished() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        store.upsert_camera(&theirs).await.unwrap();
+        drop(other);
+
+        let (status, body) = save.await.unwrap();
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "error": "parking_revision_conflict",
+                "parking_revision": parking_revision(&theirs),
+            })
+        );
+        assert_eq!(
+            store.list_cameras().await.unwrap()[0]
+                .behavior
+                .parking_policy_v2,
+            theirs.behavior.parking_policy_v2,
+            "the queued save overwrote the parking settings saved ahead of it"
+        );
+    }
+
+    /// SPEC-088 review 11 — a failed read of the saved zones is no answer.
+    /// While the store cannot list the cameras, every camera's stats, one with
+    /// frames and one without, carry a `read_error` receipt, never an omitted
+    /// one, which a reader takes for an engine that does not report zone
+    /// application and stops asking. Once the store reads again the receipt is
+    /// back, and a row this build cannot read still reads `read_error`.
+    #[tokio::test]
+    async fn camera_stats_report_a_failed_zone_read_as_a_read_error_until_it_recovers() {
+        use serde_json::json;
+
+        async fn get(app: &axum::Router, uri: &str) -> (StatusCode, serde_json::Value) {
+            let mut req = Request::builder()
+                .method(Method::GET)
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(loopback_peer()));
+            let res = app.clone().oneshot(req).await.unwrap();
+            let status = res.status();
+            let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            (status, serde_json::from_slice(&bytes).unwrap_or_default())
+        }
+        /// The single read's `key` receipt, and the batch row's.
+        async fn receipts(
+            app: &axum::Router,
+            id: nexus_types::CameraId,
+            key: &str,
+        ) -> (serde_json::Value, serde_json::Value) {
+            let (status, one) = get(app, &format!("/api/v1/cameras/{id}/stats")).await;
+            assert_eq!(status, StatusCode::OK, "camera {id}: {one}");
+            let (status, all) = get(app, "/api/v1/cameras/stats").await;
+            assert_eq!(status, StatusCode::OK, "{all}");
+            let row = all
+                .as_array()
+                .and_then(|rows| rows.iter().find(|r| r["camera_id"] == id))
+                .map_or(serde_json::Value::Null, |r| r[key].clone());
+            (one[key].clone(), row)
+        }
+        // SPEC-077 — the parking receipt fails its read the same way.
+        const KEYS: [&str; 2] = ["zones_runtime", "parking_runtime"];
+
+        let (state, store, _dir, _reg, _bus) = build_test_state(None).await;
+        store_default_camera(&store, true).await;
+        let camera = store.list_cameras().await.expect("list cameras")[0].clone();
+        let (id, frameless) = (camera.id, camera.id + 1);
+        let epoch = state.frame_stats.begin_session(id);
+        state
+            .frame_stats
+            .observe_frame(id, epoch, chrono::Utc::now(), 512, 288);
+        let app = super::router(state);
+        let read_error = json!({
+            "schema_version": 1,
+            "desired_revision": null,
+            "applied_revision": null,
+            "generation": null,
+            "applied_generation": null,
+            "state": "read_error",
+            "applied_at": null,
+            "error_code": null,
+        });
+
+        sqlx::query("ALTER TABLE cameras RENAME TO cameras_away")
+            .execute(store.pool())
+            .await
+            .expect("make the saved cameras unreadable");
+        for key in KEYS {
+            assert_eq!(
+                receipts(&app, id, key).await,
+                (read_error.clone(), read_error.clone()),
+                "{key}: a camera with frames hid the failed read"
+            );
+            assert_eq!(
+                receipts(&app, frameless, key).await.0,
+                read_error,
+                "{key}: a camera with no frame, saved or not, cannot be told apart while the \
+                 read fails"
+            );
+        }
+
+        sqlx::query("ALTER TABLE cameras_away RENAME TO cameras")
+            .execute(store.pool())
+            .await
+            .expect("make the saved cameras readable again");
+        let mut unreadable = camera.clone();
+        unreadable.id = frameless;
+        store
+            .upsert_camera(&unreadable)
+            .await
+            .expect("save a camera");
+        sqlx::query(
+            "UPDATE cameras SET config_json = json_set(config_json, '$.codec', 'av1') WHERE id = ?",
+        )
+        .bind(frameless)
+        .execute(store.pool())
+        .await
+        .expect("give it a codec this build cannot read");
+        for (key, desired) in KEYS.into_iter().zip([
+            nexus_pipeline::zone_application::zone_revision(&camera.zones),
+            nexus_pipeline::zone_application::parking_revision(&camera),
+        ]) {
+            let (one, row) = receipts(&app, id, key).await;
+            assert_eq!(one, row, "{key}: the batch and the single read disagree");
+            assert_eq!(
+                (&one["state"], &one["desired_revision"]),
+                (&json!("applying"), &json!(desired)),
+                "{key}: the receipt did not recover with the store: {one}"
+            );
+            assert_eq!(
+                receipts(&app, frameless, key).await,
+                (read_error.clone(), read_error.clone()),
+                "{key}: a row this build cannot read hid the failed read"
+            );
+        }
+    }
+
+    /// An admin JSON request from a loopback peer; its status.
+    async fn send_admin(
+        app: axum::Router,
+        token: String,
+        method: Method,
+        uri: String,
+        body: String,
+    ) -> StatusCode {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::from(body))
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(loopback_peer()));
+        app.oneshot(req).await.unwrap().status()
+    }
+
+    /// SPEC-088 — every full-camera writer saves inside the registry's
+    /// boundary. An ONVIF port change reads the camera, waits on the camera,
+    /// then persists: zones B saved and acknowledged while it waited survive
+    /// it, or the store holds A while the registry reads B applied, and a
+    /// later save of B reads applied without a new acknowledgement.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_network_rewrite_waiting_on_the_camera_keeps_a_zone_save() {
+        use axum::response::IntoResponse;
+        use nexus_pipeline::zone_application::zone_revision;
+        const SECRET: &[u8] = b"network-rewrite-zone-save-secret";
+
+        // The camera answers only once released, holding the handler
+        // between its read and its write.
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let stub = {
+            let (entered, release) = (entered.clone(), release.clone());
+            axum::Router::new().fallback(move || {
+                let (entered, release) = (entered.clone(), release.clone());
+                async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    (StatusCode::OK, "<ok/>").into_response()
+                }
+            })
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, stub.into_make_service()).await;
+        });
+
+        let (state, store, _dir, _reg, _bus) = build_test_state(Some(SECRET)).await;
+        let mut a_camera = fleet_test_camera(31, "cam-31");
+        a_camera.zones = vec![snapshot_zone("a", 0.2)];
+        a_camera.onvif = nexus_config::CameraOnvif {
+            endpoint: Some(format!("http://{addr}/onvif/device_service")),
+            username: Some("admin".into()),
+            password: Some(uuid::Uuid::now_v7().to_string()),
+        };
+        store.upsert_camera(&a_camera).await.unwrap();
+        let mut b_camera = a_camera.clone();
+        b_camera.zones = vec![snapshot_zone("b", 0.3)];
+        let b = zone_revision(&b_camera.zones);
+        let frame_stats = state.frame_stats.clone();
+        let registry = frame_stats.zone_application();
+        let app = super::router(state);
+        let token = sign_admin_jwt(SECRET);
+
+        let rewrite = tokio::spawn(send_admin(
+            app.clone(),
+            token.clone(),
+            Method::PUT,
+            "/api/v1/admin/cameras/31/network/safe".into(),
+            serde_json::json!({
+                "action": "set_network_protocols",
+                "protocols": [{ "name": "RTSP", "enabled": true, "port": 8554 }],
+            })
+            .to_string(),
+        ));
+        entered.notified().await;
+        let saved_b = send_admin(
+            app.clone(),
+            token,
+            Method::PUT,
+            "/api/v1/cameras/31".into(),
+            serde_json::to_string(&b_camera).unwrap(),
+        )
+        .await;
+        assert_eq!(saved_b, StatusCode::OK);
+        let g1 = registry.start(31, &b);
+        let b_request = registry.current_request(31, g1).expect("g1 runs B");
+        registry.acknowledge(31, g1, b_request, &b, chrono::Utc::now());
+        release.notify_one();
+        assert_eq!(rewrite.await.unwrap(), StatusCode::OK);
+
+        let saved = store.list_cameras().await.unwrap().remove(0);
+        assert_eq!(
+            saved.ingest.url.port(),
+            Some(8554),
+            "the port rewrite landed"
+        );
+        assert_eq!(
+            saved.zones, b_camera.zones,
+            "the rewrite wrote back the zones it read before B was saved and acknowledged"
+        );
+    }
+
+    /// SPEC-088 — what every read-modify-write of a camera's whole row must
+    /// do: take the save lock before it reads the row, and commit and
+    /// request only under it. Holds the lock for reading, so `writer` has to
+    /// queue for it, and once it has (a queued writer takes every free
+    /// permit, so `try_read` fails) checks it has not committed. Zone save
+    /// `b_camera` then lands ahead of it, and the writer must write B's zones
+    /// back, not a row it read before it queued. Returns the row it left.
+    async fn write_behind_a_zone_save(
+        store: &Store,
+        registry: &nexus_pipeline::zone_application::ZoneApplicationRegistry,
+        b_camera: &nexus_config::CameraConfig,
+        writer: impl std::future::Future<Output = StatusCode> + Send + 'static,
+    ) -> nexus_config::CameraConfig {
+        let row = || async move {
+            let cameras = store.list_cameras().await.unwrap();
+            cameras.into_iter().find(|c| c.id == b_camera.id).unwrap()
+        };
+        let before = serde_json::to_value(row().await).unwrap();
+        let reading = registry.saves().read().await;
+        let writer = tokio::spawn(writer);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while registry.saves().try_read().is_ok() {
+            assert!(
+                !writer.is_finished() && std::time::Instant::now() < deadline,
+                "the writer never queued for the save lock"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let while_queued = serde_json::to_value(row().await).unwrap();
+        store.upsert_camera(b_camera).await.unwrap();
+        registry.request(
+            b_camera.id,
+            &nexus_pipeline::zone_application::zone_revision(&b_camera.zones),
+            b_camera.ingest.enabled,
+        );
+        drop(reading);
+        assert_eq!(writer.await.unwrap(), StatusCode::OK);
+        assert_eq!(
+            while_queued, before,
+            "the writer committed before it held the save lock"
+        );
+        let after = row().await;
+        assert_eq!(
+            after.zones, b_camera.zones,
+            "the writer wrote back zones it read before it held the save lock"
+        );
+        after
+    }
+
+    /// SPEC-088 — as above for a fleet push of text prompts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fleet_push_across_a_zone_save_keeps_the_save() {
+        const SECRET: &[u8] = b"fleet-push-zone-save-secret";
+        let (state, store, _dir, _reg, _bus) = build_test_state(Some(SECRET)).await;
+        let mut b_camera = fleet_test_camera(1, "front");
+        store.upsert_camera(&b_camera).await.unwrap();
+        b_camera.zones = vec![snapshot_zone("b", 0.3)];
+        let frame_stats = state.frame_stats.clone();
+        let app = super::router(state);
+        let push = async move {
+            fleet_apply(&app, SECRET, "text_prompts", serde_json::json!(["person"]))
+                .await
+                .status()
+        };
+        let saved =
+            write_behind_a_zone_save(&store, frame_stats.zone_application(), &b_camera, push).await;
+        assert_eq!(saved.detector.prompts, vec!["person"], "the push landed");
+    }
+
+    /// SPEC-088 — as above for a fleet push of the detector config.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fleet_detector_config_across_a_zone_save_keeps_the_save() {
+        const SECRET: &[u8] = b"fleet-detector-config-zone-save-secret";
+        let (state, store, _dir, _reg, _bus) = build_test_state(Some(SECRET)).await;
+        let mut b_camera = fleet_test_camera(1, "front");
+        store.upsert_camera(&b_camera).await.unwrap();
+        b_camera.zones = vec![snapshot_zone("b", 0.3)];
+        let frame_stats = state.frame_stats.clone();
+        let app = super::router(state);
+        let push = async move {
+            let model = serde_json::json!({ "kind": "yolo", "preset": "640" });
+            fleet_apply(&app, SECRET, "detector_config", model)
+                .await
+                .status()
+        };
+        let saved =
+            write_behind_a_zone_save(&store, frame_stats.zone_application(), &b_camera, push).await;
+        assert_eq!(
+            saved.detector.model_override.map(|m| m.kind).as_deref(),
+            Some("yolo"),
+            "the push landed"
+        );
+    }
+
+    /// SPEC-088 — as above for a reprobe apply, which probes before it takes
+    /// the lock and reads the rows it writes back only once it holds it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reprobe_apply_across_a_zone_save_keeps_the_save() {
+        let onvif = serve_onvif_media_stub().await;
+        let (mut state, store, _dir, _reg, _bus) = build_test_state(None).await;
+        state.current_inference_model = Arc::new(wide_default_model());
+        let endpoint = format!("http://{onvif}/onvif/device_service");
+        seed_onvif_camera(&store, 1, Some(&endpoint)).await;
+        let mut b_camera = store.list_cameras().await.unwrap().remove(0);
+        b_camera.zones = vec![snapshot_zone("b", 0.3)];
+        let frame_stats = state.frame_stats.clone();
+        let app = super::router(state);
+        let apply = async move {
+            let mut req = Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/cameras/reprobe/apply")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"camera_ids":[1]}"#))
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(loopback_peer()));
+            app.oneshot(req).await.unwrap().status()
+        };
+        let saved =
+            write_behind_a_zone_save(&store, frame_stats.zone_application(), &b_camera, apply)
+                .await;
+        assert!(
+            saved
+                .ingest
+                .analysis_url
+                .is_some_and(|u| u.path().ends_with("/third")),
+            "the reprobe landed"
+        );
+    }
+
+    /// SPEC-088 — as above for an ONVIF network rewrite, which reads the
+    /// camera and calls it before it takes the lock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_network_rewrite_across_a_zone_save_keeps_the_save() {
+        use axum::response::IntoResponse;
+        const SECRET: &[u8] = b"network-rewrite-across-zone-save-secret";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stub =
+            axum::Router::new().fallback(|| async { (StatusCode::OK, "<ok/>").into_response() });
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, stub.into_make_service()).await;
+        });
+        let (state, store, _dir, _reg, _bus) = build_test_state(Some(SECRET)).await;
+        let mut b_camera = fleet_test_camera(31, "cam-31");
+        b_camera.onvif = nexus_config::CameraOnvif {
+            endpoint: Some(format!("http://{addr}/onvif/device_service")),
+            username: Some("admin".into()),
+            password: Some(uuid::Uuid::now_v7().to_string()),
+        };
+        store.upsert_camera(&b_camera).await.unwrap();
+        b_camera.zones = vec![snapshot_zone("b", 0.3)];
+        let frame_stats = state.frame_stats.clone();
+        let rewrite = send_admin(
+            super::router(state),
+            sign_admin_jwt(SECRET),
+            Method::PUT,
+            "/api/v1/admin/cameras/31/network/safe".into(),
+            serde_json::json!({
+                "action": "set_network_protocols",
+                "protocols": [{ "name": "RTSP", "enabled": true, "port": 8554 }],
+            })
+            .to_string(),
+        );
+        let saved =
+            write_behind_a_zone_save(&store, frame_stats.zone_application(), &b_camera, rewrite)
+                .await;
+        assert_eq!(saved.ingest.url.port(), Some(8554), "the rewrite landed");
+    }
+
+    /// SPEC-089 — a camera write as the cloud and the local UI send it: the
+    /// camera's JSON, with `expected_recording_policy_revision` beside it
+    /// when given. Its status and JSON body.
+    async fn send_camera(
+        app: &axum::Router,
+        token: &str,
+        method: Method,
+        uri: &str,
+        mut camera: serde_json::Value,
+        expected: Option<&str>,
+    ) -> (StatusCode, serde_json::Value) {
+        if let Some(expected) = expected {
+            camera["expected_recording_policy_revision"] = expected.into();
+        }
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::from(camera.to_string()))
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(loopback_peer()));
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let body = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, body)
+    }
+
+    /// SPEC-089 — camera `id` as `GET /api/v1/admin/cameras` lists it.
+    async fn listed_camera(app: &axum::Router, token: &str, id: i64) -> serde_json::Value {
+        let mut req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/admin/cameras")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(loopback_peer()));
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let cameras: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
+        cameras
+            .into_iter()
+            .find(|c| c["id"] == id)
+            .expect("the camera is listed")
+    }
+
+    /// SPEC-089 — the engine's default camera created through the admin API
+    /// with a revision of the client's own, which it must not keep; its id
+    /// and the camera as listed.
+    async fn create_policy_camera(app: &axum::Router, token: &str) -> (i64, serde_json::Value) {
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let cfg = nexus_config::Config::load(repo_root.join(crate::DEFAULT_CONFIG))
+            .expect("load the engine's default config");
+        let mut camera = serde_json::to_value(&cfg.cameras[0]).unwrap();
+        camera["recording_policy_revision"] = "client-chosen".into();
+        let (status, created) = send_camera(
+            app,
+            token,
+            Method::POST,
+            "/api/v1/admin/cameras",
+            camera,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let id = created["id"].as_i64().unwrap();
+        let listed = listed_camera(app, token, id).await;
+        assert_eq!(
+            created["recording_policy_revision"], listed["recording_policy_revision"],
+            "the create answers the revision it saved"
+        );
+        (id, listed)
+    }
+
+    fn with_policy(camera: &serde_json::Value, mode: &str) -> serde_json::Value {
+        let mut camera = camera.clone();
+        camera["recording_policy"] = serde_json::json!({ "mode": mode });
+        camera
+    }
+
+    fn revision(camera: &serde_json::Value) -> String {
+        camera["recording_policy_revision"]
+            .as_str()
+            .expect("a revision")
+            .to_owned()
+    }
+
+    fn policy_conflict() -> (StatusCode, serde_json::Value) {
+        (
+            StatusCode::CONFLICT,
+            serde_json::json!({ "error": "recording_policy_conflict" }),
+        )
+    }
+
+    /// SPEC-089 — the compare-and-set rules of a camera write, one by one:
+    /// the revision is the engine's; a supplied expected revision is checked
+    /// even when the policy is unchanged; a policy change needs the current
+    /// one and saves a new one with it; a refused write changes nothing and
+    /// names no revision. The local route runs the same handler.
+    #[tokio::test]
+    async fn a_camera_write_compares_and_sets_the_recording_policy() {
+        const SECRET: &[u8] = b"recording-policy-cas-secret";
+        let (app, _store, _dir) = build_test_router(Some(SECRET)).await;
+        let token = sign_admin_jwt(SECRET);
+        let (id, read) = create_policy_camera(&app, &token).await;
+        let r0 = revision(&read);
+        assert!(r0 != "client-chosen" && !r0.is_empty(), "{read}");
+        assert_eq!(read.get("recording_policy"), None, "absent is legacy");
+        let uri = format!("/api/v1/admin/cameras/{id}");
+
+        // Policy unchanged, no expected revision: an unrelated edit lands, the
+        // revision stays, a forged one is ignored, and an explicit default
+        // legacy is the absent policy, kept as saved.
+        let mut edit = with_policy(&read, "legacy");
+        edit["name"] = "renamed".into();
+        edit["recording_policy_revision"] = "forged".into();
+        let (status, body) = send_camera(&app, &token, Method::PUT, &uri, edit, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let read = listed_camera(&app, &token, id).await;
+        assert_eq!(read["name"], "renamed");
+        assert_eq!(revision(&read), r0);
+        assert_eq!(read.get("recording_policy"), None);
+
+        // A supplied expected revision is checked even when nothing changes.
+        let mut stale = read.clone();
+        stale["name"] = "stale".into();
+        let refused = send_camera(&app, &token, Method::PUT, &uri, stale, Some("old")).await;
+        assert_eq!(refused, policy_conflict());
+        // A policy change needs one.
+        let shadow = with_policy(&read, "shadow");
+        let refused = send_camera(&app, &token, Method::PUT, &uri, shadow.clone(), None).await;
+        assert_eq!(refused, policy_conflict());
+        assert_eq!(
+            listed_camera(&app, &token, id).await,
+            read,
+            "a refused write changes nothing"
+        );
+
+        // With the current one, the policy and a new revision land in one
+        // write, and nothing else moves.
+        let (status, body) = send_camera(&app, &token, Method::PUT, &uri, shadow, Some(&r0)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let after = listed_camera(&app, &token, id).await;
+        let r1 = revision(&after);
+        assert_ne!(r1, r0);
+        assert_eq!(revision(&body), r1, "the answer names the saved revision");
+        assert_eq!(
+            after["recording_policy"],
+            serde_json::json!({ "mode": "shadow", "analysis_stale_after_ms": 10_000 })
+        );
+        let without_policy = |camera: &serde_json::Value| {
+            let mut camera = camera.clone();
+            let fields = camera.as_object_mut().unwrap();
+            fields.remove("recording_policy");
+            fields.remove("recording_policy_revision");
+            camera
+        };
+        assert_eq!(
+            without_policy(&after),
+            without_policy(&read),
+            "a policy change alters no detector, encoder or other field"
+        );
+
+        // The old revision is stale now, through the local route as well.
+        let local = format!("/api/v1/cameras/{id}");
+        let refused =
+            send_camera(&app, &token, Method::PUT, &local, after.clone(), Some(&r0)).await;
+        assert_eq!(refused, policy_conflict());
+        let (status, _) =
+            send_camera(&app, &token, Method::PUT, &local, after.clone(), Some(&r1)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            listed_camera(&app, &token, id).await,
+            after,
+            "an unchanged policy keeps its revision"
+        );
+    }
+
+    /// SPEC-089 — the policy-only write: a rename another operator saved
+    /// after this writer's read survives; a stale revision is a 409 that
+    /// changes nothing; an unknown camera is a 404; the answer is the saved
+    /// camera with the new policy and revision; the local route matches; and
+    /// `recording_policy_write_v1` and the cloud's camera `settings.write`
+    /// mapping both stand behind it.
+    #[tokio::test]
+    async fn a_policy_only_write_keeps_a_concurrent_rename() {
+        use nexus_cloud_client::actor_token::{EnvelopeContext, VerifiedActor};
+        const SECRET: &[u8] = b"recording-policy-write-secret";
+        let (app, _store, _dir) = build_test_router(Some(SECRET)).await;
+        let token = sign_admin_jwt(SECRET);
+        let (id, read) = create_policy_camera(&app, &token).await;
+        let r0 = revision(&read);
+        let policy_uri = format!("/api/v1/admin/cameras/{id}/recording-policy");
+        let policy = |mode: &str, expected: &str| {
+            serde_json::json!({
+                "recording_policy": { "mode": mode },
+                "expected_recording_policy_revision": expected,
+            })
+        };
+
+        // Another operator renames the camera after this writer's read.
+        let mut renamed = read.clone();
+        renamed["name"] = "renamed by another operator".into();
+        let uri = format!("/api/v1/admin/cameras/{id}");
+        let (status, _) = send_camera(&app, &token, Method::PUT, &uri, renamed, None).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, body) = send_camera(
+            &app,
+            &token,
+            Method::PUT,
+            &policy_uri,
+            policy("shadow", &r0),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let after = listed_camera(&app, &token, id).await;
+        assert_eq!(after["name"], "renamed by another operator");
+        assert_eq!(after["recording_policy"]["mode"], "shadow");
+        let r1 = revision(&after);
+        assert_ne!(r1, r0);
+        assert_eq!(body, after, "the answer is the saved camera");
+
+        // The old revision is stale: 409, nothing changes, locally too.
+        for uri in [
+            policy_uri.clone(),
+            format!("/api/v1/cameras/{id}/recording-policy"),
+        ] {
+            let refused = send_camera(
+                &app,
+                &token,
+                Method::PUT,
+                &uri,
+                policy("observed", &r0),
+                None,
+            )
+            .await;
+            assert_eq!(refused, policy_conflict(), "{uri}");
+        }
+        assert_eq!(listed_camera(&app, &token, id).await, after);
+        let (status, _) = send_camera(
+            &app,
+            &token,
+            Method::PUT,
+            &format!("/api/v1/cameras/{id}/recording-policy"),
+            policy("observed", &r1),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            listed_camera(&app, &token, id).await["recording_policy"]["mode"],
+            "observed"
+        );
+
+        // An unknown camera, and a full camera body, are refused.
+        let (status, _) = send_camera(
+            &app,
+            &token,
+            Method::PUT,
+            "/api/v1/admin/cameras/999999/recording-policy",
+            policy("shadow", &r0),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) =
+            send_camera(&app, &token, Method::PUT, &policy_uri, after.clone(), None).await;
+        assert!(status.is_client_error(), "{status}");
+
+        assert!(crate::cloud_tunnel::heartbeat_caps(None, false, false)
+            .iter()
+            .any(|c| c == "recording_policy_write_v1"));
+        let allows = |perm: &str| {
+            VerifiedActor {
+                sub: "human".into(),
+                role: "viewer".into(),
+                perm: Some(perm.into()),
+                jti: "jti".into(),
+                org_id: "org".into(),
+                actor_org_id: None,
+            }
+            .allows_rpc(
+                EnvelopeContext {
+                    method: "PUT",
+                    path: "/admin/cameras/7/recording-policy",
+                },
+                Some(br#"{"recording_policy":{"mode":"observed"}}"#),
+                false,
+            )
+        };
+        assert!(allows("settings.write"));
+        assert!(!allows("settings.read"));
+    }
+
+    /// SPEC-089 R-9 — two policy changes made from one read: exactly one
+    /// lands, and the saved camera is the one it wrote.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_policy_changes_from_one_read_let_exactly_one_through() {
+        const SECRET: &[u8] = b"recording-policy-race-secret";
+        let (app, _store, _dir) = build_test_router(Some(SECRET)).await;
+        let token = sign_admin_jwt(SECRET);
+        let (id, read) = create_policy_camera(&app, &token).await;
+        let r0 = revision(&read);
+        let write = |mode: &'static str| {
+            let (app, token, read, r0) = (app.clone(), token.clone(), read.clone(), r0.clone());
+            tokio::spawn(async move {
+                let uri = format!("/api/v1/admin/cameras/{id}");
+                let body = with_policy(&read, mode);
+                (
+                    mode,
+                    send_camera(&app, &token, Method::PUT, &uri, body, Some(&r0)).await,
+                )
+            })
+        };
+        let (a, b) = (write("shadow"), write("observed"));
+        let answers = [a.await.unwrap(), b.await.unwrap()];
+        let landed: Vec<_> = answers
+            .iter()
+            .filter(|(_, (status, _))| *status == StatusCode::OK)
+            .collect();
+        assert_eq!(landed.len(), 1, "{answers:?}");
+        assert!(
+            answers
+                .iter()
+                .any(|(_, answer)| *answer == policy_conflict()),
+            "{answers:?}"
+        );
+        let (mode, (_, body)) = landed[0];
+        let saved = listed_camera(&app, &token, id).await;
+        assert_eq!(saved["recording_policy"]["mode"], *mode);
+        assert_eq!(revision(&saved), revision(body));
+    }
+
+    /// SPEC-089 — the two-operator race: B read the camera observed; A rolls
+    /// it back to legacy; B's enable toggle, sent with B's cached observed
+    /// policy and a stale or no expected revision, is refused and legacy
+    /// stays. The rollback is a policy ABA (legacy, observed, legacy) and
+    /// gets a new revision each time, so the first legacy's is stale too.
+    #[tokio::test]
+    async fn a_stale_enable_toggle_cannot_undo_a_rollback() {
+        const SECRET: &[u8] = b"recording-policy-rollback-secret";
+        let (app, _store, _dir) = build_test_router(Some(SECRET)).await;
+        let token = sign_admin_jwt(SECRET);
+        let (id, read) = create_policy_camera(&app, &token).await;
+        let uri = format!("/api/v1/admin/cameras/{id}");
+        let r0 = revision(&read);
+        let observed = with_policy(&read, "observed");
+        let (status, _) = send_camera(&app, &token, Method::PUT, &uri, observed, Some(&r0)).await;
+        assert_eq!(status, StatusCode::OK);
+        let b_read = listed_camera(&app, &token, id).await;
+        let r1 = revision(&b_read);
+
+        let rollback = with_policy(&b_read, "legacy");
+        let (status, _) = send_camera(&app, &token, Method::PUT, &uri, rollback, Some(&r1)).await;
+        assert_eq!(status, StatusCode::OK, "A's rollback");
+        let rolled_back = listed_camera(&app, &token, id).await;
+        let r2 = revision(&rolled_back);
+        assert!(r0 != r1 && r1 != r2 && r0 != r2, "{r0} {r1} {r2}");
+
+        let mut toggle = b_read.clone();
+        toggle["enabled"] = false.into();
+        for expected in [Some(r1.as_str()), None] {
+            let refused =
+                send_camera(&app, &token, Method::PUT, &uri, toggle.clone(), expected).await;
+            assert_eq!(refused, policy_conflict(), "B expecting {expected:?}");
+        }
+        let unchanged = rolled_back.clone();
+        let refused = send_camera(&app, &token, Method::PUT, &uri, unchanged, Some(&r0)).await;
+        assert_eq!(refused, policy_conflict(), "the first legacy's revision");
+        assert_eq!(
+            listed_camera(&app, &token, id).await,
+            rolled_back,
+            "legacy, enabled and A's revision intact"
+        );
+    }
+
+    /// SPEC-089 — every camera writer other than the camera write itself
+    /// (a reprobe apply, fleet pushes, an ONVIF network rewrite) keeps the
+    /// camera's recording policy and its revision exactly.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn other_camera_writers_keep_the_recording_policy_and_its_revision() {
+        use axum::response::IntoResponse;
+        use nexus_config::{RecordingPolicyConfig, RecordingPolicyMode};
+        const SECRET: &[u8] = b"recording-policy-other-writers-secret";
+        async fn policies(store: &Store) -> Vec<(i64, Option<RecordingPolicyConfig>, String)> {
+            let cameras = store.list_cameras().await.unwrap();
+            cameras
+                .into_iter()
+                .map(|c| {
+                    let b = c.behavior;
+                    (c.id, b.recording_policy, b.recording_policy_revision)
+                })
+                .collect()
+        }
+        let media = serve_onvif_media_stub().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let device = listener.local_addr().unwrap();
+        let stub =
+            axum::Router::new().fallback(|| async { (StatusCode::OK, "<ok/>").into_response() });
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, stub.into_make_service()).await;
+        });
+        let (mut state, store, _dir, _reg, _bus) = build_test_state(Some(SECRET)).await;
+        state.current_inference_model = Arc::new(wide_default_model());
+        for (id, addr, mode) in [
+            (1, media, RecordingPolicyMode::Shadow),
+            (31, device, RecordingPolicyMode::Observed),
+        ] {
+            let endpoint = format!("http://{addr}/onvif/device_service");
+            seed_onvif_camera(&store, id, Some(&endpoint)).await;
+            let mut camera = store.list_cameras().await.unwrap().pop().unwrap();
+            camera.behavior.recording_policy = Some(RecordingPolicyConfig {
+                mode,
+                analysis_stale_after_ms: 4_000,
+            });
+            camera.behavior.recording_policy_revision = format!("rev-{id}");
+            store.upsert_camera(&camera).await.unwrap();
+        }
+        let kept = policies(&store).await;
+        let app = super::router(state);
+        let token = sign_admin_jwt(SECRET);
+
+        let reprobe = send_admin(
+            app.clone(),
+            token.clone(),
+            Method::POST,
+            "/api/v1/admin/cameras/reprobe/apply".into(),
+            r#"{"camera_ids":[1]}"#.into(),
+        )
+        .await;
+        assert_eq!(reprobe, StatusCode::OK);
+        assert!(
+            store.list_cameras().await.unwrap()[0]
+                .ingest
+                .analysis_url
+                .is_some(),
+            "the reprobe landed"
+        );
+        assert_eq!(policies(&store).await, kept, "a reprobe apply");
+
+        let prompts =
+            fleet_apply(&app, SECRET, "text_prompts", serde_json::json!(["person"])).await;
+        assert_eq!(prompts.status(), StatusCode::OK);
+        assert_eq!(policies(&store).await, kept, "a fleet text_prompts push");
+        let model = serde_json::json!({ "kind": "yolo", "preset": "640" });
+        let detector = fleet_apply(&app, SECRET, "detector_config", model).await;
+        assert_eq!(detector.status(), StatusCode::OK);
+        assert_eq!(policies(&store).await, kept, "a fleet detector_config push");
+
+        let rewrite = send_admin(
+            app,
+            token,
+            Method::PUT,
+            "/api/v1/admin/cameras/31/network/safe".into(),
+            serde_json::json!({
+                "action": "set_network_protocols",
+                "protocols": [{ "name": "RTSP", "enabled": true, "port": 8554 }],
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(rewrite, StatusCode::OK);
+        assert_eq!(
+            store.list_cameras().await.unwrap()[1].ingest.url.port(),
+            Some(8554),
+            "the rewrite landed"
+        );
+        assert_eq!(policies(&store).await, kept, "an ONVIF network rewrite");
     }
 
     // Regression: the cloud UI sends `POST /api/v1/admin/cameras`
@@ -10197,15 +13769,42 @@ mod tests {
         assert_eq!(after["mode"], "tone");
     }
 
-    /// Every RTP payload the speaker received, the opening silent frame dropped.
-    fn rtp_frames(rtp: &tokio::net::UdpSocket) -> Vec<Vec<u8>> {
+    /// Every RTP payload the speaker has received since the last drain.
+    fn drain_rtp(rtp: &tokio::net::UdpSocket) -> Vec<Vec<u8>> {
         let mut buf = [0u8; 2048];
         let mut frames = Vec::new();
         while let Ok(n) = rtp.try_recv(&mut buf) {
             frames.push(buf[12..n].to_vec());
         }
+        frames
+    }
+
+    /// Every RTP payload the speaker received, the opening silent frame dropped.
+    fn rtp_frames(rtp: &tokio::net::UdpSocket) -> Vec<Vec<u8>> {
+        let mut frames = drain_rtp(rtp);
         frames.remove(0);
         frames
+    }
+
+    /// `before` is what the speaker had received (`rtp_frames`) when a mute
+    /// returned mid-chime: every frame received since is silent but one. The
+    /// handler sets the call's gain before it replies and `SipCall::send_frame`
+    /// reads it once per frame, just before sending, so only the frame the play
+    /// loop had already built can still carry the old level.
+    #[track_caller]
+    fn assert_silent_after(before: &[Vec<u8>], rtp: &tokio::net::UdpSocket) {
+        const IN_FLIGHT: usize = 1;
+        assert!(!is_silent(&before[0]), "audible before the change");
+        // The 2 s chime is 100 frames; its silent tail would prove nothing.
+        assert!(
+            before.len() + IN_FLIGHT < 100,
+            "the change landed mid-chime"
+        );
+        let after = drain_rtp(rtp);
+        assert!(
+            after.iter().skip(IN_FLIGHT).all(|f| is_silent(f)),
+            "silent after it"
+        );
     }
 
     fn is_silent(frame: &[u8]) -> bool {
@@ -10659,6 +14258,7 @@ mod tests {
             serde_json::json!({ "volume": 0, "boost": true, "auto_max_per_hour": 3 }),
         )
         .await;
+        let before = rtp_frames(&rtp);
         assert_eq!(status, StatusCode::OK, "{body}");
         let out = speaker_json(&body);
         assert_eq!(out["volume"], 0);
@@ -10677,9 +14277,7 @@ mod tests {
         assert_eq!(sip_methods(&seen), ["INVITE", "ACK", "BYE"]);
         assert!(started.elapsed() >= std::time::Duration::from_millis(1500));
         wait_idle(&app, std::time::Duration::from_secs(1)).await;
-        let frames = rtp_frames(&rtp);
-        assert!(!is_silent(&frames[0]), "audible before the change");
-        assert!(frames[20..].iter().all(|f| is_silent(f)), "silent after it");
+        assert_silent_after(&before, &rtp);
 
         let stored = store.speaker_output(speaker).await.unwrap();
         assert_eq!(
@@ -10763,6 +14361,7 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         let (status, body) = volume(1, mute).await;
+        let before = rtp_frames(&rtp);
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(speaker_json(&body)["volume"], 0);
 
@@ -10771,9 +14370,7 @@ mod tests {
             .unwrap()
             .unwrap();
         wait_idle(&app, std::time::Duration::from_secs(1)).await;
-        let frames = rtp_frames(&rtp);
-        assert!(!is_silent(&frames[0]), "audible before the change");
-        assert!(frames[20..].iter().all(|f| is_silent(f)), "silent after it");
+        assert_silent_after(&before, &rtp);
 
         // Not persisted: the speaker keeps its own volume.
         assert_eq!(store.speaker_output(speaker).await.unwrap().volume, 100);
@@ -12764,5 +16361,57 @@ mod tests {
             stopped.elapsed() >= std::time::Duration::from_secs(2),
             "hung up on the idle limit"
         );
+    }
+
+    async fn get_storage_json(app: axum::Router) -> serde_json::Value {
+        let mut req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/storage")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(loopback_peer()));
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), 256 * 1024).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    /// SPEC-090 — the storage-status read carries the versioned
+    /// `recording_delivery` snapshot, and a failed read leaves it `null`
+    /// instead of zero-filling it; the rest of the response is unchanged.
+    #[tokio::test]
+    async fn storage_response_carries_recording_delivery_snapshot_or_null() {
+        let (state, store, _dir, _reg, _bus) = build_test_state(None).await;
+        let app = super::router(state);
+
+        let body = get_storage_json(app.clone()).await;
+        let rd = &body["recording_delivery"];
+        assert_eq!(rd["schema_version"], 1, "{body}");
+        assert!(rd["sampled_at"].is_string(), "{body}");
+        assert_eq!(rd["ordinary"]["ready"]["count"], 0, "{body}");
+        assert!(rd["ordinary"]["ready"]["oldest_capture_at"].is_null());
+        assert!(rd["ordinary"]["quarantined"].is_object());
+        assert!(rd["alert"]["quarantined"].is_null(), "unsupported is null");
+        assert_eq!(rd["windows"][0]["window_seconds"], 3600);
+        assert_eq!(rd["windows"][1]["window_seconds"], 86400);
+        assert!(rd["since_window_end"]["ordinary"].is_object(), "{body}");
+        assert!(
+            rd["ordinary"]["in_flight"].is_null(),
+            "no uploader runs here: cannot tell"
+        );
+        store.track_transfers(nexus_store::RecordingSource::Ordinary);
+        let body = get_storage_json(app.clone()).await;
+        let flight = &body["recording_delivery"]["ordinary"]["in_flight"];
+        assert_eq!(flight["count"], 0, "{body}");
+        assert!(body["recording_delivery"]["alert"]["in_flight"].is_null());
+        assert!(body["hot"].is_object() && body["usb"].is_object());
+
+        sqlx::query("DROP TABLE recording_delivery_baseline")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let body = get_storage_json(app).await;
+        assert!(body["recording_delivery"].is_null(), "{body}");
+        assert!(body["hot"].is_object(), "the rest still answers: {body}");
     }
 }

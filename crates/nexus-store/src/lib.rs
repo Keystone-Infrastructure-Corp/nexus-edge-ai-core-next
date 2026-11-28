@@ -17,6 +17,8 @@ pub mod fleet;
 pub mod metrics;
 pub mod motion;
 pub mod outbox;
+pub mod recording_activity;
+pub mod recording_delivery;
 pub mod sessions;
 pub mod sinks;
 pub mod speakers;
@@ -28,11 +30,17 @@ pub use audit::{AuditActorKind, AuditEntry, AuditFilter, AuditOutcome, NewAuditE
 pub use entity::{EntityLocalRecord, EntityLocalUpsert};
 pub use fleet::{FleetManagedMarker, FleetMarkerWrite};
 pub use motion::{
-    ClipClose, ClipColdMark, ClipId, ClipRow, ColdReplicaRow, ColdReplicaStats, DeleteBackendError,
-    MotionEventId, MotionEventKind, MotionEventRow, MotionHistogramBucket, NewClip, NewMotionEvent,
-    PerCameraClipStats, StorageBackendRow,
+    ClipClose, ClipColdMark, ClipDamage, ClipId, ClipRow, ColdReplicaRow, ColdReplicaStats,
+    DeleteBackendError, MotionEventId, MotionEventKind, MotionEventRow, MotionHistogramBucket,
+    NewClip, NewMotionEvent, PerCameraClipStats, StorageBackendRow,
 };
 pub use outbox::{OutboxRow, OutboxSinkCounts, OutboxStatus, SuppressionReason};
+pub use recording_activity::{RecordingActivityEpisode, RecordingActivityMinute};
+pub use recording_delivery::{
+    CameraDelivery, DeliveryCounters, DeliveryQueue, DeliveryWindow, InFlight, PartitionTotals,
+    QueuePartition, RecordingDeliverySnapshot, RecordingSource, SourceCounters, TransferGuard,
+    ALERT_COLD_RETRY_SECS,
+};
 pub use sessions::{NewRefreshToken, RefreshToken, RefreshTokenId, SessionsError};
 pub use speakers::SpeakerOutput;
 pub use talkdown::{
@@ -228,6 +236,14 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0040_talkdown_library",
         include_str!("../migrations/0040_talkdown_library.sql"),
     ),
+    (
+        "0041_recording_delivery",
+        include_str!("../migrations/0041_recording_delivery.sql"),
+    ),
+    (
+        "0042_recording_activity_diagnostics",
+        include_str!("../migrations/0042_recording_activity_diagnostics.sql"),
+    ),
 ];
 
 #[derive(Debug, Error)]
@@ -263,6 +279,15 @@ pub trait EventStore: Send + Sync {
 #[derive(Clone)]
 pub struct Store {
     pool: SqlitePool,
+    /// SPEC-090 accounting state that lives only in this process.
+    delivery: Arc<recording_delivery::DeliveryState>,
+}
+
+/// SPEC-089 — a new opaque `recording_policy_revision`: 32 hex digits of a
+/// UUIDv7 (time-ordered, random below), unique per call and carrying nothing
+/// of the camera.
+pub fn new_recording_policy_revision() -> String {
+    uuid::Uuid::now_v7().simple().to_string()
 }
 
 impl Store {
@@ -293,8 +318,51 @@ impl Store {
         } else {
             pool
         };
+        Self::assign_recording_policy_revisions(&mut *pool.acquire().await?).await?;
 
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            delivery: Arc::default(),
+        })
+    }
+
+    /// SPEC-089 — persist a `recording_policy_revision` for every camera row
+    /// saved without one (by an older build, or the TOML seed), so reads
+    /// report one token until the policy changes instead of inventing one
+    /// per read. A row that is not a JSON object is left as it is: this build
+    /// cannot read it anyway ([`Store::list_readable_cameras`]).
+    async fn assign_recording_policy_revisions(
+        conn: &mut sqlx::SqliteConnection,
+    ) -> Result<(), StoreError> {
+        let rows = sqlx::query("SELECT id, config_json FROM cameras")
+            .fetch_all(&mut *conn)
+            .await?;
+        for row in rows {
+            let id: CameraId = row.try_get(0)?;
+            let missing = row
+                .try_get::<&str, _>(1)
+                .ok()
+                .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+                .and_then(|camera| {
+                    camera.as_object().map(|camera| {
+                        camera
+                            .get("recording_policy_revision")
+                            .and_then(serde_json::Value::as_str)
+                            .is_none_or(str::is_empty)
+                    })
+                });
+            if missing == Some(true) {
+                sqlx::query(
+                    "UPDATE cameras SET config_json = \
+                     json_set(config_json, '$.recording_policy_revision', ?) WHERE id = ?",
+                )
+                .bind(new_recording_policy_revision())
+                .bind(id)
+                .execute(&mut *conn)
+                .await?;
+            }
+        }
+        Ok(())
     }
 
     async fn build_pool(opts: SqliteConnectOptions) -> Result<SqlitePool, StoreError> {
@@ -449,6 +517,7 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         }
+        Self::assign_recording_policy_revisions(&mut tx).await?;
         for rule in &cfg.rules.inline {
             let json = serde_json::to_string(rule)?;
             sqlx::query(
@@ -565,6 +634,8 @@ impl Store {
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         cam: &mut CameraConfig,
     ) -> Result<(), StoreError> {
+        // SPEC-089 — server-owned: a create keeps no revision it was sent.
+        cam.behavior.recording_policy_revision = new_recording_policy_revision();
         // Insert with NULL id to trigger rowid auto-assignment.
         // `config_json` is provisionally serialised with whatever
         // id the caller passed in (usually 0) — we rewrite it
@@ -593,7 +664,8 @@ impl Store {
     }
 
     pub async fn delete_camera(&self, id: CameraId) -> Result<(), StoreError> {
-        let mut tx = self.pool.begin().await?;
+        // IMMEDIATE: the SPEC-090 loss count reads before the first write.
+        let mut tx = self.begin_tx().await?;
         self.delete_camera_tx(&mut tx, id).await?;
         tx.commit().await?;
         Ok(())
@@ -606,6 +678,8 @@ impl Store {
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         id: CameraId,
     ) -> Result<(), StoreError> {
+        // SPEC-090 — the cascade below drops the camera's upload queue.
+        self.record_camera_loss(tx, id).await?;
         sqlx::query("DELETE FROM cameras WHERE id = ?")
             .bind(id)
             .execute(&mut **tx)
