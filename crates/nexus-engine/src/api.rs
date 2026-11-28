@@ -3153,6 +3153,9 @@ struct CameraFrameStatsView {
     /// Total stage-2 detections (post per-camera prompts whitelist)
     /// merged into the tracker input across all `tile_invocations`.
     tile_detections_added: u64,
+    /// The share of `tile_detections_added` found by discovery cells;
+    /// the rest came from density tiles.
+    tile_discovery_detections_added: u64,
     /// Cumulative wall-clock ms spent inside `run_tile_inference`.
     /// Divide by `tile_invocations` for mean per-cascade latency.
     tile_inference_ms_total: u64,
@@ -3433,6 +3436,7 @@ fn build_camera_stats_view(
         source_height: snap.source_height,
         tile_invocations: snap.tile_invocations,
         tile_detections_added: snap.tile_detections_added,
+        tile_discovery_detections_added: snap.tile_discovery_detections_added,
         tile_inference_ms_total: snap.tile_inference_ms_total,
         decoder_input_drops: decode.decoder_input_drops,
         decoder_output_frames: decode.decoder_output_frames,

@@ -331,6 +331,8 @@ pub struct CameraBehavior {
     /// Seconds after which a discovery cell is due again. `None` = 5.
     /// The real interval is this plus `ceil(cells / tile_max_per_frame)`
     /// analysed frames, so size it against the camera's analysed fps.
+    /// A cell that found something stage-1 missed is re-run on the next
+    /// analysed frame instead, for as long as it keeps finding something.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tile_discovery_revisit_secs: Option<u32>,
     /// SPEC-089 — how recording activity is decided. `None` (default) is

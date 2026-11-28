@@ -23,19 +23,30 @@ use nexus_config::{
 };
 use nexus_inference::{Detector, InferenceError};
 use nexus_pipeline::cache::LatestFrameCache;
-use nexus_pipeline::supervisor::spawn_camera;
+use nexus_pipeline::supervisor::{spawn_camera, CameraHandle};
 use nexus_pipeline::{ClipRecorder, StubClipRecorder};
 use nexus_rules::RuleEvaluator;
 use nexus_store::Store;
-use nexus_types::{AlertEvent, BBox, Detection, Frame};
+use nexus_types::{AlertEvent, BBox, Detection, Frame, FrameMetadata};
 use url::Url;
 
-/// Sees nothing in the full frame and one person in any crop: the distant
-/// object stage-1 cannot resolve.
-#[derive(Default)]
+/// Sees nothing in the full frame and, in its first `visible` crops, one
+/// person walking right three box widths per crop: the distant object
+/// stage-1 cannot resolve, too far apart between sightings to overlap.
 struct OnlyInCrops {
     full: AtomicUsize,
     crops: AtomicUsize,
+    visible: usize,
+}
+
+impl OnlyInCrops {
+    fn new(visible: usize) -> Self {
+        Self {
+            full: AtomicUsize::new(0),
+            crops: AtomicUsize::new(0),
+            visible,
+        }
+    }
 }
 
 #[async_trait]
@@ -50,15 +61,19 @@ impl Detector for OnlyInCrops {
         _crop: &Frame,
         _p: &[String],
     ) -> Result<Vec<Detection>, InferenceError> {
-        self.crops.fetch_add(1, Ordering::SeqCst);
+        let n = self.crops.fetch_add(1, Ordering::SeqCst);
+        if n >= self.visible {
+            return Ok(vec![]);
+        }
+        let x1 = 20.0 + 60.0 * n as f32;
         Ok(vec![Detection {
             label: "person".into(),
             confidence: 0.9,
             bbox: BBox {
-                x1: 100.0,
+                x1,
                 y1: 50.0,
-                x2: 140.0,
-                y2: 150.0,
+                x2: x1 + 20.0,
+                y2: 110.0,
             },
             attributes: Default::default(),
         }])
@@ -77,15 +92,14 @@ impl nexus_pipeline::SinkRouter for NoSinks {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_discovery_crop_alerts_with_an_empty_first_pass_and_respects_its_revisit_interval() {
-    let bus: Arc<dyn Bus> = Arc::new(BroadcastBus::new(64));
-    let mut sub = bus
-        .subscribe::<AlertEvent>(topic::ALERT_EVENT)
-        .await
-        .expect("subscribe alert.event");
-
-    let detector = Arc::new(OnlyInCrops::default());
+/// A camera whose only tile source is discovery cell 0 (the top-left
+/// quarter of the 640×480 virtual frame), alerting on any person.
+async fn start(
+    bus: Arc<dyn Bus>,
+    detector: Arc<OnlyInCrops>,
+    max_fps: u32,
+    revisit_secs: u32,
+) -> (CameraHandle, tempfile::TempDir) {
     let tracker_cfg = TrackerConfig::default();
     let tracker: Arc<dyn nexus_tracker::Tracker> =
         Arc::from(nexus_tracker::build_tracker(&tracker_cfg));
@@ -135,7 +149,7 @@ async fn a_discovery_crop_alerts_with_an_empty_first_pass_and_respects_its_revis
             url: Url::parse("virtual://local").unwrap(),
             analysis_url: None,
             enabled: true,
-            max_fps: 10,
+            max_fps,
             codec: None,
         },
         detector: nexus_config::CameraDetector {
@@ -147,8 +161,7 @@ async fn a_discovery_crop_alerts_with_an_empty_first_pass_and_respects_its_revis
             tile_enabled: Some(true),
             // No `tile_trigger`: only discovery can plan a tile.
             tile_discovery_cells: vec![0],
-            // Far longer than the test, so the one cell is due exactly once.
-            tile_discovery_revisit_secs: Some(600),
+            tile_discovery_revisit_secs: Some(revisit_secs),
             ..Default::default()
         },
         onvif: Default::default(),
@@ -162,7 +175,7 @@ async fn a_discovery_crop_alerts_with_an_empty_first_pass_and_respects_its_revis
     store.upsert_camera(&cam).await.expect("seed cameras row");
     let handle = spawn_camera(
         cam,
-        detector.clone(),
+        detector,
         None,
         tracker,
         tracker_cfg.annotator.clone(),
@@ -172,7 +185,7 @@ async fn a_discovery_crop_alerts_with_an_empty_first_pass_and_respects_its_revis
         evaluator,
         store.clone(),
         recorder,
-        bus.clone(),
+        bus,
         Arc::new(LatestFrameCache::new()),
         Arc::new(nexus_pipeline::FrameStatsRegistry::new()),
         nexus_pipeline::StaticAnchorClearRegistry::new(),
@@ -186,6 +199,19 @@ async fn a_discovery_crop_alerts_with_an_empty_first_pass_and_respects_its_revis
         Arc::new(NoSinks),
         Arc::new(nexus_pipeline::NoopAlertClipScheduleGate),
     );
+    (handle, dir)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_discovery_crop_alerts_with_an_empty_first_pass_and_respects_its_revisit_interval() {
+    let bus: Arc<dyn Bus> = Arc::new(BroadcastBus::new(64));
+    let mut sub = bus
+        .subscribe::<AlertEvent>(topic::ALERT_EVENT)
+        .await
+        .expect("subscribe alert.event");
+    let detector = Arc::new(OnlyInCrops::new(3));
+    // Far longer than the test, so the cell is due on schedule exactly once.
+    let (handle, _dir) = start(bus.clone(), detector.clone(), 10, 600).await;
 
     // Stage-1 never reports anything, so this alert can only come from a
     // discovery crop that was merged, tracked and evaluated.
@@ -210,9 +236,48 @@ async fn a_discovery_crop_alerts_with_an_empty_first_pass_and_respects_its_revis
     .expect("supervisor stopped analysing frames");
     assert_eq!(
         detector.crops.load(Ordering::SeqCst),
-        1,
-        "the discovery cell ran once within its revisit interval"
+        4,
+        "the cell ran on each frame it found the person and once more, then \
+         waited out its revisit interval"
     );
 
     handle.task.abort();
+}
+
+/// An object only a crop can see, sighted once per revisit, is lost by the
+/// tracker between sightings (its motion match gives up after 2.5 s). A
+/// cell that found something runs again on the next analysed frame, so a
+/// person walking three box widths per frame keeps one track.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_discovery_cell_that_found_a_walking_person_keeps_it_on_one_track() {
+    let bus: Arc<dyn Bus> = Arc::new(BroadcastBus::new(64));
+    let mut metadata = bus
+        .subscribe::<FrameMetadata>(topic::FRAME_METADATA)
+        .await
+        .expect("subscribe frame.metadata");
+    // 2 fps: the tracker may bridge 60 px in 0.5 s (3 box lengths of 60 px
+    // per second); a 3 s revisit is beyond its 2.5 s motion gap.
+    let (handle, _dir) = start(bus.clone(), Arc::new(OnlyInCrops::new(4)), 2, 3).await;
+
+    // The track of each frame's sighting (a detection, not a prediction).
+    let mut tracks = Vec::new();
+    while tracks.len() < 4 {
+        let m = tokio::time::timeout(Duration::from_secs(10), metadata.next())
+            .await
+            .expect("a frame within 10 s")
+            .expect("bus open")
+            .expect("frame.metadata decodes");
+        tracks.extend(
+            m.objects
+                .iter()
+                .filter(|o| o.detection_bbox.is_some())
+                .map(|o| o.track_id),
+        );
+    }
+    handle.task.abort();
+
+    assert!(
+        tracks.iter().all(|t| *t == tracks[0]),
+        "one person, one track: {tracks:?}"
+    );
 }
