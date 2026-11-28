@@ -54,7 +54,8 @@ rule() {
 }
 
 # Stub gh: log each call; `pr view` prints GH_FORK (every call fails when GH_FAIL=1);
-# `issue view` applies the caller's --jq to GH_LABELS.
+# `issue view` applies the caller's --jq to GH_LABELS; `pr list` to GH_PRS; `api` to
+# GH_COMMENTS (the server's `since` filter is not applied: fixtures are post-start).
 mkdir -p "$TMP/bin"
 cat >"$TMP/bin/gh" <<'STUB'
 #!/usr/bin/env bash
@@ -66,6 +67,8 @@ for a in "$@"; do [ "$prev" = --jq ] && jq="$a"; prev="$a"; done
 case "$1 $2" in
   "pr view") printf '%s\n' "$GH_FORK" ;;
   "issue view") printf '%s' "{\"labels\":$GH_LABELS}" | jq -r "$jq" ;;
+  "pr list") printf '%s' "$GH_PRS" | jq -r "$jq" ;;
+  api*) printf '%s' "$GH_COMMENTS" | jq -r "$jq" ;;
 esac
 STUB
 chmod +x "$TMP/bin/gh"
@@ -137,6 +140,37 @@ if [ -f "$C" ]; then
     else
       bad "fix-ci prompt lacks implement-loop on a fresh origin/fix-x, never rebase, the fast-forward push or the rejected-push comment, or names origin/main"
     fi
+  fi
+
+  # An unattended build is told it may push, and records when it started.
+  if script "$C" "Write the build prompt" GITHUB_OUTPUT; then
+    : >"$TMP/out"
+    GITHUB_EVENT_NAME=issues GH_LABELS="[$SPEC]" GITHUB_OUTPUT="$TMP/out" bash -e "$TMP/step.sh" >/dev/null 2>&1 || true
+    if grep -qF 'authorizes pushing that branch' "$TMP/out" && grep -qF 'fails the build' "$TMP/out" &&
+       grep -Eq '^started=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$' "$TMP/out"; then
+      ok "build prompt authorizes the push and records its start"
+    else
+      bad "build prompt lacks the push authorization, the fail-the-build warning or started="
+    fi
+  fi
+
+  # A build that leaves no closing PR and no Claude comment fails.
+  if script "$C" "Check the build left a pull request or a comment" "gh pr list"; then
+    T0=2026-01-01T00:00:00Z; NEW=2026-01-01T00:05:00Z; OLD=2025-12-31T23:00:00Z
+    for c in "closing PR|[{\"body\":\"Closes #9\\\\n\",\"createdAt\":\"$NEW\"}]|[]|pass" \
+             "PR from before the build|[{\"body\":\"Closes #9\",\"createdAt\":\"$OLD\"}]|[]|fail" \
+             "PR closing another issue|[{\"body\":\"Closes #90\",\"createdAt\":\"$NEW\"}]|[]|fail" \
+             "Claude comment|[]|[{\"user\":{\"login\":\"claude[bot]\"}}]|pass" \
+             "Codex comment only|[]|[{\"user\":{\"login\":\"chatgpt-codex-connector[bot]\"}}]|fail" \
+             "nothing|[]|[]|fail"; do
+      IFS='|' read -r name prs comments want <<<"$c"
+      rc=0; N=9 STARTED="$T0" GH_PRS="$prs" GH_COMMENTS="$comments" bash -e "$TMP/step.sh" >/dev/null 2>&1 || rc=$?
+      if { [ "$want" = pass ] && [ "$rc" -eq 0 ]; } || { [ "$want" = fail ] && [ "$rc" -ne 0 ]; }; then
+        ok "outcome check: $name -> $want"
+      else
+        bad "outcome check: $name -> exit $rc, want $want"
+      fi
+    done
   fi
 
   # The appended rule must reach claude as one argument: the action's arg parser expands

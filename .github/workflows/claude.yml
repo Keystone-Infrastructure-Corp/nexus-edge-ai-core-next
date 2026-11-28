@@ -92,11 +92,12 @@ jobs:
               echo "::error::a factory build needs a spec:SPEC-NNN label (found '${spec}')"
               exit 1
             fi
-            text="Work order #$ISSUE in $REPO. Run implement-loop for $spec: read AGENTS.md, then .agents/skills/implement-loop/SKILL.md, and follow it on the vault record $spec. Work on a new branch. When the loop passes, push it and open a pull request, not a draft, so Codex and Copilot review it when it opens; its body starts with \"Closes #$ISSUE\" and carries the ledger. If you stop short, comment on #$ISSUE with what is left and why."
+            text="Work order #$ISSUE in $REPO. Run implement-loop for $spec: read AGENTS.md, then .agents/skills/implement-loop/SKILL.md, and follow it on the vault record $spec. Work on a new branch. Nobody is watching this run, so never stop to ask: this prompt authorizes pushing that branch and opening the pull request. When the loop passes, push it and open a pull request, not a draft, so Codex and Copilot review it when it opens; its body starts with \"Closes #$ISSUE\" and carries the ledger. If you stop short for any reason, comment on #$ISSUE with what is left and why. Ending with neither a pull request nor that comment fails the build."
           else
             text="Pull request #$PR in $REPO has failing checks. Fix them with implement-loop: read AGENTS.md, then .agents/skills/implement-loop/SKILL.md. The task is to make the failing checks pass; read them with \`gh pr checks $PR\` and \`gh run view <run-id> --log-failed\`. Base the loop's worktree on a fresh origin/$BRANCH and never rebase. When the loop passes, push its commits to $BRANCH as a fast-forward with \`git push origin HEAD:$BRANCH\`, never force, then comment on #$PR with the cause, the fix, what you ran and the ledger. If the push is rejected or you stop short, comment on #$PR with what is left and why."
           fi
           echo "text=$text" >> "$GITHUB_OUTPUT"
+          echo "started=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
 
       # The action works in $GITHUB_WORKSPACE, so the repo is checked out there, at the
       # event's default ref: no step checks out a PR head. For a mention on a PR the action
@@ -131,6 +132,7 @@ jobs:
       - run: mv .nexus-home ../nexus-home
 
       - uses: anthropics/claude-code-action@f3b070c88125d33dbae5653df5f143101d4ea9dc # v1
+        id: claude
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           # Claude Code prefers an API key over the OAuth token when both are set,
@@ -160,3 +162,35 @@ jobs:
             the loop dispatches starts no other loop. Every review goes through the
             requesting-code-review skill; a review someone asked for posts its findings and
             changes nothing unless asked."
+
+      # The action hides Claude's output from the log. Keep the transcript as a run
+      # artifact so a build that stopped short can be read. Private repos only: a public
+      # repo's artifacts are readable by any signed-in GitHub user.
+      - name: Keep the transcript
+        if: always() && github.event.repository.private && steps.claude.outputs.execution_file != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: claude-transcript-${{ github.run_id }}
+          path: ${{ steps.claude.outputs.execution_file }}
+          retention-days: 14
+
+      # A build can end "successfully" having pushed nothing and said nothing. Fail it
+      # unless it left a pull request that closes the work order, or a comment on it.
+      - name: Check the build left a pull request or a comment
+        if: github.event.action == 'labeled'
+        env:
+          REPO: ${{ github.repository }}
+          N: ${{ github.event.issue.number || github.event.pull_request.number }}
+          STARTED: ${{ steps.prompt.outputs.started }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prs=$(gh pr list --repo "$REPO" --state all --limit 30 --json body,createdAt \
+            --jq "[.[] | select(.createdAt >= \"$STARTED\") | select(.body | test(\"(?i)(closes|fixes|resolves) #$N\\\\b\"))] | length")
+          # Only Claude's own comments count: Codex and Copilot also comment on a fix-ci PR.
+          comments=$(gh api "repos/$REPO/issues/$N/comments?since=$STARTED" \
+            --jq '[.[] | select(.user.login | test("claude"; "i"))] | length')
+          if [ "${prs:-0}" = 0 ] && [ "${comments:-0}" = 0 ]; then
+            echo "::error::the build ended without a pull request that closes #$N or a comment on #$N; read the claude-transcript artifact"
+            exit 1
+          fi
+          echo "pull requests: $prs, comments: $comments"
