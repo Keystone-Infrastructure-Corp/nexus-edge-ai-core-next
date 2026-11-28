@@ -1267,8 +1267,22 @@ fn discovery_cells_inert_reason(
     supervisor_width: u32,
     detector_width: u32,
 ) -> Option<&'static str> {
+    // Same default grid as the supervisor's `DiscoveryScheduler`, which
+    // drops cells outside it.
+    let (rows, cols) = nexus_pipeline::tile::TileGridConfig::from(
+        behavior
+            .tile_grid
+            .unwrap_or(nexus_config::TileGridConfig::G2x2),
+    )
+    .dims();
     if behavior.tile_discovery_cells.is_empty() {
         None
+    } else if behavior
+        .tile_discovery_cells
+        .iter()
+        .all(|c| *c >= rows * cols)
+    {
+        Some("ignored: every cell is outside tile_grid")
     } else if behavior.tile_enabled != Some(true) {
         Some("ignored: tile_enabled is not true")
     } else if behavior.tile_max_per_frame == Some(0) {
@@ -1587,6 +1601,16 @@ mod tests {
             discovery_cells_inert_reason(&with(vec![1], Some(true)), 512, 512),
             narrow
         );
+        // Cell 4 exists on a 3x3 grid, not on the default 2x2.
+        assert_eq!(
+            discovery_cells_inert_reason(&with(vec![4], Some(true)), 1024, 512),
+            Some("ignored: every cell is outside tile_grid")
+        );
+        let grid_3x3 = CameraBehavior {
+            tile_grid: Some(nexus_config::TileGridConfig::G3x3),
+            ..with(vec![4], Some(true))
+        };
+        assert_eq!(discovery_cells_inert_reason(&grid_3x3, 1024, 512), None);
         let no_budget = CameraBehavior {
             tile_max_per_frame: Some(0),
             ..with(vec![1], Some(true))
