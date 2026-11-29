@@ -161,11 +161,12 @@ if [ -f "$C" ]; then
     T0=2026-01-01T00:00:00Z; NEW=2026-01-01T00:05:00Z; OLD=2025-12-31T23:00:00Z
     cm() { printf '[{"id":1,"user":{"login":"%s"},"created_at":"%s","body":"%s"}]' "$1" "$2" "${3-factory-done:77\\nopened #12}"; }
     for c in "closing comment|$T0|$(cm 'claude[bot]' "$NEW")|pass" \
-             "two closing comments|$T0|[{\"id\":1,\"user\":{\"login\":\"claude[bot]\"},\"created_at\":\"$NEW\",\"body\":\"factory-done:77\"},{\"id\":2,\"user\":{\"login\":\"claude[bot]\"},\"created_at\":\"$NEW\",\"body\":\"factory-done:77\"}]|pass" \
+             "two closing comments|$T0|[{\"id\":1,\"user\":{\"login\":\"claude[bot]\"},\"created_at\":\"$NEW\",\"body\":\"factory-done:77\\nopened #12\"},{\"id\":2,\"user\":{\"login\":\"claude[bot]\"},\"created_at\":\"$NEW\",\"body\":\"factory-done:77\\nstopped: tests fail\"}]|pass" \
              "comment edited, not created, in the run|$T0|$(cm 'claude[bot]' "$OLD")|fail" \
              "comment without this run's marker|$T0|$(cm 'claude[bot]' "$NEW" 'answering a mention')|fail" \
-             "another run's marker|$T0|$(cm 'claude[bot]' "$NEW" 'factory-done:78')|fail" \
-             "marker of a longer run id|$T0|$(cm 'claude[bot]' "$NEW" 'factory-done:770')|fail" \
+             "marker with no report after it|$T0|$(cm 'claude[bot]' "$NEW" 'factory-done:77')|fail" \
+             "another run's marker|$T0|$(cm 'claude[bot]' "$NEW" 'factory-done:78\\\\nopened #12')|fail" \
+             "marker of a longer run id|$T0|$(cm 'claude[bot]' "$NEW" 'factory-done:770\\\\nopened #12')|fail" \
              "marker mid-sentence|$T0|$(cm 'claude[bot]' "$NEW" 'see factory-done:77 later')|fail" \
              "comment with no body|$T0|[{\"id\":1,\"user\":{\"login\":\"claude[bot]\"},\"created_at\":\"$NEW\",\"body\":null}]|fail" \
              "human login containing claude|$T0|$(cm 'claude-someone' "$NEW")|fail" \

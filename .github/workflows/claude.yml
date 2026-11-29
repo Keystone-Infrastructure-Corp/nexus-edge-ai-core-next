@@ -229,11 +229,11 @@ jobs:
             report "The factory build $RUN_URL did not finish (result: $RESULT). Read the run."
           fi
           # Count only comments Claude created during this run whose own line is its
-          # completion marker: Codex and Copilot also comment on a fix-ci PR, `since`
+          # completion marker, followed by the report itself: Codex and Copilot also comment on a fix-ci PR, `since`
           # matches edits to older comments, and an @claude mention answered meanwhile also
           # posts as claude[bot].
           ids=$(gh api --paginate "repos/$REPO/issues/$N/comments?since=$STARTED&per_page=100" \
-            --jq ".[] | select(.user.login == \"claude[bot]\" and .created_at >= \"$STARTED\" and ((.body // \"\") | test(\"(^|\\\\n)factory-done:${GITHUB_RUN_ID}[ \\\\r]*(\\\\n|$)\"))) | .id") ||
+            --jq ".[] | select(.user.login == \"claude[bot]\" and .created_at >= \"$STARTED\" and ((.body // \"\") | test(\"(^|\\\\n)factory-done:${GITHUB_RUN_ID}[ \\\\r]*\\\\n[\\\\s]*[^\\\\s]\"))) | .id") ||
             report "The factory build $RUN_URL could not be checked: reading the comments on #$N failed. Read the run."
           if [ -z "$ids" ]; then
             report "The factory build $RUN_URL ended without its closing comment on #$N (a pull request link, or what is left). If the repository is private and the run finished, the claude-transcript artifact lists the tools it called and how it ended."
