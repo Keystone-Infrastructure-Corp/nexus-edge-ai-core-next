@@ -3,7 +3,7 @@
   "package": {
     "upstream_file_count": 62,
     "upstream_manifest_sha256": "aca8234058d7572e7ca3ae48073d61311301c6655b010c51cdeae418ebbd914c",
-    "manifest_format": "sha256 of the sorted \"<file sha256>  <path relative to the package>\\n\" lines for upstream files",
+    "manifest_format": "sha256 of the concatenation of one \"<file sha256>  <relative path>\\n\" line (two spaces, LF) per file in the set the digest names, in case-sensitive byte order of the relative paths (LC_ALL=C sort on the paths, not on the rendered lines); not the computedHash order, which is case-insensitive (sort -f)",
     "added_files": {
       ".gitattributes": "ca52df4a97aa0c69304ffa7d783db0ff5be262bb3a576ec8be2f043bdd3f0336",
       "LICENSE": "02bb8c3b4e70190e3986c0404ad2fd8d639b4f534252d82379cc1b502b6d1812",
@@ -78,6 +78,38 @@
   "version": "4.6.0",
   "license": {
     "spdx": "Apache-2.0",
+    "mit_derived_reference": {
+      "files": [
+        "reference/ios.md",
+        "reference/android.md"
+      ],
+      "original_work": "https://github.com/ehmo/platform-design-skills",
+      "spdx": "MIT",
+      "license_copy": "docs/third-party/impeccable/LICENSE-platform-design-skills-MIT",
+      "license_copy_sha256": "1126322e2cc8d165adc4c792eeb195717de2bcc7b39be1ce77959d78e87ef685",
+      "license_source": "https://github.com/ehmo/platform-design-skills/blob/dc2be825d8b439caea78e9eaa8fb3ac23b0ff3e9/LICENSE",
+      "license_source_sha": "dc2be825d8b439caea78e9eaa8fb3ac23b0ff3e9",
+      "purpose": "Preserve the MIT permission notice for the reference files distilled from the original work.",
+      "original_derived_revision": "unknown"
+    },
+    "bundled_library": {
+      "name": "modern-screenshot",
+      "file": "scripts/modern-screenshot.umd.js",
+      "file_sha256": "bb36665889124a0b6e15f16045265737449c3bdcf2712cdb08af3cfa01563e2b",
+      "original_work": "https://github.com/qq15725/modern-screenshot",
+      "spdx": "MIT",
+      "copyright": "Copyright (c) 2021-present wxm",
+      "license_copy": "docs/third-party/impeccable/LICENSE-modern-screenshot-MIT",
+      "license_copy_sha256": "1daae2db27daba18a7e21bb56e12e19b8de6c1197658921f09bbe550f7106579",
+      "license_source": "https://github.com/qq15725/modern-screenshot/blob/2024d5888d5219025571339d41bdc07f58f851cc/LICENSE",
+      "license_source_sha": "2024d5888d5219025571339d41bdc07f58f851cc",
+      "attribution_evidence": "https://github.com/pbakaus/impeccable/commit/81f880d0304d2c1fe7f0c470daa117459ae67394",
+      "attribution_evidence_commit": "81f880d0304d2c1fe7f0c470daa117459ae67394",
+      "purpose": "Preserve the MIT copyright and permission notice for the bundled library; scripts/live-browser.js loads the file as the in-page screenshot library.",
+      "original_derived_revision": "unknown",
+      "note": "Impeccable's import commit identifies the file as vendored modern-screenshot; with the exact file_sha256 that proves attribution. The license source SHA pins the license text only. The published release version and original source commit of the bundled file are not established and no version is claimed."
+    },
+    "attribution": "docs/third-party/impeccable/ATTRIBUTION.md",
     "file": ".agents/skills/impeccable/LICENSE",
     "notice": ".agents/skills/impeccable/NOTICE.md",
     "note": "LICENSE and NOTICE.md are verbatim from the upstream commit root; the release export omits them. .gitattributes is the only local file: it exempts the vendored tree from git whitespace checks."
