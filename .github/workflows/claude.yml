@@ -139,6 +139,10 @@ jobs:
 
       - uses: anthropics/claude-code-action@f3b070c88125d33dbae5653df5f143101d4ea9dc # v1
         id: claude
+        env:
+          # Headless Claude ends when its turn ends and kills background subagents with it;
+          # implement-loop's units must finish first (BUG-349, run 46222347351).
+          CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1"
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           # Claude Code prefers an API key over the OAuth token when both are set,
