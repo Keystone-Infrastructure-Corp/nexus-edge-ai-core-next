@@ -192,6 +192,20 @@ jobs:
       - name: lint
         run: npm run lint
 
+      # Disposable required-check canary: adds a failing Vitest test in this
+      # runner's checkout only, so the real unit-test gate below must fail.
+      - name: Autonomy required-check canary (ui)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'canary/autonomy-p1-activation-edge-ui'
+        run: |
+          cat > src/autonomy-required-check-canary.test.ts <<'EOF'
+          import { expect, test } from "vitest";
+
+          test("disposable required-check canary (autonomy-p1-activation edge-ui) must fail", () => {
+            expect("autonomy-required-check-canary").toBe("deliberately-different-value");
+          });
+          EOF
+          echo "AUTONOMY-REQUIRED-CHECK-CANARY ui: wrote ui/src/autonomy-required-check-canary.test.ts"
+
       - name: unit tests (vitest)
         run: npm test
 
