@@ -54,7 +54,8 @@ rule() {
 }
 
 # Stub gh: log each call; `pr view` prints GH_FORK (every call fails when GH_FAIL=1);
-# `issue view` applies the caller's --jq to GH_LABELS.
+# `issue view` applies the caller's --jq to GH_LABELS; `api` to GH_COMMENTS (the
+# server's `since` filter is not applied: fixtures are post-start).
 mkdir -p "$TMP/bin"
 cat >"$TMP/bin/gh" <<'STUB'
 #!/usr/bin/env bash
@@ -66,10 +67,11 @@ for a in "$@"; do [ "$prev" = --jq ] && jq="$a"; prev="$a"; done
 case "$1 $2" in
   "pr view") printf '%s\n' "$GH_FORK" ;;
   "issue view") printf '%s' "{\"labels\":$GH_LABELS}" | jq -r "$jq" ;;
+  api*) printf '%s' "$GH_COMMENTS" | jq -r "$jq" ;;
 esac
 STUB
 chmod +x "$TMP/bin/gh"
-export PATH="$TMP/bin:$PATH" GH_STUB_LOG="$TMP/gh.log" REPO=o/r PR=5 ISSUE=9
+export PATH="$TMP/bin:$PATH" GH_STUB_LOG="$TMP/gh.log" REPO=o/r PR=5 ISSUE=9 GITHUB_RUN_ID=77
 SAME='"pull_request":{"head":{"repo":{"full_name":"o/r"}}}'
 FORK='"pull_request":{"head":{"repo":{"full_name":"x/r"}}}'
 SPEC='{"name":"spec:SPEC-086"}'
@@ -136,6 +138,115 @@ if [ -f "$C" ]; then
       ok "fix-ci prompt runs implement-loop on the PR branch and fast-forwards it"
     else
       bad "fix-ci prompt lacks implement-loop on a fresh origin/fix-x, never rebase, the fast-forward push or the rejected-push comment, or names origin/main"
+    fi
+  fi
+
+  # An unattended build is told it may push, and records when it started.
+  if script "$C" "Write the build prompt" GITHUB_OUTPUT; then
+    : >"$TMP/out"
+    GITHUB_EVENT_NAME=issues GH_LABELS="[$SPEC]" GITHUB_OUTPUT="$TMP/out" bash -e "$TMP/step.sh" >/dev/null 2>&1 || true
+    if grep -qF 'authorizes pushing that branch' "$TMP/out" && grep -qF 'Ending without that comment fails the build' "$TMP/out" &&
+       grep -qF 'comment on #9 with the pull request link' "$TMP/out" &&
+       grep -qF 'Start that closing comment, and no other comment, with the line factory-done:77' "$TMP/out" &&
+       grep -Eq '^started=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$' "$TMP/out"; then
+      ok "build prompt authorizes the push, names the run marker and records its start"
+    else
+      bad "build prompt lacks the push authorization, the fail-the-build warning, the run marker or started="
+    fi
+  fi
+
+  # A build passes only with its own closing comment: by claude[bot], created during the
+  # run, carrying this run's marker. Anything else fails and is reported on #N.
+  if script "$C" "Check the build left its closing comment" "gh api"; then
+    T0=2026-01-01T00:00:00Z; NEW=2026-01-01T00:05:00Z; OLD=2025-12-31T23:00:00Z
+    cm() { printf '[{"id":1,"user":{"login":"%s"},"created_at":"%s","body":"%s"}]' "$1" "$2" "${3-factory-done:77\\nopened #12}"; }
+    for c in "closing comment|$T0|$(cm 'claude[bot]' "$NEW")|pass" \
+             "two closing comments|$T0|[{\"id\":1,\"user\":{\"login\":\"claude[bot]\"},\"created_at\":\"$NEW\",\"body\":\"factory-done:77\\nopened #12\"},{\"id\":2,\"user\":{\"login\":\"claude[bot]\"},\"created_at\":\"$NEW\",\"body\":\"factory-done:77\\nstopped: tests fail\"}]|pass" \
+             "comment edited, not created, in the run|$T0|$(cm 'claude[bot]' "$OLD")|fail" \
+             "comment without this run's marker|$T0|$(cm 'claude[bot]' "$NEW" 'answering a mention')|fail" \
+             "marker with no report after it|$T0|$(cm 'claude[bot]' "$NEW" 'factory-done:77')|fail" \
+             "another run's marker|$T0|$(cm 'claude[bot]' "$NEW" 'factory-done:78\\\\nopened #12')|fail" \
+             "marker of a longer run id|$T0|$(cm 'claude[bot]' "$NEW" 'factory-done:770\\\\nopened #12')|fail" \
+             "marker mid-sentence|$T0|$(cm 'claude[bot]' "$NEW" 'see factory-done:77 later')|fail" \
+             "comment with no body|$T0|[{\"id\":1,\"user\":{\"login\":\"claude[bot]\"},\"created_at\":\"$NEW\",\"body\":null}]|fail" \
+             "human login containing claude|$T0|$(cm 'claude-someone' "$NEW")|fail" \
+             "Codex comment with the marker|$T0|$(cm 'chatgpt-codex-connector[bot]' "$NEW")|fail" \
+             "no start time||$(cm 'claude[bot]' "$NEW")|fail" \
+             "nothing|$T0|[]|fail"; do
+      IFS='|' read -r name start comments want <<<"$c"
+      : >"$GH_STUB_LOG"; rc=0
+      N=9 STARTED="$start" RESULT=success RUN_URL=u GH_COMMENTS="$comments" bash -e "$TMP/step.sh" >/dev/null 2>&1 || rc=$?
+      if { [ "$want" = pass ] && [ "$rc" -eq 0 ]; } || { [ "$want" = fail ] && [ "$rc" -ne 0 ]; }; then
+        ok "outcome check: $name -> $want"
+      else
+        bad "outcome check: $name -> exit $rc, want $want"
+      fi
+    done
+    # The last case (nothing) must have read every page since the start, and told #9.
+    if grep -q 'api --paginate repos/o/r/issues/9/comments?since=2026' "$GH_STUB_LOG" &&
+       grep -q 'issue comment 9 .*without its closing comment' "$GH_STUB_LOG"; then
+      ok "outcome check: reads every page of comments since the start and reports a failure on #9"
+    else
+      bad "outcome check: missing --paginate, since=, or the failure comment; log: $(tr '\n' ' ' <"$GH_STUB_LOG")"
+    fi
+    # A build job that failed, timed out or was cancelled is reported on #9, and so is a
+    # comment lookup that failed.
+    for c in "failure|did not finish (result: failure)" "cancelled|did not finish (result: cancelled)"; do
+      IFS='|' read -r res text <<<"$c"
+      : >"$GH_STUB_LOG"; rc=0
+      N=9 STARTED="$T0" RESULT="$res" RUN_URL=u GH_COMMENTS='[]' bash -e "$TMP/step.sh" >/dev/null 2>&1 || rc=$?
+      if [ "$rc" -ne 0 ] && grep -qF "issue comment 9 --repo o/r --body The factory build u $text" "$GH_STUB_LOG"; then
+        ok "outcome check: build job $res -> reported on the work order"
+      else
+        bad "outcome check: build job $res not reported; log: $(tr '\n' ' ' <"$GH_STUB_LOG")"
+      fi
+    done
+    : >"$GH_STUB_LOG"; rc=0
+    N=9 STARTED="$T0" RESULT=success RUN_URL=u GH_FAIL=1 bash -e "$TMP/step.sh" >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ] && grep -q 'issue comment 9 .*could not be checked' "$GH_STUB_LOG"; then
+      ok "outcome check: a failed comment lookup is reported on the work order"
+    else
+      bad "outcome check: a failed comment lookup is not reported; log: $(tr '\n' ' ' <"$GH_STUB_LOG")"
+    fi
+  fi
+
+  # The outcome is its own job, so it reports a build that failed, timed out or was
+  # cancelled, and it skips label events the build job ignored (a plain `bug` label).
+  oj="$(awk '/^  outcome:$/ { f = 1 } f' "$C")"
+  if grep -qF 'needs: claude' <<<"$oj" &&
+     grep -qF "if: always() && github.event.action == 'labeled' && needs.claude.result != 'skipped'" <<<"$oj" &&
+     grep -qF 'started: ${{ steps.prompt.outputs.started }}' "$C"; then
+    ok "outcome job runs after the build job however it ended, never for a skipped build"
+  else
+    bad "outcome job lacks needs: claude, the always()/labeled/not-skipped condition, or the started output"
+  fi
+
+  # The kept transcript is structure only: tool names in order and how the run ended. No
+  # text survives, secret or not; an unparsable transcript keeps nothing.
+  if script "$C" "Summarize the transcript" jq; then
+    jq -n '[
+      {type:"system",subtype:"init"},
+      {type:"assistant",message:{content:[{type:"text",text:"PASSWORD=hunter2 here"},
+        {type:"tool_use",name:"Bash",input:{command:"curl -u admin:hunter2 https://x"}}]}},
+      {type:"user",message:{content:[{type:"tool_result",content:"-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----"}]}},
+      {type:"assistant",message:{content:[{type:"tool_use",name:"Edit",input:{file_path:"AGENTS.md"}}]}},
+      {type:"result",subtype:"success",is_error:false,num_turns:3,result:"secret hunter2",
+        permission_denials:[{tool_name:"Bash",tool_input:{command:"git push"}}]}]' >"$TMP/exec.json"
+    : >"$TMP/out"; rc=0
+    RUNNER_TEMP="$TMP" SRC="$TMP/exec.json" GITHUB_OUTPUT="$TMP/out" bash -e "$TMP/step.sh" >/dev/null 2>&1 || rc=$?
+    d="$TMP/claude-transcript.txt"
+    want="$(printf 'TOOL Bash\nTOOL Edit\nRESULT subtype=success is_error=false turns=3 denied=Bash')"
+    if [ "$rc" -eq 0 ] && [ -f "$d" ] && [ "$(cat "$d")" = "$want" ] && grep -qF "path=$d" "$TMP/out"; then
+      ok "transcript summary keeps only tool names and the run's end, no text"
+    else
+      bad "transcript summary is not exactly the tool names and result line; rc=$rc got: $(tr '\n' '|' <"$d" 2>/dev/null)"
+    fi
+    printf 'not json' >"$TMP/bad.json"; rm -f "$d"; : >"$TMP/out"; rc=0
+    RUNNER_TEMP="$TMP" SRC="$TMP/bad.json" GITHUB_OUTPUT="$TMP/out" bash -e "$TMP/step.sh" >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -eq 0 ] && ! grep -q '^path=' "$TMP/out"; then
+      ok "transcript summary keeps nothing when the transcript cannot be parsed"
+    else
+      bad "transcript summary kept output from an unparsable transcript, or failed the job; rc=$rc"
     fi
   fi
 

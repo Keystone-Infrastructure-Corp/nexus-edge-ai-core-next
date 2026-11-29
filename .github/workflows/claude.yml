@@ -47,6 +47,8 @@ jobs:
     # builds: one group per issue or PR. @claude mentions: one group per run. A shared
     # group silently cancelled pending builds, so the cost guard is timeout-minutes only.
     timeout-minutes: 180
+    outputs:
+      started: ${{ steps.prompt.outputs.started }}
     concurrency:
       group: ${{ github.event.action == 'labeled' && format('claude-build-{0}', github.event.issue.number || github.event.pull_request.number) || format('claude-{0}', github.run_id) }}
       cancel-in-progress: false
@@ -92,11 +94,16 @@ jobs:
               echo "::error::a factory build needs a spec:SPEC-NNN label (found '${spec}')"
               exit 1
             fi
-            text="Work order #$ISSUE in $REPO. Run implement-loop for $spec: read AGENTS.md, then .agents/skills/implement-loop/SKILL.md, and follow it on the vault record $spec. Work on a new branch. When the loop passes, push it and open a pull request, not a draft, so Codex and Copilot review it when it opens; its body starts with \"Closes #$ISSUE\" and carries the ledger. If you stop short, comment on #$ISSUE with what is left and why."
+            text="Work order #$ISSUE in $REPO. Run implement-loop for $spec: read AGENTS.md, then .agents/skills/implement-loop/SKILL.md, and follow it on the vault record $spec. Work on a new branch. Nobody is watching this run, so never stop to ask: this prompt authorizes pushing that branch and opening the pull request. When the loop passes, push it and open a pull request, not a draft, so Codex and Copilot review it when it opens; its body starts with \"Closes #$ISSUE\" and carries the ledger. Then comment on #$ISSUE with the pull request link. If you stop short for any reason, comment on #$ISSUE with what is left and why instead. Ending without that comment fails the build."
           else
             text="Pull request #$PR in $REPO has failing checks. Fix them with implement-loop: read AGENTS.md, then .agents/skills/implement-loop/SKILL.md. The task is to make the failing checks pass; read them with \`gh pr checks $PR\` and \`gh run view <run-id> --log-failed\`. Base the loop's worktree on a fresh origin/$BRANCH and never rebase. When the loop passes, push its commits to $BRANCH as a fast-forward with \`git push origin HEAD:$BRANCH\`, never force, then comment on #$PR with the cause, the fix, what you ran and the ledger. If the push is rejected or you stop short, comment on #$PR with what is left and why."
           fi
+          # The outcome job counts only a comment carrying this run's completion marker, so a
+          # progress comment, an @claude mention answered meanwhile, or another run's
+          # report cannot stand in for this build's closing comment.
+          text="$text Start that closing comment, and no other comment, with the line factory-done:$GITHUB_RUN_ID"
           echo "text=$text" >> "$GITHUB_OUTPUT"
+          echo "started=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
 
       # The action works in $GITHUB_WORKSPACE, so the repo is checked out there, at the
       # event's default ref: no step checks out a PR head. For a mention on a PR the action
@@ -131,6 +138,7 @@ jobs:
       - run: mv .nexus-home ../nexus-home
 
       - uses: anthropics/claude-code-action@f3b070c88125d33dbae5653df5f143101d4ea9dc # v1
+        id: claude
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           # Claude Code prefers an API key over the OAuth token when both are set,
@@ -160,3 +168,74 @@ jobs:
             the loop dispatches starts no other loop. Every review goes through the
             requesting-code-review skill; a review someone asked for posts its findings and
             changes nothing unless asked."
+
+      # The action hides Claude's output from the log. Keep the transcript's structure as a
+      # run artifact so a build that stopped short leaves a trace: the tools Claude called,
+      # in order, and how the run ended. No text is kept (no messages, tool inputs or
+      # outputs): artifacts are not masked and no scrubber catches every secret. Private
+      # repos only. Claude's own account of a stop is its required work-order comment.
+      - name: Summarize the transcript
+        id: transcript
+        if: always() && github.event.repository.private && steps.claude.outputs.execution_file != ''
+        env:
+          SRC: ${{ steps.claude.outputs.execution_file }}
+        run: |
+          out="$RUNNER_TEMP/claude-transcript.txt"
+          if ! jq -r '.[] |
+              if .type == "assistant" then .message.content[]? | select(.type == "tool_use") | "TOOL \(.name)"
+              elif .type == "result" then "RESULT subtype=\(.subtype) is_error=\(.is_error) turns=\(.num_turns) denied=\((.permission_denials // []) | map(.tool_name // "?") | join(","))"
+              else empty end' "$SRC" >"$out"; then
+            echo "::warning::could not parse the transcript; keeping none"
+            exit 0
+          fi
+          echo "path=$out" >> "$GITHUB_OUTPUT"
+      - name: Keep the transcript
+        if: always() && steps.transcript.outputs.path != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: claude-transcript-${{ github.run_id }}
+          path: ${{ steps.transcript.outputs.path }}
+          retention-days: 14
+
+  # A build can end "successfully" having pushed nothing and said nothing. This job fails
+  # it unless Claude left its closing comment (marked with this run) on the work order, and
+  # says so on the work order: the run's actor is the factory App, so no human gets
+  # GitHub's failed-run notice. It is a separate job so it still reports a build that
+  # failed, timed out or was cancelled; it skips events the build job ignored.
+  outcome:
+    needs: claude
+    if: always() && github.event.action == 'labeled' && needs.claude.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Check the build left its closing comment
+        env:
+          REPO: ${{ github.repository }}
+          N: ${{ github.event.issue.number || github.event.pull_request.number }}
+          STARTED: ${{ needs.claude.outputs.started }}
+          RESULT: ${{ needs.claude.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          report() {
+            gh issue comment "$N" --repo "$REPO" --body "$1" || true
+            echo "::error::$1"
+            exit 1
+          }
+          if [ "$RESULT" != success ] || [ -z "$STARTED" ]; then
+            report "The factory build $RUN_URL did not finish (result: $RESULT). Read the run."
+          fi
+          # Count only comments Claude created during this run whose own line is its
+          # completion marker, followed by the report itself: Codex and Copilot also comment on a fix-ci PR, `since`
+          # matches edits to older comments, and an @claude mention answered meanwhile also
+          # posts as claude[bot].
+          ids=$(gh api --paginate "repos/$REPO/issues/$N/comments?since=$STARTED&per_page=100" \
+            --jq ".[] | select(.user.login == \"claude[bot]\" and .created_at >= \"$STARTED\" and ((.body // \"\") | test(\"(^|\\\\n)factory-done:${GITHUB_RUN_ID}[ \\\\r]*\\\\n[\\\\s]*[^\\\\s]\"))) | .id") ||
+            report "The factory build $RUN_URL could not be checked: reading the comments on #$N failed. Read the run."
+          if [ -z "$ids" ]; then
+            report "The factory build $RUN_URL ended without its closing comment on #$N (a pull request link, or what is left). If the repository is private and the run finished, the claude-transcript artifact lists the tools it called and how it ended."
+          fi
+          echo "closing comments: $(wc -l <<<"$ids" | tr -d ' ')"
