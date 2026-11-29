@@ -47,6 +47,8 @@ jobs:
     # builds: one group per issue or PR. @claude mentions: one group per run. A shared
     # group silently cancelled pending builds, so the cost guard is timeout-minutes only.
     timeout-minutes: 180
+    outputs:
+      started: ${{ steps.prompt.outputs.started }}
     concurrency:
       group: ${{ github.event.action == 'labeled' && format('claude-build-{0}', github.event.issue.number || github.event.pull_request.number) || format('claude-{0}', github.run_id) }}
       cancel-in-progress: false
@@ -96,9 +98,10 @@ jobs:
           else
             text="Pull request #$PR in $REPO has failing checks. Fix them with implement-loop: read AGENTS.md, then .agents/skills/implement-loop/SKILL.md. The task is to make the failing checks pass; read them with \`gh pr checks $PR\` and \`gh run view <run-id> --log-failed\`. Base the loop's worktree on a fresh origin/$BRANCH and never rebase. When the loop passes, push its commits to $BRANCH as a fast-forward with \`git push origin HEAD:$BRANCH\`, never force, then comment on #$PR with the cause, the fix, what you ran and the ledger. If the push is rejected or you stop short, comment on #$PR with what is left and why."
           fi
-          # The outcome check counts only comments carrying this run's marker, so an
-          # @claude mention answered during the build, or another run's PR, cannot stand in.
-          text="$text Start every comment you post with the line factory-run:$GITHUB_RUN_ID"
+          # The outcome job counts only a comment carrying this run's completion marker, so a
+          # progress comment, an @claude mention answered meanwhile, or another run's
+          # report cannot stand in for this build's closing comment.
+          text="$text Start that closing comment, and no other comment, with the line factory-done:$GITHUB_RUN_ID"
           echo "text=$text" >> "$GITHUB_OUTPUT"
           echo "started=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
 
@@ -194,36 +197,45 @@ jobs:
           path: ${{ steps.transcript.outputs.path }}
           retention-days: 14
 
-      # A build can end "successfully" having pushed nothing and said nothing. Fail it
-      # unless Claude left its closing comment (marked with this run) on the work order, and
-      # say so on the work order: the run's actor is the factory App, so no human gets
-      # GitHub's failed-run notice. It also runs after an earlier step failed (an expired
-      # token, a missing spec label), to report that failure on the work order.
+  # A build can end "successfully" having pushed nothing and said nothing. This job fails
+  # it unless Claude left its closing comment (marked with this run) on the work order, and
+  # says so on the work order: the run's actor is the factory App, so no human gets
+  # GitHub's failed-run notice. It is a separate job so it still reports a build that
+  # failed, timed out or was cancelled; it skips events the build job ignored.
+  outcome:
+    needs: claude
+    if: always() && github.event.action == 'labeled' && needs.claude.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+      pull-requests: write
+    steps:
       - name: Check the build left its closing comment
-        if: ${{ !cancelled() && github.event.action == 'labeled' }}
         env:
           REPO: ${{ github.repository }}
           N: ${{ github.event.issue.number || github.event.pull_request.number }}
-          STARTED: ${{ steps.prompt.outputs.started }}
-          JOB_STATUS: ${{ job.status }}
+          STARTED: ${{ needs.claude.outputs.started }}
+          RESULT: ${{ needs.claude.result }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [ "$JOB_STATUS" != success ] || [ -z "$STARTED" ]; then
-            msg="The factory build $RUN_URL failed before it finished. Read the failed step in the run."
-            gh issue comment "$N" --repo "$REPO" --body "$msg" || true
-            echo "::error::$msg"
+          report() {
+            gh issue comment "$N" --repo "$REPO" --body "$1" || true
+            echo "::error::$1"
             exit 1
+          }
+          if [ "$RESULT" != success ] || [ -z "$STARTED" ]; then
+            report "The factory build $RUN_URL did not finish (result: $RESULT). Read the run."
           fi
-          # Count only comments Claude created during this run that carry its marker: Codex
-          # and Copilot also comment on a fix-ci PR, `since` matches edits to older comments,
-          # and an @claude mention answered meanwhile also posts as claude[bot].
-          comments=$(gh api --paginate "repos/$REPO/issues/$N/comments?since=$STARTED&per_page=100" \
-            --jq ".[] | select(.user.login == \"claude[bot]\" and .created_at >= \"$STARTED\" and ((.body // \"\") | test(\"(^|\\\\n)factory-run:${GITHUB_RUN_ID}[ \\\\r]*(\\\\n|$)\"))) | .id" | wc -l | tr -d ' ')
-          if [ "$comments" = 0 ]; then
-            msg="The factory build $RUN_URL ended without its closing comment on #$N (a pull request link, or what is left). If the repository is private and the run finished, the claude-transcript artifact lists the tools it called and how it ended."
-            gh issue comment "$N" --repo "$REPO" --body "$msg" || true
-            echo "::error::$msg"
-            exit 1
+          # Count only comments Claude created during this run whose own line is its
+          # completion marker: Codex and Copilot also comment on a fix-ci PR, `since`
+          # matches edits to older comments, and an @claude mention answered meanwhile also
+          # posts as claude[bot].
+          ids=$(gh api --paginate "repos/$REPO/issues/$N/comments?since=$STARTED&per_page=100" \
+            --jq ".[] | select(.user.login == \"claude[bot]\" and .created_at >= \"$STARTED\" and ((.body // \"\") | test(\"(^|\\\\n)factory-done:${GITHUB_RUN_ID}[ \\\\r]*(\\\\n|$)\"))) | .id") ||
+            report "The factory build $RUN_URL could not be checked: reading the comments on #$N failed. Read the run."
+          if [ -z "$ids" ]; then
+            report "The factory build $RUN_URL ended without its closing comment on #$N (a pull request link, or what is left). If the repository is private and the run finished, the claude-transcript artifact lists the tools it called and how it ended."
           fi
-          echo "build comments: $comments"
+          echo "closing comments: $(wc -l <<<"$ids" | tr -d ' ')"
