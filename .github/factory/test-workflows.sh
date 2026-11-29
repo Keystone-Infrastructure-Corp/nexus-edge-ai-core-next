@@ -221,6 +221,14 @@ if [ -f "$C" ]; then
     bad "outcome job lacks needs: claude, the always()/labeled/not-skipped condition, or the started output"
   fi
 
+  # Headless Claude ends its run when its turn ends, killing any background subagent
+  # (implement-loop fans units out to subagents), so the build runs them in the foreground.
+  if awk "/uses: anthropics\/claude-code-action/{f=1} f&&/^        with:/{exit} f" "$C" | grep -qF "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: \"1\""; then
+    ok "the build runs subagents in the foreground"
+  else
+    bad "the claude-code-action step lacks CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: \"1\""
+  fi
+
   # The kept transcript is structure only: tool names in order and how the run ended. No
   # text survives, secret or not; an unparsable transcript keeps nothing.
   if script "$C" "Summarize the transcript" jq; then
