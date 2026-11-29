@@ -59,10 +59,10 @@ jobs:
       id-token: write # the action's Claude GitHub App token exchange
       actions: read # read CI results and logs
     env:
-      # The nexus-home commit every run loads (factory/marketplaces.md). Provisional
-      # candidate source, not accepted readiness: replace it with the accepted
-      # dependency/setup snapshot before promotion. Never a branch or tag.
-      NEXUS_HOME_SHA: 6c4019bb04ffe2d6ebd0aacee500f57b068d7bad
+      # Reviewed source for this candidate (factory/marketplaces.md). Runtime
+      # qualification and controlled promotion are separate gates. Pin a full
+      # accepted commit, never a moving branch or tag.
+      NEXUS_HOME_SHA: 8175bd0866debad74ea17f10ccbc0844d703aff6
     steps:
       # An issue_comment payload has no head repo, so the job `if:` cannot tell a fork PR
       # apart. Refuse it before any checkout or secret: the action would check out the
