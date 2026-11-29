@@ -72,7 +72,7 @@ case "$1 $2" in
 esac
 STUB
 chmod +x "$TMP/bin/gh"
-export PATH="$TMP/bin:$PATH" GH_STUB_LOG="$TMP/gh.log" REPO=o/r PR=5 ISSUE=9
+export PATH="$TMP/bin:$PATH" GH_STUB_LOG="$TMP/gh.log" REPO=o/r PR=5 ISSUE=9 GITHUB_RUN_ID=77
 SAME='"pull_request":{"head":{"repo":{"full_name":"o/r"}}}'
 FORK='"pull_request":{"head":{"repo":{"full_name":"x/r"}}}'
 SPEC='{"name":"spec:SPEC-086"}'
@@ -147,22 +147,24 @@ if [ -f "$C" ]; then
     : >"$TMP/out"
     GITHUB_EVENT_NAME=issues GH_LABELS="[$SPEC]" GITHUB_OUTPUT="$TMP/out" bash -e "$TMP/step.sh" >/dev/null 2>&1 || true
     if grep -qF 'authorizes pushing that branch' "$TMP/out" && grep -qF 'fails the build' "$TMP/out" &&
+       grep -qF 'Start every comment you post with the line factory-run:77' "$TMP/out" &&
        grep -Eq '^started=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$' "$TMP/out"; then
-      ok "build prompt authorizes the push and records its start"
+      ok "build prompt authorizes the push, names the run marker and records its start"
     else
-      bad "build prompt lacks the push authorization, the fail-the-build warning or started="
+      bad "build prompt lacks the push authorization, the fail-the-build warning, the run marker or started="
     fi
   fi
 
   # A build that leaves no closing PR and no Claude comment fails, and says so on #N.
   if script "$C" "Check the build left a pull request or a comment" "gh pr list"; then
     T0=2026-01-01T00:00:00Z; NEW=2026-01-01T00:05:00Z; OLD=2025-12-31T23:00:00Z
-    cm() { printf '[{"user":{"login":"%s"},"created_at":"%s"}]' "$1" "$2"; }
+    cm() { printf '[{"user":{"login":"%s"},"created_at":"%s","body":"%s"}]' "$1" "$2" "${3-factory-run:77\\nstopped short}"; }
     for c in "closing PR|$T0|[{\"body\":\"Closes #9\\\\n\",\"createdAt\":\"$NEW\"}]|[]|pass" \
              "PR from before the build|$T0|[{\"body\":\"Closes #9\",\"createdAt\":\"$OLD\"}]|[]|fail" \
              "PR closing another issue|$T0|[{\"body\":\"Closes #90\",\"createdAt\":\"$NEW\"}]|[]|fail" \
              "Claude comment|$T0|[]|$(cm 'claude[bot]' "$NEW")|pass" \
              "Claude comment edited, not created, in the run|$T0|[]|$(cm 'claude[bot]' "$OLD")|fail" \
+             "Claude comment without this run's marker|$T0|[]|$(cm 'claude[bot]' "$NEW" 'answering a mention')|fail" \
              "human login containing claude|$T0|[]|$(cm 'claude-someone' "$NEW")|fail" \
              "Codex comment only|$T0|[]|$(cm 'chatgpt-codex-connector[bot]' "$NEW")|fail" \
              "PR with no body beside a Claude comment|$T0|[{\"body\":null,\"createdAt\":\"$NEW\"}]|$(cm 'claude[bot]' "$NEW")|pass" \
@@ -204,15 +206,15 @@ if [ -f "$C" ]; then
     jq -n --arg a "$(tok sk-ant-oat01-)" --arg g "$(tok ghs_)" '[
       {type:"system",subtype:"init"},
       {type:"assistant",message:{content:[{type:"text",text:"reading the spec"},
-        {type:"tool_use",name:"Bash",input:{command:("echo " + $a + " " + $g)}}]}},
+        {type:"tool_use",name:"Bash",input:{command:("echo " + $a + " " + $g + " AKIAABCDEFGHIJKLMNOP xoxb-1234567890-abc")}}]}},
       {type:"user",message:{content:[{type:"tool_result",content:"PASSWORD=hunter2\n-----BEGIN RSA PRIVATE KEY-----"}]}},
       {type:"result",subtype:"success",num_turns:3,result:"stopped: asked to push"}]' >"$TMP/exec.json"
     : >"$TMP/out"; rc=0
     RUNNER_TEMP="$TMP" SRC="$TMP/exec.json" GITHUB_OUTPUT="$TMP/out" bash -e "$TMP/step.sh" >/dev/null 2>&1 || rc=$?
     d="$TMP/claude-transcript.txt"
     if [ "$rc" -eq 0 ] && [ -f "$d" ] && grep -qx 'CLAUDE: reading the spec' "$d" &&
-       grep -q '^TOOL Bash: .*\[REDACTED\] \[REDACTED\]' "$d" && grep -qF 'RESULT success turns=3: stopped: asked to push' "$d" &&
-       ! grep -qE 'hunter2|PRIVATE KEY|sk-ant-|ghs_' "$d" && grep -qF "path=$d" "$TMP/out"; then
+       grep -q '^TOOL Bash: .*\[REDACTED\] \[REDACTED\] \[REDACTED\] \[REDACTED\]' "$d" && grep -qF 'RESULT success turns=3: stopped: asked to push' "$d" &&
+       ! grep -qE 'hunter2|PRIVATE KEY|sk-ant-|ghs_|AKIA|xoxb' "$d" && grep -qF "path=$d" "$TMP/out"; then
       ok "transcript digest keeps text, tool calls and the result, drops tool output, redacts tokens"
     else
       bad "transcript digest kept a secret, lost Claude's text or result, or wrote no path; rc=$rc"
