@@ -106,6 +106,11 @@
     "every file under .agents/skills/impeccable/ in the zip is byte-identical to the tracked tree at the commit above",
     "every reference/, scripts/, agents/ and data/ path named in the package exists"
   ],
+  "limitations": [
+    "The Ed25519 signature in the signature manifest was not verified; integrity rests on the sha256 match and byte-equality with the tagged commit.",
+    "The launcher and context smoke ran on darwin-arm64 only; the other engine builds are pinned by digest but were not executed.",
+    "Browser-driven features (live-browser, Node or Chromium) and the Windows launcher (impeccable.cmd) were not exercised."
+  ],
   "engine": {
     "version": "0.1.15",
     "pinned_by": ".agents/skills/impeccable/scripts/VERSION",
