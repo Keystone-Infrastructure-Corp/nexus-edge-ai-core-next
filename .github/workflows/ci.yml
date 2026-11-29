@@ -258,6 +258,22 @@ jobs:
         working-directory: ui
         run: npm run e2e:install
 
+      # Disposable required-check canary: adds a failing Playwright spec in this
+      # runner's checkout only, so the real e2e gate below must fail.
+      - name: Autonomy required-check canary (e2e)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'canary/autonomy-p1-activation-edge-e2e'
+        working-directory: ui
+        run: |
+          cat > e2e/autonomy-required-check-canary.spec.ts <<'EOF'
+          import { expect, test } from "@playwright/test";
+
+          test("disposable required-check canary (autonomy-p1-activation edge-e2e) must fail", async ({ page }) => {
+            await page.setContent('<p id="canary">autonomy-required-check-canary</p>');
+            await expect(page.locator("#canary")).toHaveText("deliberately-different-value");
+          });
+          EOF
+          echo "AUTONOMY-REQUIRED-CHECK-CANARY e2e: wrote ui/e2e/autonomy-required-check-canary.spec.ts"
+
       - name: playwright e2e
         working-directory: ui
         run: npm run e2e -- --reporter=github,html
