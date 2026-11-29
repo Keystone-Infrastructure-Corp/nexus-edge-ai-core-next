@@ -5,20 +5,31 @@ description: Edge extension of the Nexus implement-loop; use to implement, finis
 
 # Implement Loop — Edge extension
 
-Entry point for edge work. Read `AGENTS.md` and `.github/workflows/ci.yml` before planning;
-their hardware, privacy, licence, wire, security, validation, accessibility, and
-error-handling rules bind, and you do not re-ask for an action the user already authorized.
-Then read the shared core at `../nexus-home/.agents/skills/implement-loop-core/SKILL.md` (or
-`$NEXUS_HOME/.agents/skills/implement-loop-core/SKILL.md`). With no nexus-home checkout, clone
-it and run its `bin/nexus-setup`; do not run the loop from memory. Run
-`nx-il check-core --config .agents/implement-loop.config` (`nx-il` is on PATH under the Claude
-plugin; elsewhere `$NEXUS_HOME/bin/nx-il` when set, else `../nexus-home/bin/nx-il`, resolved to an absolute path before you leave the checkout). Where this file is stricter than the core, it
-wins for this repo.
+Entry point for edge work. Read `AGENTS.md` and `.github/workflows/ci.yml`; their
+hardware, privacy, license, wire, security, validation, accessibility and error-handling
+rules bind. Carry forward the user's existing authorizations.
+
+Resolve the tooling root once, before leaving the checkout: `NEXUS_HOME`, then
+`CLAUDE_PLUGIN_ROOT`, then the sibling `../nexus-home`. Read its
+`.agents/skills/implement-loop-core/SKILL.md` and use the same source for every helper.
+Resolve and check the executable explicitly; plugin loading does not guarantee PATH:
+
+```bash
+tooling_source="${NEXUS_HOME:-${CLAUDE_PLUGIN_ROOT:-../nexus-home}}"
+NEXUS_TOOLING_ROOT=$(cd "$tooling_source" && pwd -P) || exit 1
+NEXUS_IL="$NEXUS_TOOLING_ROOT/bin/nx-il"
+test -x "$NEXUS_IL" || exit 1
+"$NEXUS_IL" check-core --config .agents/implement-loop.config
+```
+
+Call the absolute `$NEXUS_IL` from then on. A missing source or dependency goes through
+explicit setup before the run; units do not install or upgrade agent tooling. Where
+this extension is stricter than the core, it wins for this repository.
 
 ## Workspace
 
 ```bash
-nx-il start . <slug>   # from the edge checkout: /tmp/nx-<slug>-edge, branch, ledger
+"$NEXUS_IL" start . <slug>   # from the edge checkout: /tmp/nx-<slug>-edge, branch, ledger
 ```
 
 `$TOP` below is the worktree path `nx-il start` prints (`/tmp/nx-<slug>-edge`); set `TOP=<that path>`
@@ -53,12 +64,30 @@ in every shell that runs a gate, since each command starts in a fresh shell.
 
 ## Unit prompt
 
-Render with `nx-il unit-prompt --short edge --extra .agents/implement-loop.unit-lines ...`;
+Render with `"$NEXUS_IL" unit-prompt --superpowers "$SUPERPOWERS_CONTEXT" --tdd "$TDD_CONTEXT" --short edge --extra .agents/implement-loop.unit-lines ...`;
 that file holds this repo's lines (target directory, base pinning, `npm ci`, E2E, report
 fields). When verifying a report, pass the ORIGINAL dispatched base from the ledger as
 `--base`, never one the agent reports.
 
+Resolve the Superpowers source for the selected host and record its package, version,
+revision, absolute skill/resource paths and activation evidence in `SUPERPOWERS_CONTEXT`.
+Set `TDD_CONTEXT` for each unit with requirement/source, applicability and reason, using
+the core's `references/superpowers.md` contract. The rendered prompt embeds that policy;
+workers read the full applicable upstream skill. Nexus remains the sole controller,
+with the existing worktrees, ledger, independent review and cleanup. A missing required
+source blocks dependent behavior/refactor work. Documentation and configuration use
+explicit impact-appropriate validation; never present an environment failure as RED.
+
+For UI work, use the repository-local Impeccable package and the shared core's design
+handoff. Resolve `"$NEXUS_TOOLING_ROOT/bin/nx-impeccable"` from the same tooling source
+and run `context "$TOP"` only after setup verifies that host/runtime. There is no raw
+upstream-launcher fallback. Preserve existing product/design context; Windows and live
+engine commands remain unqualified. Backend work does not require UI tooling.
+
 ## Criteria details
+
+<!-- Criteria numbers match the shared core; criterion 4 is inherited. -->
+<!-- markdownlint-disable MD029 -->
 
 1. **Spec/ADR conformance** — satisfy matching cloud vault records, acceptance criteria,
    and every applicable edge hard rule; cite requirements and source evidence.
@@ -74,6 +103,8 @@ fields). When verifying a report, pass the ORIGINAL dispatched base from the led
    fabricate a vault in edge or edit the cloud primary checkout. Record-worthy edge work
    needs a paired cloud deliverable; update it in each behavior-changing pass and carry
    both SHAs.
+
+<!-- markdownlint-enable MD029 -->
 
 ## Gates
 

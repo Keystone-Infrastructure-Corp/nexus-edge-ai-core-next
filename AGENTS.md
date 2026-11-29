@@ -101,6 +101,16 @@ These bind even when no skill loads:
   Verify each finding, push back with reasons, clarify unclear items first; no
   performative agreement.
 
+- **Shared methods, one controller.** The core's `references/superpowers.md` adapts
+  Superpowers design, TDD, debugging and verification methods to Nexus. Nexus owns
+  routing, worktrees, the ledger, review and cleanup. Every unit receives its verified
+  host source and explicit TDD applicability. Bugs and changed behavior need an observed
+  intended failing test before the fix, then green; refactors need characterization.
+  Documentation, configuration and visual-only work use appropriate validation. Keep
+  tests-after honest; an environment error is not RED. Ponytail advises within these
+  rules. UI work follows repository-local Impeccable and the core's verified context
+  handoff, preserving existing product/design context.
+
 Context budget: search before opening files, read definers before consumers, skip
 re-reads and large generated files.
 
