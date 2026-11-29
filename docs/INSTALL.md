@@ -1915,10 +1915,14 @@ sudo apt install -y \
 # ONNX Runtime 1.24.1 (must match the workspace `ort` crate pin —
 # `ort = "=2.0.0-rc.12"` with feature `api-24` binds to the 1.24.x ABI;
 # the crate panics at session creation if the dylib isn't 1.24.x).
+# From Microsoft's NuGet package (a zip): the microsoft/onnxruntime GitHub
+# repository, the former source, answers 404.
 ORT_VER=1.24.1
-curl -fsSL "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VER}/onnxruntime-linux-x64-${ORT_VER}.tgz" \
-  | sudo tar -xz -C /opt
-sudo mv "/opt/onnxruntime-linux-x64-${ORT_VER}" /opt/onnxruntime
+curl -fsSL -o /tmp/ort.nupkg \
+  "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/${ORT_VER}/microsoft.ml.onnxruntime.${ORT_VER}.nupkg"
+echo "5fca4421974b450711520f17a27e527fec60a78c2b6f9db3b05c159d9b5a346d  /tmp/ort.nupkg" | sha256sum -c -
+sudo mkdir -p /opt/onnxruntime/lib
+sudo unzip -j -o /tmp/ort.nupkg 'runtimes/linux-x64/native/*' -d /opt/onnxruntime/lib
 echo '/opt/onnxruntime/lib' | sudo tee /etc/ld.so.conf.d/onnxruntime.conf
 sudo ldconfig
 
