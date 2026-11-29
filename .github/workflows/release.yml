@@ -469,16 +469,20 @@ jobs:
             libssl-dev jq
 
       - name: install ONNX Runtime ${{ env.ORT_VERSION }} (for cargo link)
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          # Through the API, as the TTS archives below: GitHub's
-          # /releases/download/ redirect for this repo also times out (504).
-          gh release download "v${ORT_VERSION}" -R microsoft/onnxruntime \
-            -p "onnxruntime-linux-x64-${ORT_VERSION}.tgz" -O - \
-            | sudo tar -xz -C /opt
-          sudo mv "/opt/onnxruntime-linux-x64-${ORT_VERSION}" /opt/onnxruntime
+          # From Microsoft's NuGet package, pinned by digest, as ci.yml's
+          # system-libs job: the microsoft/onnxruntime GitHub repository
+          # answers 404, which failed the first v0.1.236 build. Bump the
+          # digest with ORT_VERSION.
+          ORT_NUPKG_SHA256=5fca4421974b450711520f17a27e527fec60a78c2b6f9db3b05c159d9b5a346d
+          curl -fsSL -o /tmp/ort.nupkg \
+            "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/${ORT_VERSION}/microsoft.ml.onnxruntime.${ORT_VERSION}.nupkg"
+          echo "${ORT_NUPKG_SHA256}  /tmp/ort.nupkg" | sha256sum -c -
+          sudo mkdir -p /opt/onnxruntime/lib
+          sudo unzip -j -o /tmp/ort.nupkg 'runtimes/linux-x64/native/*' -d /opt/onnxruntime/lib
+          rm /tmp/ort.nupkg
+          test -e /opt/onnxruntime/lib/libonnxruntime.so
 
       - uses: dtolnay/rust-toolchain@stable
         with:
