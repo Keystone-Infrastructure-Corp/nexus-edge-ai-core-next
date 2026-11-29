@@ -58,6 +58,11 @@ jobs:
       issues: write
       id-token: write # the action's Claude GitHub App token exchange
       actions: read # read CI results and logs
+    env:
+      # Reviewed source for this candidate (factory/marketplaces.md). Runtime
+      # qualification and controlled promotion are separate gates. Pin a full
+      # accepted commit, never a moving branch or tag.
+      NEXUS_HOME_SHA: a8d247a4562dee69f81edd970d71ef65cf65ce25
     steps:
       # An issue_comment payload has no head repo, so the job `if:` cannot tell a fork PR
       # apart. Refuse it before any checkout or secret: the action would check out the
@@ -123,10 +128,12 @@ jobs:
 
       # checkout only writes inside the workspace; move it beside the repo so
       # `../nexus-home` resolves as it does locally.
-      # Sparse: the plugin needs only these; reference/ and .agents/memory/ stay private.
+      # Sparse: the plugin and its catalog, the shared skills, hooks and helpers, and the
+      # factory routing and dependency manifest; reference/ and .agents/memory/ stay private.
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: ${{ github.repository_owner }}/nexus-home
+          ref: ${{ env.NEXUS_HOME_SHA }}
           token: ${{ steps.app.outputs.token }}
           path: .nexus-home
           persist-credentials: false
@@ -135,17 +142,59 @@ jobs:
             .agents/skills
             hooks
             bin
+            factory
       - run: mv .nexus-home ../nexus-home
+
+      # Fail before Claude starts when the source is not the pinned commit, lacks what the
+      # loop reads, or carries private paths, or when this repo's implement-loop extension
+      # needs a newer core. Plugin loading does not put bin/ on PATH, so the physical
+      # source path is exported as NEXUS_HOME for the loop's helper resolution.
+      - name: Check the Nexus tooling source
+        run: |
+          tooling_root="$(cd ../nexus-home && pwd -P)"
+          got="$(git -C "$tooling_root" rev-parse HEAD)"
+          if [ "$got" != "$NEXUS_HOME_SHA" ]; then
+            echo "::error::nexus-home is at $got, not the pinned $NEXUS_HOME_SHA"
+            exit 1
+          fi
+          missing=""
+          for f in .claude-plugin/marketplace.json factory/routing.md factory/dependencies.json \
+                   .agents/skills/implement-loop-core/SKILL.md bin/nx-il hooks; do
+            [ -e "$tooling_root/$f" ] || missing="$missing $f"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::nexus-home $got lacks:$missing"
+            exit 1
+          fi
+          for p in reference .agents/memory; do
+            if [ -e "$tooling_root/$p" ]; then
+              echo "::error::the private $p/ was checked out; fix the sparse checkout"
+              exit 1
+            fi
+          done
+          if [ -f .agents/implement-loop.config ]; then
+            "$tooling_root/bin/nx-il" check-core --config .agents/implement-loop.config
+          fi
+          echo "NEXUS_HOME=$tooling_root" >> "$GITHUB_ENV"
 
       - uses: anthropics/claude-code-action@f3b070c88125d33dbae5653df5f143101d4ea9dc # v1
         id: claude
+        env:
+          # Headless Claude ends when its turn ends and kills background subagents with it;
+          # implement-loop's units must finish first (BUG-349, run 46222347351).
+          CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1"
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           # Claude Code prefers an API key over the OAuth token when both are set,
           # so the key is passed only when the OAuth secret is empty.
           anthropic_api_key: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN == '' && secrets.ANTHROPIC_API_KEY || '' }}
           plugin_marketplaces: ${{ github.workspace }}/../nexus-home
-          plugins: nexus@nexus-home
+          # The pinned commit's Claude catalog pins superpowers and ponytail to full commits.
+          # Ponytail always runs at its default level (full); there is no off switch here.
+          plugins: |
+            nexus@nexus-home
+            superpowers@nexus-home
+            ponytail@nexus-home
           # The action mints its own token; the job's `actions: read` does not reach it,
           # and factory:fix-ci needs it to read failed-run logs.
           additional_permissions: |
@@ -164,10 +213,19 @@ jobs:
             ${{ github.event.action == 'labeled' && '--permission-mode auto' || '' }}
             ${{ github.event.label.name == 'factory:small' && '--model sonnet --effort medium' || github.event.action == 'labeled' && '--model opus --effort high' || '' }}
             --append-system-prompt "Every code change goes through the implement-loop skill:
-            read AGENTS.md, then .agents/skills/implement-loop/SKILL.md. A unit or reviewer
-            the loop dispatches starts no other loop. Every review goes through the
-            requesting-code-review skill; a review someone asked for posts its findings and
-            changes nothing unless asked."
+            read AGENTS.md, then .agents/skills/implement-loop/SKILL.md. That loop is the one
+            controller: a unit or reviewer the loop dispatches starts no other loop, and no
+            other executor (subagent-driven or plan execution) runs the work. Before using a
+            Nexus, Superpowers or Ponytail skill, read its whole SKILL.md and the resources it
+            names from the installed source, and record the skill and the path you read it
+            from in the ledger. Decide TDD applicability by
+            .agents/skills/implement-loop-core/references/superpowers.md in the NEXUS_HOME
+            checkout. The plugins and that checkout are pinned and installed: never install,
+            upgrade or update a plugin, marketplace or skill during the task; a project-locked
+            npm ci is fine. The Nexus helpers are in the bin directory of the NEXUS_HOME
+            checkout, not on PATH. Approvals already given by the prompt or the requester
+            carry forward. Every review goes through the requesting-code-review skill;
+            a review someone asked for posts its findings and changes nothing unless asked."
 
       # The action hides Claude's output from the log. Keep the transcript's structure as a
       # run artifact so a build that stopped short leaves a trace: the tools Claude called,

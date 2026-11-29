@@ -53,7 +53,11 @@ finding.
    that applies to it, including its `## Code Review Rules` section. A broken rule is
    at least P1.
 4. **Tests.** New non-trivial logic (a branch, a loop, a parser, auth, money, data
-   migration) that no test exercises is P1.
+   migration) that no test exercises is P1. Judge test evidence by what it shows: a PR
+   or ledger that claims test-first must show the test failing for the intended reason
+   before the fix. A setup or environment failure offered as that failure, or tests
+   written after the code offered as test-first, is P1 against the claim. Tests honestly
+   labeled tests-after are no finding on their own; grade the behavior they cover.
 5. **Never state what you have not read.** A rendered assertion (an empty state, an
    all-clear, a count, a verdict) derived from a defaulted value such as `data ?? []`
    or `x?.n ?? 0`, rather than from the query's loading and error state, is P1.

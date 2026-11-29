@@ -221,6 +221,14 @@ if [ -f "$C" ]; then
     bad "outcome job lacks needs: claude, the always()/labeled/not-skipped condition, or the started output"
   fi
 
+  # Headless Claude ends its run when its turn ends, killing any background subagent
+  # (implement-loop fans units out to subagents), so the build runs them in the foreground.
+  if awk "/uses: anthropics\/claude-code-action/{f=1} f&&/^        with:/{exit} f" "$C" | grep -qF "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: \"1\""; then
+    ok "the build runs subagents in the foreground"
+  else
+    bad "the claude-code-action step lacks CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: \"1\""
+  fi
+
   # The kept transcript is structure only: tool names in order and how the run ended. No
   # text survives, secret or not; an unparsable transcript keeps nothing.
   if script "$C" "Summarize the transcript" jq; then
@@ -250,6 +258,77 @@ if [ -f "$C" ]; then
     fi
   fi
 
+  # Bootstrap contract: the build loads one nexus-home commit, with its factory policy and
+  # the three mandatory plugins, and checks that source before Claude starts.
+  pin="$(sed -n 's/^      NEXUS_HOME_SHA: *//p' "$C")"
+  nh="$(awk '/repository: \$\{\{ github.repository_owner \}\}\/nexus-home$/ { f = 1 } f && /^      - / { exit } f' "$C")"
+  if [[ $pin =~ ^[0-9a-f]{40}$ ]] && grep -qF 'ref: ${{ env.NEXUS_HOME_SHA }}' <<<"$nh"; then
+    ok "nexus-home checkout is pinned to a full commit"
+  else
+    bad "nexus-home checkout lacks ref: \${{ env.NEXUS_HOME_SHA }} with a full 40-hex job pin (got '$pin')"
+  fi
+  sparse="$(awk '/sparse-checkout: \|$/ { f = 1; next } f { if ($0 !~ /^            [^ ]/) exit; sub(/^ +/, ""); print }' <<<"$nh" | sort | tr '\n' ' ')"
+  if [ "$sparse" = ".agents/skills .claude-plugin bin factory hooks " ] && ! grep -q 'sparse-checkout-cone-mode' <<<"$nh"; then
+    ok "nexus-home sparse checkout adds factory/ and keeps reference/ and .agents/memory/ out"
+  else
+    bad "nexus-home sparse checkout is '$sparse', want .agents/skills .claude-plugin bin factory hooks in cone mode"
+  fi
+  plugins="$(awk '/^ *plugins: \|$/ { f = 1; next } f { if ($0 !~ /^            [^ ]/) exit; sub(/^ +/, ""); print }' "$C" | sort | tr '\n' ' ')"
+  if [ "$plugins" = "nexus@nexus-home ponytail@nexus-home superpowers@nexus-home " ]; then
+    ok "the build installs nexus, superpowers and ponytail from the pinned nexus-home catalog"
+  else
+    bad "plugins input is '$plugins', want nexus, superpowers and ponytail @nexus-home"
+  fi
+  ln_of() { grep -nF -- "$1" "$C" | head -1 | cut -d: -f1 || true; }
+  m=$(ln_of 'run: mv .nexus-home ../nexus-home'); k=$(ln_of '- name: Check the Nexus tooling source'); a=$(ln_of 'uses: anthropics/claude-code-action')
+  if [ -n "$m" ] && [ -n "$k" ] && [ -n "$a" ] && [ "$m" -lt "$k" ] && [ "$k" -lt "$a" ]; then
+    ok "the tooling source is checked after it is moved and before Claude starts"
+  else
+    bad "the tooling check must sit between the nexus-home move and the claude-code-action step (lines '$m' '$k' '$a')"
+  fi
+
+  # The check fails a source at another commit, without its factory policy, catalog or
+  # core, or carrying private paths, and an extension that needs a newer core. On success
+  # it exports the physical source path as NEXUS_HOME.
+  if script "$C" "Check the Nexus tooling source" NEXUS_HOME_SHA; then
+    H="$TMP/ws/nexus-home"; W="$TMP/ws/repo"
+    for c in "complete|pass" "wrong revision|fail" "no factory routing|fail" "no dependency manifest|fail" \
+             "no Claude catalog|fail" "no implement-loop core|fail" "private reference/|fail" \
+             "private .agents/memory/|fail" "extension needs a newer core|fail" "no extension config|pass"; do
+      IFS='|' read -r name want <<<"$c"
+      rm -rf "$TMP/ws"; mkdir -p "$W/.agents" "$H"/{.claude-plugin,factory,hooks,bin,.agents/skills/implement-loop-core}
+      touch "$H/.claude-plugin/marketplace.json" "$H/factory/routing.md" "$H/factory/dependencies.json" \
+        "$H/hooks/hooks.json" "$H/.agents/skills/implement-loop-core/SKILL.md"
+      # Stand-in for nx-il check-core: logs its call and passes when requires-core <= 3.
+      printf '#!/usr/bin/env bash\necho "$*" >>"%s"\n[ "$(sed -n "s/^requires-core: *//p" "$3")" -le 3 ]\n' "$TMP/nxil.log" >"$H/bin/nx-il"
+      chmod +x "$H/bin/nx-il"
+      git -C "$H" init -q && git -C "$H" add -A && git -C "$H" -c user.name=t -c user.email=t@t commit -qm s
+      sha="$(git -C "$H" rev-parse HEAD)"
+      echo 'requires-core: 3' >"$W/.agents/implement-loop.config"
+      case $name in
+        "wrong revision") sha=0123456789abcdef0123456789abcdef01234567 ;;
+        "no factory routing") rm "$H/factory/routing.md" ;;
+        "no dependency manifest") rm "$H/factory/dependencies.json" ;;
+        "no Claude catalog") rm "$H/.claude-plugin/marketplace.json" ;;
+        "no implement-loop core") rm "$H/.agents/skills/implement-loop-core/SKILL.md" ;;
+        "private reference/") mkdir "$H/reference" ;;
+        "private .agents/memory/") mkdir "$H/.agents/memory" ;;
+        "extension needs a newer core") echo 'requires-core: 9' >"$W/.agents/implement-loop.config" ;;
+        "no extension config") rm "$W/.agents/implement-loop.config" ;;
+      esac
+      : >"$TMP/env"; : >"$TMP/nxil.log"; rc=0
+      (cd "$W" && NEXUS_HOME_SHA="$sha" GITHUB_ENV="$TMP/env" bash -e "$TMP/step.sh") >/dev/null 2>&1 || rc=$?
+      if [ "$want" = pass ] && [ "$rc" -eq 0 ] && [ "$(cat "$TMP/env")" = "NEXUS_HOME=$(cd "$H" && pwd -P)" ] &&
+         { [ "$name" = "no extension config" ] || [ "$(cat "$TMP/nxil.log")" = "check-core --config .agents/implement-loop.config" ]; }; then
+        ok "tooling check: $name -> pass, NEXUS_HOME exported"
+      elif [ "$want" = fail ] && [ "$rc" -ne 0 ] && ! grep -q NEXUS_HOME "$TMP/env"; then
+        ok "tooling check: $name -> fail"
+      else
+        bad "tooling check: $name -> exit $rc, want $want; env: $(cat "$TMP/env"); nx-il: $(cat "$TMP/nxil.log")"
+      fi
+    done
+  fi
+
   # The appended rule must reach claude as one argument: the action's arg parser expands
   # $VAR inside double quotes and splits on a stray quote.
   args="$(awk '/^ *claude_args: >-$/ { f = 1; next } f { if ($0 !~ /^            /) exit; print }' "$C")"
@@ -259,6 +338,23 @@ if [ -f "$C" ]; then
     ok "claude_args appends the implement-loop rule as one argument"
   else
     bad "claude_args lacks a single quoted --append-system-prompt rule with the loop guard and review scope"
+  fi
+
+  # The handoff keeps one controller, makes workers read the selected skills in full from
+  # their installed source and record it, takes TDD applicability from the core, and
+  # forbids installs during the task. Folded YAML lines are joined before matching.
+  flat="$(tr '\n' ' ' <<<"$args" | tr -s ' ')"
+  missing=""
+  for p in 'is the one controller' 'no other executor' 'read its whole SKILL.md and the resources it names' \
+           'record the skill and the path you read it from' 'implement-loop-core/references/superpowers.md' \
+           'never install, upgrade or update a plugin, marketplace or skill' 'npm ci' 'carry forward' \
+           'not on PATH'; do
+    grep -qF -- "$p" <<<"$flat" || missing="$missing [$p]"
+  done
+  if [ -z "$missing" ]; then
+    ok "claude_args hands off to one controller with full skill reads, source, TDD policy and no installs"
+  else
+    bad "claude_args handoff lacks:$missing"
   fi
 
   # Builds take the model and effort for their size; mentions keep Claude Code's default.

@@ -17,7 +17,17 @@ cloud repo's `docs/edge-core/` and `docs/product/`.
 
 ## Setup
 
-Clone `nexus-home` beside this repo; run `../nexus-home/bin/nexus-setup` once.
+Clone `nexus-home` beside this repo. From this repo, run
+`../nexus-home/bin/nexus-setup --host claude --repo edge`
+for Claude. For Codex, use `--host codex`. Add `--role ui` for UI work,
+and add `--check` for the read-only doctor. Setup installs only missing pinned
+dependencies and reports existing-source conflicts for explicit resolution.
+A run without `--host` is legacy maintenance, not dependency readiness.
+
+For an isolated worktree, pass `--repo edge=/absolute/worktree`
+instead of relying on sibling discovery. Pass
+`--vault-root /absolute/cloud/.obsidian-vault` when the owning cloud vault
+is not in the standard sibling layout.
 
 ## Hard rules
 
@@ -100,6 +110,16 @@ These bind even when no skill loads:
   fresh reviewer gets the base/head SHAs and requirements, never this session's history.
   Verify each finding, push back with reasons, clarify unclear items first; no
   performative agreement.
+
+- **Shared methods, one controller.** The core's `references/superpowers.md` adapts
+  Superpowers design, TDD, debugging and verification methods to Nexus. Nexus owns
+  routing, worktrees, the ledger, review and cleanup. Every unit receives its verified
+  host source and explicit TDD applicability. Bugs and changed behavior need an observed
+  intended failing test before the fix, then green; refactors need characterization.
+  Documentation, configuration and visual-only work use appropriate validation. Keep
+  tests-after honest; an environment error is not RED. Ponytail advises within these
+  rules. UI work follows repository-local Impeccable and the core's verified context
+  handoff, preserving existing product/design context.
 
 Context budget: search before opening files, read definers before consumers, skip
 re-reads and large generated files.

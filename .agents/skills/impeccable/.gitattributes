@@ -1,0 +1,2 @@
+# Vendored upstream files stay byte-identical to the pinned release; exempt them from whitespace checks.
+* -whitespace
