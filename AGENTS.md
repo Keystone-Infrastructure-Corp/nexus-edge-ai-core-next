@@ -17,7 +17,17 @@ cloud repo's `docs/edge-core/` and `docs/product/`.
 
 ## Setup
 
-Clone `nexus-home` beside this repo; run `../nexus-home/bin/nexus-setup` once.
+Clone `nexus-home` beside this repo. From this repo, run
+`../nexus-home/bin/nexus-setup --host claude --repo edge`
+for Claude. For Codex, use `--host codex`. Add `--role ui` for UI work,
+and add `--check` for the read-only doctor. Setup installs only missing pinned
+dependencies and reports existing-source conflicts for explicit resolution.
+A run without `--host` is legacy maintenance, not dependency readiness.
+
+For an isolated worktree, pass `--repo edge=/absolute/worktree`
+instead of relying on sibling discovery. Pass
+`--vault-root /absolute/cloud/.obsidian-vault` when the owning cloud vault
+is not in the standard sibling layout.
 
 ## Hard rules
 
