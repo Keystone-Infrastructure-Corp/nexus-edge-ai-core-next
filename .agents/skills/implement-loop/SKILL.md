@@ -16,7 +16,7 @@ Resolve and check the executable explicitly; plugin loading does not guarantee P
 
 ```bash
 tooling_source="${NEXUS_HOME:-${CLAUDE_PLUGIN_ROOT:-../nexus-home}}"
-NEXUS_TOOLING_ROOT=$(cd "$tooling_source" && pwd -P) || exit 1
+NEXUS_TOOLING_ROOT=$(CDPATH= cd "$tooling_source" && pwd -P) || exit 1
 NEXUS_IL="$NEXUS_TOOLING_ROOT/bin/nx-il"
 test -x "$NEXUS_IL" || exit 1
 "$NEXUS_IL" check-core --config .agents/implement-loop.config
