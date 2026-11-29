@@ -163,23 +163,38 @@ jobs:
             requesting-code-review skill; a review someone asked for posts its findings and
             changes nothing unless asked."
 
-      # The action hides Claude's output from the log. Keep the transcript as a run
-      # artifact so a build that stopped short can be read. Private repos only: a public
+      # The action hides Claude's output from the log. Keep a digest of the transcript as a
+      # run artifact so a build that stopped short can be read. Private repos only: a public
       # repo's artifacts are readable by any signed-in GitHub user. Artifacts are not
-      # masked, so token shapes (the action's own sanitizer patterns) are redacted first.
-      - name: Redact the transcript
+      # masked and no scrubber catches every secret, so the digest keeps only Claude's own
+      # text, the tools it called with their first 300 characters of input, and the final
+      # result; tool output, where a printed secret would land, is dropped. Token shapes
+      # are redacted from what is kept. If the transcript cannot be parsed, nothing is kept.
+      - name: Digest the transcript
         id: transcript
         if: always() && github.event.repository.private && steps.claude.outputs.execution_file != ''
         env:
           SRC: ${{ steps.claude.outputs.execution_file }}
         run: |
-          out="$RUNNER_TEMP/claude-transcript.json"
+          out="$RUNNER_TEMP/claude-transcript.txt"
+          if ! jq -r '.[] |
+              if .type == "assistant" then .message.content[]? |
+                if .type == "text" then "CLAUDE: \(.text)"
+                elif .type == "tool_use" then "TOOL \(.name): \(.input | tostring | .[0:300])"
+                else empty end
+              elif .type == "result" then "RESULT \(.subtype // "") turns=\(.num_turns // "?"): \(.result // "")"
+              else empty end' "$SRC" >"$out.raw"; then
+            echo "::warning::could not parse the transcript; keeping none"
+            exit 0
+          fi
           sed -E \
             -e 's/sk-ant-[A-Za-z0-9_-]{20,}/[REDACTED]/g' \
             -e 's/gh[pousr]_[A-Za-z0-9]{20,}/[REDACTED]/g' \
             -e 's/github_pat_[A-Za-z0-9_]{20,}/[REDACTED]/g' \
             -e 's/eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/[REDACTED]/g' \
-            "$SRC" >"$out"
+            -e 's/-----BEGIN [A-Z ]*PRIVATE KEY-----.*/[REDACTED]/g' \
+            "$out.raw" >"$out"
+          rm -f "$out.raw"
           echo "path=$out" >> "$GITHUB_OUTPUT"
       - name: Keep the transcript
         if: always() && steps.transcript.outputs.path != ''
@@ -192,20 +207,27 @@ jobs:
       # A build can end "successfully" having pushed nothing and said nothing. Fail it
       # unless it left a pull request that closes the work order, or a comment on it, and
       # say so on the work order: the run's actor is the factory App, so no human gets
-      # GitHub's failed-run notice.
+      # GitHub's failed-run notice. It also runs after an earlier step failed (an expired
+      # token, a missing spec label), to report that failure on the work order.
       - name: Check the build left a pull request or a comment
-        if: github.event.action == 'labeled'
+        if: ${{ !cancelled() && github.event.action == 'labeled' }}
         env:
           REPO: ${{ github.repository }}
           N: ${{ github.event.issue.number || github.event.pull_request.number }}
           STARTED: ${{ steps.prompt.outputs.started }}
+          JOB_STATUS: ${{ job.status }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          [ -n "$STARTED" ] || { echo "::error::no build start time"; exit 1; }
+          if [ "$JOB_STATUS" != success ] || [ -z "$STARTED" ]; then
+            msg="The factory build $RUN_URL failed before it finished. Read the failed step in the run."
+            gh issue comment "$N" --repo "$REPO" --body "$msg" || true
+            echo "::error::$msg"
+            exit 1
+          fi
           # shortcut: the newest 30 PRs, so more than 30 opened during one build would miss.
           prs=$(gh pr list --repo "$REPO" --state all --limit 30 --json body,createdAt \
-            --jq "[.[] | select(.createdAt >= \"$STARTED\") | select(.body | test(\"(?i)(closes|fixes|resolves) #$N\\\\b\"))] | length")
+            --jq "[.[] | select(.createdAt >= \"$STARTED\") | select((.body // \"\") | test(\"(?i)(closes|fixes|resolves) #$N\\\\b\"))] | length")
           # Only comments Claude created during this run count: Codex and Copilot also
           # comment on a fix-ci PR, and `since` matches edits to older comments.
           comments=$(gh api "repos/$REPO/issues/$N/comments?since=$STARTED" \

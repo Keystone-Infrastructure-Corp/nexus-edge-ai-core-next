@@ -165,11 +165,12 @@ if [ -f "$C" ]; then
              "Claude comment edited, not created, in the run|$T0|[]|$(cm 'claude[bot]' "$OLD")|fail" \
              "human login containing claude|$T0|[]|$(cm 'claude-someone' "$NEW")|fail" \
              "Codex comment only|$T0|[]|$(cm 'chatgpt-codex-connector[bot]' "$NEW")|fail" \
+             "PR with no body beside a Claude comment|$T0|[{\"body\":null,\"createdAt\":\"$NEW\"}]|$(cm 'claude[bot]' "$NEW")|pass" \
              "no start time||[{\"body\":\"Closes #9\",\"createdAt\":\"$NEW\"}]|[]|fail" \
              "nothing|$T0|[]|[]|fail"; do
       IFS='|' read -r name start prs comments want <<<"$c"
       : >"$GH_STUB_LOG"; rc=0
-      N=9 STARTED="$start" RUN_URL=u GH_PRS="$prs" GH_COMMENTS="$comments" bash -e "$TMP/step.sh" >/dev/null 2>&1 || rc=$?
+      N=9 STARTED="$start" JOB_STATUS=success RUN_URL=u GH_PRS="$prs" GH_COMMENTS="$comments" bash -e "$TMP/step.sh" >/dev/null 2>&1 || rc=$?
       if { [ "$want" = pass ] && [ "$rc" -eq 0 ]; } || { [ "$want" = fail ] && [ "$rc" -ne 0 ]; }; then
         ok "outcome check: $name -> $want"
       else
@@ -183,21 +184,45 @@ if [ -f "$C" ]; then
     else
       bad "outcome check: missing --state all, since=, or the failure comment; log: $(tr '\n' ' ' <"$GH_STUB_LOG")"
     fi
+    # An earlier failed step (an expired token, no spec label) is reported on #9, and the
+    # step's condition lets it run after that failure.
+    : >"$GH_STUB_LOG"; rc=0
+    N=9 STARTED="$T0" JOB_STATUS=failure RUN_URL=u GH_PRS='[]' GH_COMMENTS='[]' bash -e "$TMP/step.sh" >/dev/null 2>&1 || rc=$?
+    cond="$(grep -A1 -- '- name: Check the build left a pull request or a comment' "$C" | grep 'if:')"
+    if [ "$rc" -ne 0 ] && grep -q 'issue comment 9 .*failed before it finished' "$GH_STUB_LOG" &&
+       grep -qF '!cancelled()' <<<"$cond"; then
+      ok "outcome check: runs after an earlier failure and reports it on the work order"
+    else
+      bad "outcome check: an earlier failure is not reported, or the step lacks !cancelled(); if: $cond"
+    fi
   fi
 
-  # The transcript loses token shapes before upload and keeps everything else.
-  if script "$C" "Redact the transcript" sed; then
+  # The kept transcript is a digest: Claude's text, tool calls and the result, with tool
+  # output dropped and token shapes redacted; an unparsable transcript keeps nothing.
+  if script "$C" "Digest the transcript" jq; then
     tok() { printf '%s%s' "$1" "AAAAAAAAAAAAAAAAAAAAAAAAAAAA"; }
-    printf '%s\n' "keep this" "$(tok sk-ant-oat01-)" "$(tok ghs_)" "$(tok github_pat_)" \
-      "eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.c2lnbmF0dXJlMTIz" >"$TMP/raw.json"
-    : >"$TMP/out"
-    RUNNER_TEMP="$TMP" SRC="$TMP/raw.json" GITHUB_OUTPUT="$TMP/out" bash -e "$TMP/step.sh" >/dev/null 2>&1 || true
-    red="$TMP/claude-transcript.json"
-    if [ -f "$red" ] && grep -qx 'keep this' "$red" && [ "$(grep -c '^\[REDACTED\]$' "$red")" = 4 ] &&
-       grep -qF "path=$red" "$TMP/out"; then
-      ok "transcript redaction removes Anthropic, GitHub and JWT tokens"
+    jq -n --arg a "$(tok sk-ant-oat01-)" --arg g "$(tok ghs_)" '[
+      {type:"system",subtype:"init"},
+      {type:"assistant",message:{content:[{type:"text",text:"reading the spec"},
+        {type:"tool_use",name:"Bash",input:{command:("echo " + $a + " " + $g)}}]}},
+      {type:"user",message:{content:[{type:"tool_result",content:"PASSWORD=hunter2\n-----BEGIN RSA PRIVATE KEY-----"}]}},
+      {type:"result",subtype:"success",num_turns:3,result:"stopped: asked to push"}]' >"$TMP/exec.json"
+    : >"$TMP/out"; rc=0
+    RUNNER_TEMP="$TMP" SRC="$TMP/exec.json" GITHUB_OUTPUT="$TMP/out" bash -e "$TMP/step.sh" >/dev/null 2>&1 || rc=$?
+    d="$TMP/claude-transcript.txt"
+    if [ "$rc" -eq 0 ] && [ -f "$d" ] && grep -qx 'CLAUDE: reading the spec' "$d" &&
+       grep -q '^TOOL Bash: .*\[REDACTED\] \[REDACTED\]' "$d" && grep -qF 'RESULT success turns=3: stopped: asked to push' "$d" &&
+       ! grep -qE 'hunter2|PRIVATE KEY|sk-ant-|ghs_' "$d" && grep -qF "path=$d" "$TMP/out"; then
+      ok "transcript digest keeps text, tool calls and the result, drops tool output, redacts tokens"
     else
-      bad "transcript redaction left a token, dropped other text or wrote no path"
+      bad "transcript digest kept a secret, lost Claude's text or result, or wrote no path; rc=$rc"
+    fi
+    printf 'not json' >"$TMP/bad.json"; rm -f "$d"; : >"$TMP/out"; rc=0
+    RUNNER_TEMP="$TMP" SRC="$TMP/bad.json" GITHUB_OUTPUT="$TMP/out" bash -e "$TMP/step.sh" >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -eq 0 ] && ! grep -q '^path=' "$TMP/out"; then
+      ok "transcript digest keeps nothing when the transcript cannot be parsed"
+    else
+      bad "transcript digest kept output from an unparsable transcript, or failed the job; rc=$rc"
     fi
   fi
 
