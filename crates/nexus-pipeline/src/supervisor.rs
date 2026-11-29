@@ -948,17 +948,6 @@ async fn run_camera(
                                         .filter(|d| label_matches_any_prompt(&d.label, &prompts))
                                         .collect()
                                 };
-                                // M_TILE_REINFER (G1) — Phase B3 telemetry:
-                                // record one tile invocation with the
-                                // post-whitelist stage-2 count and elapsed
-                                // wall-clock ms. `added` is what actually
-                                // reaches the tracker so the UI can show
-                                // "stage-2 detections / cascade".
-                                stats.observe_tile_invocation(
-                                    cfg.id,
-                                    stage2.len() as u64,
-                                    tile_elapsed_ms,
-                                );
                                 debug!(
                                     camera_id = cfg.id,
                                     stage1 = detections.len(),
@@ -981,7 +970,27 @@ async fn run_camera(
                                 // many boxes per cascade frame, silently
                                 // exceeding the configured cap. Idempotent
                                 // when `merged.len() ≤ k` (skips the sort).
-                                crate::tile::merge_stage2(detections, stage2, effective_top_k)
+                                let (merged, novel) = crate::tile::merge_stage2(
+                                    detections,
+                                    stage2,
+                                    effective_top_k,
+                                );
+                                // A discovery cell that found something runs
+                                // again next frame, so the tracker can link it.
+                                let from_discovery = tile_discovery.as_mut().map_or(0, |d| {
+                                    d.record_hits(&novel, frame.width, frame.height)
+                                });
+                                // M_TILE_REINFER (G1) — Phase B3 telemetry:
+                                // one tile invocation, the tile boxes stage-1
+                                // did not already have (after the cap) and
+                                // discovery's share of them, and elapsed ms.
+                                stats.observe_tile_invocation(
+                                    cfg.id,
+                                    novel.len() as u64,
+                                    from_discovery as u64,
+                                    tile_elapsed_ms,
+                                );
+                                merged
                             }
                             Err(e) => {
                                 // Fail-soft to stage-1 only. The

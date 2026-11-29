@@ -1259,6 +1259,41 @@ async fn start_camera(args: &ReconcilerArgs, cam: CameraConfig, want: EntryKey) 
     );
 }
 
+/// Why `behavior.tile_discovery_cells` can do nothing for a camera, or `None`
+/// when none are set or they can work. Discovery crops need tiling on and a
+/// supervisor frame wider than the detector input to add any detail.
+fn discovery_cells_inert_reason(
+    behavior: &CameraBehavior,
+    supervisor_width: u32,
+    detector_width: u32,
+) -> Option<&'static str> {
+    // Same default grid as the supervisor's `DiscoveryScheduler`, which
+    // drops cells outside it.
+    let (rows, cols) = nexus_pipeline::tile::TileGridConfig::from(
+        behavior
+            .tile_grid
+            .unwrap_or(nexus_config::TileGridConfig::G2x2),
+    )
+    .dims();
+    if behavior.tile_discovery_cells.is_empty() {
+        None
+    } else if behavior
+        .tile_discovery_cells
+        .iter()
+        .all(|c| *c >= rows * cols)
+    {
+        Some("ignored: every cell is outside tile_grid")
+    } else if behavior.tile_enabled != Some(true) {
+        Some("ignored: tile_enabled is not true")
+    } else if behavior.tile_max_per_frame == Some(0) {
+        Some("ignored: tile_max_per_frame is 0")
+    } else if supervisor_width <= detector_width {
+        Some("crops run but add no resolution: supervisor frame is not wider than the detector input")
+    } else {
+        None
+    }
+}
+
 /// Spawn `cam`'s supervisor at `start`'s supervisor frame, and return the
 /// entry that records it. The only caller of `spawn_camera`, for boot and
 /// for `start_camera`, so a supervisor runs at the frame its entry records;
@@ -1290,6 +1325,17 @@ pub(crate) fn spawn_supervisor(
                 requested, effective, "camera reconciler: detector score threshold"
             );
         }
+    }
+    let det_w = cam
+        .detector
+        .model_override
+        .as_ref()
+        .map_or(args.default_detector_width, |m| m.input_width);
+    if let Some(reason) = discovery_cells_inert_reason(&cam.behavior, sup_w, det_w) {
+        warn!(
+            camera_id = cam.id,
+            reason, "camera reconciler: tile_discovery_cells are set but cannot help"
+        );
     }
     // The router builds its layer set once at boot, so a downscale target
     // edited since then has no layer and adaptive downscale is silently off
@@ -1525,6 +1571,57 @@ mod tests {
         assert_eq!(
             recorded, None,
             "a camera with no substream records no analysis URL"
+        );
+    }
+
+    #[test]
+    fn discovery_cells_warn_only_when_they_cannot_run() {
+        let with = |cells: Vec<u32>, enabled: Option<bool>| CameraBehavior {
+            tile_discovery_cells: cells,
+            tile_enabled: enabled,
+            ..Default::default()
+        };
+        let off = Some("ignored: tile_enabled is not true");
+        let narrow = Some(
+            "crops run but add no resolution: supervisor frame is not wider than the detector input",
+        );
+        assert_eq!(
+            discovery_cells_inert_reason(&with(vec![], None), 1024, 512),
+            None
+        );
+        assert_eq!(
+            discovery_cells_inert_reason(&with(vec![1], None), 1024, 512),
+            off
+        );
+        assert_eq!(
+            discovery_cells_inert_reason(&with(vec![1], Some(false)), 1024, 512),
+            off
+        );
+        assert_eq!(
+            discovery_cells_inert_reason(&with(vec![1], Some(true)), 512, 512),
+            narrow
+        );
+        // Cell 4 exists on a 3x3 grid, not on the default 2x2.
+        assert_eq!(
+            discovery_cells_inert_reason(&with(vec![4], Some(true)), 1024, 512),
+            Some("ignored: every cell is outside tile_grid")
+        );
+        let grid_3x3 = CameraBehavior {
+            tile_grid: Some(nexus_config::TileGridConfig::G3x3),
+            ..with(vec![4], Some(true))
+        };
+        assert_eq!(discovery_cells_inert_reason(&grid_3x3, 1024, 512), None);
+        let no_budget = CameraBehavior {
+            tile_max_per_frame: Some(0),
+            ..with(vec![1], Some(true))
+        };
+        assert_eq!(
+            discovery_cells_inert_reason(&no_budget, 1024, 512),
+            Some("ignored: tile_max_per_frame is 0")
+        );
+        assert_eq!(
+            discovery_cells_inert_reason(&with(vec![1], Some(true)), 1024, 512),
+            None
         );
     }
 

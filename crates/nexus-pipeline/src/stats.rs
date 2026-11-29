@@ -112,10 +112,13 @@ pub struct CameraFrameStats {
     /// cascade fired (stage-1 crowd threshold crossed AND `pick_tiles`
     /// returned a non-empty set AND `run_tile_inference` succeeded).
     pub tile_invocations: u64,
-    /// Total stage-2 detections merged into the tracker input across
-    /// all `tile_invocations`. Divide by `tile_invocations` for the
-    /// mean added detections per cascade.
+    /// Total tile boxes stage-1 did not already have (after the merge's
+    /// de-duplication and the global `top_k`) across all `tile_invocations`.
+    /// Divide by `tile_invocations` for the mean added per cascade.
     pub tile_detections_added: u64,
+    /// The share of `tile_detections_added` found by discovery cells
+    /// (`behavior.tile_discovery_cells`); the rest came from density tiles.
+    pub tile_discovery_detections_added: u64,
     /// Cumulative wall-clock spent inside `run_tile_inference` (sum of
     /// per-invocation elapsed-ms). Divide by `tile_invocations` for the
     /// mean per-cascade latency.
@@ -162,6 +165,7 @@ struct Entry {
     source_height: u32,
     tile_invocations: u64,
     tile_detections_added: u64,
+    tile_discovery_detections_added: u64,
     tile_inference_ms_total: u64,
     analysed: RateWindow,
     analysed_fps: f32,
@@ -210,6 +214,7 @@ impl Entry {
             source_height: self.source_height,
             tile_invocations: self.tile_invocations,
             tile_detections_added: self.tile_detections_added,
+            tile_discovery_detections_added: self.tile_discovery_detections_added,
             tile_inference_ms_total: self.tile_inference_ms_total,
         }
     }
@@ -323,6 +328,7 @@ impl FrameStatsRegistry {
             source_height: 0,
             tile_invocations: 0,
             tile_detections_added: 0,
+            tile_discovery_detections_added: 0,
             tile_inference_ms_total: 0,
             analysed: RateWindow::default(),
             analysed_fps: 0.0,
@@ -413,16 +419,27 @@ impl FrameStatsRegistry {
 
     /// M_TILE_REINFER (G1) — record one successful tile cascade. The
     /// caller passes the number of stage-2 detections merged into the
-    /// tracker input (`added`, post-prompts-whitelist) and the
+    /// tracker input (`added`, post-prompts-whitelist, after the merge
+    /// drops what stage-1 already had), how many of those came from
+    /// discovery cells (`from_discovery`), and the
     /// wall-clock elapsed across `run_tile_inference` (`infer_ms`). No
     /// entry is created if the camera has not yet observed a frame —
     /// the cascade always runs after `observe_frame`, so the entry is
     /// guaranteed to exist by the time this is called.
-    pub fn observe_tile_invocation(&self, camera_id: CameraId, added: u64, infer_ms: u64) {
+    pub fn observe_tile_invocation(
+        &self,
+        camera_id: CameraId,
+        added: u64,
+        from_discovery: u64,
+        infer_ms: u64,
+    ) {
         if let Some(slot) = self.slot(camera_id) {
             if let Some(entry) = slot.lock().entry.as_mut() {
                 entry.tile_invocations = entry.tile_invocations.saturating_add(1);
                 entry.tile_detections_added = entry.tile_detections_added.saturating_add(added);
+                entry.tile_discovery_detections_added = entry
+                    .tile_discovery_detections_added
+                    .saturating_add(from_discovery);
                 entry.tile_inference_ms_total =
                     entry.tile_inference_ms_total.saturating_add(infer_ms);
             }
@@ -1135,6 +1152,7 @@ mod tests {
         let s = reg.snapshot(1).unwrap();
         assert_eq!(s.tile_invocations, 0);
         assert_eq!(s.tile_detections_added, 0);
+        assert_eq!(s.tile_discovery_detections_added, 0);
         assert_eq!(s.tile_inference_ms_total, 0);
     }
 
@@ -1446,18 +1464,20 @@ mod tests {
         let reg = FrameStatsRegistry::new();
         let epoch = reg.begin_session(1);
         reg.observe_frame(1, epoch, Utc::now(), 960, 540);
-        reg.observe_tile_invocation(1, 7, 12);
-        reg.observe_tile_invocation(1, 3, 8);
+        reg.observe_tile_invocation(1, 7, 2, 12);
+        reg.observe_tile_invocation(1, 3, 3, 8);
         let s = reg.snapshot(1).unwrap();
         assert_eq!(s.tile_invocations, 2);
         assert_eq!(s.tile_detections_added, 10);
+        // Discovery's share; density's is the other 5.
+        assert_eq!(s.tile_discovery_detections_added, 5);
         assert_eq!(s.tile_inference_ms_total, 20);
     }
 
     #[test]
     fn observe_tile_invocation_without_entry_is_noop() {
         let reg = FrameStatsRegistry::new();
-        reg.observe_tile_invocation(42, 5, 4);
+        reg.observe_tile_invocation(42, 5, 1, 4);
         assert!(reg.snapshot(42).is_none());
     }
 
@@ -1466,13 +1486,14 @@ mod tests {
         let reg = FrameStatsRegistry::new();
         let epoch = reg.begin_session(1);
         reg.observe_frame(1, epoch, Utc::now(), 960, 540);
-        reg.observe_tile_invocation(1, 4, 6);
+        reg.observe_tile_invocation(1, 4, 1, 6);
         reg.clear(1);
         let epoch = reg.begin_session(1);
         reg.observe_frame(1, epoch, Utc::now(), 960, 540);
         let s = reg.snapshot(1).unwrap();
         assert_eq!(s.tile_invocations, 0);
         assert_eq!(s.tile_detections_added, 0);
+        assert_eq!(s.tile_discovery_detections_added, 0);
         assert_eq!(s.tile_inference_ms_total, 0);
     }
 
@@ -1560,7 +1581,7 @@ mod tests {
             r.observe_frame_id(9, 1);
             r.observe_frame_id(9, 3);
             r.observe_dropped(9);
-            r.observe_tile_invocation(9, 2, 5);
+            r.observe_tile_invocation(9, 2, 0, 5);
             let got = r.snapshot(9).map(|s| {
                 (
                     s.frames_emitted,

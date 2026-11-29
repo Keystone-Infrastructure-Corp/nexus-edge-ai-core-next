@@ -274,14 +274,16 @@ const MERGE_IOU: f32 = 0.5;
 /// reaches the tracker once, then apply the global `top_k`. Stage-1 is
 /// kept whole: its boxes never suppress each other here, and a stage-2
 /// box that overlaps a same-label stage-1 box is the one dropped, after
-/// lending that box its confidence if higher.
+/// lending that box its confidence if higher. Also returns the stage-2
+/// boxes it added that survived the cap: what the tiles found that stage-1
+/// did not and the tracker will see.
 // shortcut: plain IoU, so a tile-edge fragment of a box stage-1 saw whole
 // can survive (IoU < 0.5); upgrade to overlapping tiles if that shows up.
 pub fn merge_stage2(
     mut stage1: Vec<Detection>,
     stage2: Vec<Detection>,
     top_k: Option<usize>,
-) -> Vec<Detection> {
+) -> (Vec<Detection>, Vec<Detection>) {
     // Stage-1 duplicates go first: one must not suppress a neighbour in
     // the NMS below and then be dropped itself. The stage-1 box keeps its
     // geometry but takes the tile's confidence when that is higher, so a
@@ -300,13 +302,20 @@ pub fn merge_stage2(
             None => true,
         }
     });
-    let stage2 = nexus_inference::nms::nms_per_label(stage2, MERGE_IOU, None);
+    let mut stage2 = nexus_inference::nms::nms_per_label(stage2, MERGE_IOU, None);
     let mut merged = stage1;
-    merged.extend(stage2);
+    merged.extend(stage2.iter().cloned());
     if let Some(k) = top_k {
         nexus_inference::caps::apply_top_k(&mut merged, k);
+        // After the suppression above, the only same-label box in `merged`
+        // that overlaps a stage-2 box is that box itself.
+        stage2.retain(|d| {
+            merged.iter().any(|m| {
+                m.label == d.label && nexus_inference::nms::iou(&m.bbox, &d.bbox) > MERGE_IOU
+            })
+        });
     }
-    merged
+    (merged, stage2)
 }
 
 /// Round-robin over configured grid cells that get a stage-2 pass even
@@ -315,8 +324,13 @@ pub fn merge_stage2(
 /// frames: the analysis rate is whatever the shared detector leaves.
 pub struct DiscoveryScheduler {
     cells: Vec<u32>,
+    grid: TileGridConfig,
     revisit: std::time::Duration,
     last: Vec<Option<std::time::Instant>>,
+    /// Found something on its last run ([`Self::record_hits`]).
+    hot: Vec<bool>,
+    /// Indices into `cells` that the last `due` handed out.
+    ran: Vec<usize>,
 }
 
 impl DiscoveryScheduler {
@@ -329,27 +343,71 @@ impl DiscoveryScheduler {
         cells.dedup();
         Self {
             last: vec![None; cells.len()],
+            hot: vec![false; cells.len()],
             cells,
+            grid,
             revisit,
+            ran: Vec::new(),
         }
     }
 
-    /// Up to `budget` cells last visited `revisit` or longer ago, stalest
-    /// first, marked visited at `now`. A cell therefore waits at most
-    /// `revisit` plus `ceil(cells / budget)` analysed frames.
+    /// Up to `budget` cells last visited `revisit` or longer ago, or that
+    /// found something last time ([`Self::record_hits`]), stalest first,
+    /// marked visited at `now`. While no cell keeps finding something, a
+    /// cell waits at most `revisit` plus `ceil(cells / budget)` analysed
+    /// frames.
     pub fn due(&mut self, now: std::time::Instant, budget: usize) -> Vec<u32> {
+        // A hot cell counts as one `revisit` staler than it is: due at once,
+        // but behind never-visited and longer-overdue cells, so a cell that
+        // keeps hitting cannot starve them.
+        let wait = |i: usize| match self.last[i] {
+            None => std::time::Duration::MAX,
+            Some(t) => now
+                .saturating_duration_since(t)
+                .saturating_add(if self.hot[i] {
+                    self.revisit
+                } else {
+                    std::time::Duration::ZERO
+                }),
+        };
         let mut due: Vec<usize> = (0..self.cells.len())
-            .filter(|&i| {
-                self.last[i].is_none_or(|t| now.saturating_duration_since(t) >= self.revisit)
-            })
+            .filter(|&i| wait(i) >= self.revisit)
             .collect();
-        // `None` (never visited) sorts first.
-        due.sort_by_key(|&i| self.last[i]);
+        due.sort_by_key(|&i| std::cmp::Reverse(wait(i)));
         due.truncate(budget);
         for &i in &due {
             self.last[i] = Some(now);
+            self.hot[i] = false;
         }
-        due.into_iter().map(|i| self.cells[i]).collect()
+        let cells = due.iter().map(|&i| self.cells[i]).collect();
+        self.ran = due;
+        cells
+    }
+
+    /// Of the cells the last `due` handed out, each holding the centre of a
+    /// `novel` box (one stage-1 did not see, from `merge_stage2`) is due
+    /// again on the next call instead of after `revisit`: an object only a
+    /// crop can see must be sighted on consecutive frames for the tracker to
+    /// link it. Returns how many `novel` boxes those cells hold.
+    pub fn record_hits(&mut self, novel: &[Detection], parent_w: u32, parent_h: u32) -> usize {
+        let rois = grid_cells(parent_w, parent_h, self.grid);
+        let mut found = 0;
+        for &i in &self.ran {
+            // `new` keeps only cells inside the grid.
+            let roi = rois[self.cells[i] as usize];
+            let n = novel
+                .iter()
+                .filter(|d| {
+                    let (cx, cy) = d.bbox.center();
+                    roi.contains_centroid(cx, cy)
+                })
+                .count();
+            if n > 0 {
+                self.hot[i] = true;
+            }
+            found += n;
+        }
+        found
     }
 }
 
@@ -847,7 +905,7 @@ mod tests {
             ],
             roi,
         );
-        let merged = merge_stage2(stage1, stage2, None);
+        let (merged, novel) = merge_stage2(stage1, stage2, None);
         let mut got: Vec<(String, f32, f32)> = merged
             .iter()
             .map(|d| (d.label.clone(), d.bbox.x1, d.confidence))
@@ -862,28 +920,43 @@ mod tests {
                 ("person".to_string(), 812.0, 0.4),
             ]
         );
+        // The duplicate of stage-1's person is not novel; the other two are.
+        let novel: Vec<(&str, f32)> = novel.iter().map(|d| (&*d.label, d.bbox.x1)).collect();
+        assert_eq!(novel, vec![("vehicle.car", 601.0), ("person", 812.0)]);
         // The cap applies after suppression, to what is left.
-        let capped = merge_stage2(
+        let (capped, _) = merge_stage2(
             vec![labelled("person", 600.0, 0.6)],
             map_tile_dets_to_frame(&[labelled("person", 89.0, 0.8)], roi),
             Some(1),
         );
         assert_eq!(capped.len(), 1);
         assert_eq!((capped[0].bbox.x1, capped[0].confidence), (600.0, 0.8));
+        // A tile box the cap dropped never reaches the tracker: not novel.
+        let (capped, novel) = merge_stage2(
+            vec![labelled("person", 600.0, 0.6)],
+            vec![
+                labelled("person", 812.0, 0.4),
+                labelled("person", 300.0, 0.9),
+            ],
+            Some(2),
+        );
+        assert_eq!(capped.len(), 2);
+        let novel: Vec<f32> = novel.iter().map(|d| d.bbox.x1).collect();
+        assert_eq!(novel, vec![300.0]);
     }
 
     /// A weak stage-1 box confirmed by a strong tile box keeps its place
     /// and takes the tile's confidence; a weaker tile box changes nothing.
     #[test]
     fn merge_raises_a_stage1_box_to_its_tile_duplicates_confidence() {
-        let merged = merge_stage2(
+        let (merged, _) = merge_stage2(
             vec![labelled("person", 600.0, 0.2)],
             vec![labelled("person", 601.0, 0.8)],
             None,
         );
         assert_eq!(merged.len(), 1);
         assert_eq!((merged[0].bbox.x1, merged[0].confidence), (600.0, 0.8));
-        let merged = merge_stage2(
+        let (merged, _) = merge_stage2(
             vec![labelled("person", 600.0, 0.6)],
             vec![labelled("person", 601.0, 0.3)],
             None,
@@ -899,7 +972,7 @@ mod tests {
             labelled("person", 600.0, 0.6),
             labelled("person", 603.0, 0.5),
         ];
-        assert_eq!(merge_stage2(stage1, Vec::new(), None).len(), 2);
+        assert_eq!(merge_stage2(stage1, Vec::new(), None).0.len(), 2);
     }
 
     /// A stage-2 box that duplicates stage-1 must not first suppress its
@@ -907,7 +980,7 @@ mod tests {
     /// overlap 600 (IoU 0.33) and is a second object.
     #[test]
     fn merge_keeps_a_tile_box_whose_only_suppressor_was_a_stage1_duplicate() {
-        let merged = merge_stage2(
+        let (merged, _) = merge_stage2(
             vec![labelled("person", 600.0, 0.6)],
             vec![
                 labelled("person", 605.0, 0.9),
@@ -1004,5 +1077,71 @@ mod tests {
         );
         assert!(tiles.iter().all(|t| (t.x, t.y) != (1024, 576)));
         assert_eq!(tiles.len(), 2);
+    }
+
+    /// A discovery cell whose crop found something stage-1 missed runs again
+    /// on the next frame, not after `revisit`, so the tracker sees the object
+    /// on consecutive frames; the first frame it finds nothing puts it back
+    /// on the normal schedule. Only boxes centred in a discovery cell that
+    /// ran count as discovery's.
+    #[test]
+    fn a_discovery_cell_that_found_something_runs_again_on_the_next_frame() {
+        let revisit = std::time::Duration::from_secs(5);
+        let frame = std::time::Duration::from_millis(500);
+        let t0 = std::time::Instant::now();
+        // 2×2 on 960×540: cell 0 is top-left, cell 3 bottom-right.
+        let mut d = DiscoveryScheduler::new(&[0], TileGridConfig::G2x2, revisit);
+        assert_eq!(d.due(t0, 3), vec![0]);
+        // One box from cell 0, one from a density tile on cell 3.
+        let novel = [det_at(100.0, 100.0), det_at(700.0, 400.0)];
+        assert_eq!(d.record_hits(&novel, 960, 540), 1, "discovery's share");
+        assert_eq!(d.due(t0 + frame, 3), vec![0], "hot: due on the next frame");
+        assert_eq!(d.record_hits(&novel[1..], 960, 540), 0);
+        assert!(d.due(t0 + frame * 2, 3).is_empty(), "a miss cools it");
+        assert_eq!(d.due(t0 + frame + revisit, 3), vec![0]);
+    }
+
+    /// A cell that hits on every frame must not keep the other discovery
+    /// cells from running: with one tile per frame, cell 1 still comes
+    /// round about once per `revisit`.
+    #[test]
+    fn a_cell_that_keeps_hitting_does_not_starve_the_others() {
+        let revisit = std::time::Duration::from_secs(5);
+        let frame = std::time::Duration::from_millis(500);
+        let t0 = std::time::Instant::now();
+        let mut d = DiscoveryScheduler::new(&[0, 1], TileGridConfig::G2x2, revisit);
+        let hit_in_cell_0 = [det_at(100.0, 100.0)];
+        let mut cell_1_runs = Vec::new();
+        for n in 0..40u32 {
+            let now = t0 + frame * n;
+            if d.due(now, 1) == vec![1] {
+                cell_1_runs.push(now);
+            }
+            d.record_hits(&hit_in_cell_0, 960, 540);
+        }
+        assert!(
+            cell_1_runs.len() >= 3,
+            "cell 1 ran {} times",
+            cell_1_runs.len()
+        );
+        for w in cell_1_runs.windows(2) {
+            assert!(w[1] - w[0] <= revisit + frame * 3, "gap {:?}", w[1] - w[0]);
+        }
+    }
+
+    /// The same, when `revisit` is longer than the host has been up (a long
+    /// revisit soon after boot): a hot cell still queues behind a cell that
+    /// has never run.
+    #[test]
+    fn a_hot_cell_does_not_pass_a_never_visited_cell_soon_after_boot() {
+        let revisit = std::time::Duration::from_secs(100 * 365 * 24 * 3600);
+        let frame = std::time::Duration::from_millis(500);
+        let t0 = std::time::Instant::now();
+        let mut d = DiscoveryScheduler::new(&[0, 1], TileGridConfig::G2x2, revisit);
+        let hit_in_cell_0 = [det_at(100.0, 100.0)];
+        assert_eq!(d.due(t0, 1), vec![0]);
+        d.record_hits(&hit_in_cell_0, 960, 540);
+        assert_eq!(d.due(t0 + frame, 1), vec![1], "never visited goes first");
+        assert_eq!(d.due(t0 + frame * 2, 1), vec![0], "then the hot cell");
     }
 }
