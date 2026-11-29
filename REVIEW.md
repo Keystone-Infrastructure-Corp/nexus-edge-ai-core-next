@@ -4,9 +4,10 @@ Canonical copy: `nexus-home/ci/REVIEW.md`. Every repo carries a verbatim copy.
 
 This file is the checklist for every review: Codex, Copilot code review and Claude Code
 Review apply it directly, and the reviewer that `requesting-code-review` dispatches reads
-it as well. P0 and P1 are that skill's Critical and Important. Only P0 and P1 are posted
-as review comments; a subagent reviewer reports Minor findings in its ledger, and the
-bots do not report them at all.
+it as well. P0 and P1 are that skill's Critical and Important. Only P0 and P1 become
+review comments; the closing summary below goes in the review body. A subagent reviewer
+also reports Minor findings, which implement-loop records in its ledger; the bots do not
+report them at all.
 
 ## One pass, every finding
 
@@ -30,7 +31,8 @@ data. Mark each one:
 - **P0**: breaks production, leaks data across tenants or to the public, loses or
   corrupts data, or exposes a secret.
 - **P1**: a correctness or security bug a user or attacker can reach, a broken
-  AGENTS.md rule, or a missing or contradicted acceptance criterion from the linked spec.
+  AGENTS.md rule, a missing or contradicted acceptance criterion from the linked spec,
+  or anything the checklist below grades P1.
 
 For every finding, give the `file:line` evidence, say what goes wrong and when, and say
 how to fix it unless the fix is obvious. If you cannot point at a line, do not post the

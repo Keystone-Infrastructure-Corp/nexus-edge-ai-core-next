@@ -154,23 +154,51 @@ if [ -f "$C" ]; then
     fi
   fi
 
-  # A build that leaves no closing PR and no Claude comment fails.
+  # A build that leaves no closing PR and no Claude comment fails, and says so on #N.
   if script "$C" "Check the build left a pull request or a comment" "gh pr list"; then
     T0=2026-01-01T00:00:00Z; NEW=2026-01-01T00:05:00Z; OLD=2025-12-31T23:00:00Z
-    for c in "closing PR|[{\"body\":\"Closes #9\\\\n\",\"createdAt\":\"$NEW\"}]|[]|pass" \
-             "PR from before the build|[{\"body\":\"Closes #9\",\"createdAt\":\"$OLD\"}]|[]|fail" \
-             "PR closing another issue|[{\"body\":\"Closes #90\",\"createdAt\":\"$NEW\"}]|[]|fail" \
-             "Claude comment|[]|[{\"user\":{\"login\":\"claude[bot]\"}}]|pass" \
-             "Codex comment only|[]|[{\"user\":{\"login\":\"chatgpt-codex-connector[bot]\"}}]|fail" \
-             "nothing|[]|[]|fail"; do
-      IFS='|' read -r name prs comments want <<<"$c"
-      rc=0; N=9 STARTED="$T0" GH_PRS="$prs" GH_COMMENTS="$comments" bash -e "$TMP/step.sh" >/dev/null 2>&1 || rc=$?
+    cm() { printf '[{"user":{"login":"%s"},"created_at":"%s"}]' "$1" "$2"; }
+    for c in "closing PR|$T0|[{\"body\":\"Closes #9\\\\n\",\"createdAt\":\"$NEW\"}]|[]|pass" \
+             "PR from before the build|$T0|[{\"body\":\"Closes #9\",\"createdAt\":\"$OLD\"}]|[]|fail" \
+             "PR closing another issue|$T0|[{\"body\":\"Closes #90\",\"createdAt\":\"$NEW\"}]|[]|fail" \
+             "Claude comment|$T0|[]|$(cm 'claude[bot]' "$NEW")|pass" \
+             "Claude comment edited, not created, in the run|$T0|[]|$(cm 'claude[bot]' "$OLD")|fail" \
+             "human login containing claude|$T0|[]|$(cm 'claude-someone' "$NEW")|fail" \
+             "Codex comment only|$T0|[]|$(cm 'chatgpt-codex-connector[bot]' "$NEW")|fail" \
+             "no start time||[{\"body\":\"Closes #9\",\"createdAt\":\"$NEW\"}]|[]|fail" \
+             "nothing|$T0|[]|[]|fail"; do
+      IFS='|' read -r name start prs comments want <<<"$c"
+      : >"$GH_STUB_LOG"; rc=0
+      N=9 STARTED="$start" RUN_URL=u GH_PRS="$prs" GH_COMMENTS="$comments" bash -e "$TMP/step.sh" >/dev/null 2>&1 || rc=$?
       if { [ "$want" = pass ] && [ "$rc" -eq 0 ]; } || { [ "$want" = fail ] && [ "$rc" -ne 0 ]; }; then
         ok "outcome check: $name -> $want"
       else
         bad "outcome check: $name -> exit $rc, want $want"
       fi
     done
+    # The last case (nothing) must have asked for every state, filtered by time, and told #9.
+    if grep -q 'pr list .*--state all' "$GH_STUB_LOG" && grep -q 'comments?since=2026' "$GH_STUB_LOG" &&
+       grep -q 'issue comment 9 ' "$GH_STUB_LOG"; then
+      ok "outcome check: queries every PR state, comments since the start, and comments on a failure"
+    else
+      bad "outcome check: missing --state all, since=, or the failure comment; log: $(tr '\n' ' ' <"$GH_STUB_LOG")"
+    fi
+  fi
+
+  # The transcript loses token shapes before upload and keeps everything else.
+  if script "$C" "Redact the transcript" sed; then
+    tok() { printf '%s%s' "$1" "AAAAAAAAAAAAAAAAAAAAAAAAAAAA"; }
+    printf '%s\n' "keep this" "$(tok sk-ant-oat01-)" "$(tok ghs_)" "$(tok github_pat_)" \
+      "eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.c2lnbmF0dXJlMTIz" >"$TMP/raw.json"
+    : >"$TMP/out"
+    RUNNER_TEMP="$TMP" SRC="$TMP/raw.json" GITHUB_OUTPUT="$TMP/out" bash -e "$TMP/step.sh" >/dev/null 2>&1 || true
+    red="$TMP/claude-transcript.json"
+    if [ -f "$red" ] && grep -qx 'keep this' "$red" && [ "$(grep -c '^\[REDACTED\]$' "$red")" = 4 ] &&
+       grep -qF "path=$red" "$TMP/out"; then
+      ok "transcript redaction removes Anthropic, GitHub and JWT tokens"
+    else
+      bad "transcript redaction left a token, dropped other text or wrote no path"
+    fi
   fi
 
   # The appended rule must reach claude as one argument: the action's arg parser expands
