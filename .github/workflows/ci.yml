@@ -49,6 +49,8 @@ jobs:
           rustup component add rustfmt
       - name: cargo fmt --check
         run: cargo fmt --all -- --check
+      - name: installer script tests
+        run: bash scripts/tests/install-ort-cuda.test.sh
 
   # ---------------------------------------------------------------------
   # Rust workspace (default features only — no GStreamer, no ORT system libs).

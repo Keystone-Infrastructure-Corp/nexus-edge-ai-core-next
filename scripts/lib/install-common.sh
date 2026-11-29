@@ -2882,9 +2882,10 @@ _install_ort_cuda() {
     # Microsoft's NuGet package: the microsoft/onnxruntime GitHub repository,
     # whose release tarball this used to fetch, answers 404. Same libraries.
     local url="https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.gpu.linux/${ort_ver}/microsoft.ml.onnxruntime.gpu.linux.${ort_ver}.nupkg"
-    # Digest of the default version only; an overridden version is not checked.
-    local sha256=""
-    [[ "$ort_ver" == "1.24.1" ]] \
+    # The default version's digest is pinned; another version is checked
+    # only when NEXUS_ORT_CUDA_SHA256 gives its digest.
+    local sha256="${NEXUS_ORT_CUDA_SHA256:-}"
+    [[ -z "$sha256" && "$ort_ver" == "1.24.1" ]] \
         && sha256="6333c1e8eb22ec4f26c8097b35eb94cc5c8cd211fe18b82a112cba39fb2cf16c"
 
     local tmpdir
