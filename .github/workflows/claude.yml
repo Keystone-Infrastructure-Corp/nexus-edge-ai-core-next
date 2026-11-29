@@ -92,12 +92,12 @@ jobs:
               echo "::error::a factory build needs a spec:SPEC-NNN label (found '${spec}')"
               exit 1
             fi
-            text="Work order #$ISSUE in $REPO. Run implement-loop for $spec: read AGENTS.md, then .agents/skills/implement-loop/SKILL.md, and follow it on the vault record $spec. Work on a new branch. Nobody is watching this run, so never stop to ask: this prompt authorizes pushing that branch and opening the pull request. When the loop passes, push it and open a pull request, not a draft, so Codex and Copilot review it when it opens; its body starts with \"Closes #$ISSUE\" and carries the ledger. If you stop short for any reason, comment on #$ISSUE with what is left and why. Ending with neither a pull request nor that comment fails the build."
+            text="Work order #$ISSUE in $REPO. Run implement-loop for $spec: read AGENTS.md, then .agents/skills/implement-loop/SKILL.md, and follow it on the vault record $spec. Work on a new branch. Nobody is watching this run, so never stop to ask: this prompt authorizes pushing that branch and opening the pull request. When the loop passes, push it and open a pull request, not a draft, so Codex and Copilot review it when it opens; its body starts with \"Closes #$ISSUE\" and carries the ledger. Then comment on #$ISSUE with the pull request link. If you stop short for any reason, comment on #$ISSUE with what is left and why instead. Ending without that comment fails the build."
           else
             text="Pull request #$PR in $REPO has failing checks. Fix them with implement-loop: read AGENTS.md, then .agents/skills/implement-loop/SKILL.md. The task is to make the failing checks pass; read them with \`gh pr checks $PR\` and \`gh run view <run-id> --log-failed\`. Base the loop's worktree on a fresh origin/$BRANCH and never rebase. When the loop passes, push its commits to $BRANCH as a fast-forward with \`git push origin HEAD:$BRANCH\`, never force, then comment on #$PR with the cause, the fix, what you ran and the ledger. If the push is rejected or you stop short, comment on #$PR with what is left and why."
           fi
           # The outcome check counts only comments carrying this run's marker, so an
-          # @claude mention answered during the build cannot stand in for the build's own.
+          # @claude mention answered during the build, or another run's PR, cannot stand in.
           text="$text Start every comment you post with the line factory-run:$GITHUB_RUN_ID"
           echo "text=$text" >> "$GITHUB_OUTPUT"
           echo "started=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
@@ -166,14 +166,12 @@ jobs:
             requesting-code-review skill; a review someone asked for posts its findings and
             changes nothing unless asked."
 
-      # The action hides Claude's output from the log. Keep a digest of the transcript as a
-      # run artifact so a build that stopped short can be read. Private repos only: a public
-      # repo's artifacts are readable by any signed-in GitHub user. Artifacts are not
-      # masked and no scrubber catches every secret, so the digest keeps only Claude's own
-      # text, the tools it called with their first 300 characters of input, and the final
-      # result; tool output, where a printed secret would land, is dropped. Token shapes
-      # are redacted from what is kept. If the transcript cannot be parsed, nothing is kept.
-      - name: Digest the transcript
+      # The action hides Claude's output from the log. Keep the transcript's structure as a
+      # run artifact so a build that stopped short leaves a trace: the tools Claude called,
+      # in order, and how the run ended. No text is kept (no messages, tool inputs or
+      # outputs): artifacts are not masked and no scrubber catches every secret. Private
+      # repos only. Claude's own account of a stop is its required work-order comment.
+      - name: Summarize the transcript
         id: transcript
         if: always() && github.event.repository.private && steps.claude.outputs.execution_file != ''
         env:
@@ -181,25 +179,12 @@ jobs:
         run: |
           out="$RUNNER_TEMP/claude-transcript.txt"
           if ! jq -r '.[] |
-              if .type == "assistant" then .message.content[]? |
-                if .type == "text" then "CLAUDE: \(.text)"
-                elif .type == "tool_use" then "TOOL \(.name): \(.input | tostring | .[0:300])"
-                else empty end
-              elif .type == "result" then "RESULT \(.subtype // "") turns=\(.num_turns // "?"): \(.result // "")"
-              else empty end' "$SRC" >"$out.raw"; then
+              if .type == "assistant" then .message.content[]? | select(.type == "tool_use") | "TOOL \(.name)"
+              elif .type == "result" then "RESULT subtype=\(.subtype) is_error=\(.is_error) turns=\(.num_turns) denied=\((.permission_denials // []) | map(.tool_name // "?") | join(","))"
+              else empty end' "$SRC" >"$out"; then
             echo "::warning::could not parse the transcript; keeping none"
             exit 0
           fi
-          sed -E \
-            -e 's/sk-ant-[A-Za-z0-9_-]{20,}/[REDACTED]/g' \
-            -e 's/gh[pousr]_[A-Za-z0-9]{20,}/[REDACTED]/g' \
-            -e 's/github_pat_[A-Za-z0-9_]{20,}/[REDACTED]/g' \
-            -e 's/eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/[REDACTED]/g' \
-            -e 's/-----BEGIN [A-Z ]*PRIVATE KEY-----.*/[REDACTED]/g' \
-            -e 's/(AKIA|ASIA)[A-Z0-9]{16}/[REDACTED]/g' \
-            -e 's/xox[abposr]-[A-Za-z0-9-]{10,}/[REDACTED]/g' \
-            "$out.raw" >"$out"
-          rm -f "$out.raw"
           echo "path=$out" >> "$GITHUB_OUTPUT"
       - name: Keep the transcript
         if: always() && steps.transcript.outputs.path != ''
@@ -210,11 +195,11 @@ jobs:
           retention-days: 14
 
       # A build can end "successfully" having pushed nothing and said nothing. Fail it
-      # unless it left a pull request that closes the work order, or a comment on it, and
+      # unless Claude left its closing comment (marked with this run) on the work order, and
       # say so on the work order: the run's actor is the factory App, so no human gets
       # GitHub's failed-run notice. It also runs after an earlier step failed (an expired
       # token, a missing spec label), to report that failure on the work order.
-      - name: Check the build left a pull request or a comment
+      - name: Check the build left its closing comment
         if: ${{ !cancelled() && github.event.action == 'labeled' }}
         env:
           REPO: ${{ github.repository }}
@@ -230,18 +215,15 @@ jobs:
             echo "::error::$msg"
             exit 1
           fi
-          # shortcut: the newest 30 PRs, so more than 30 opened during one build would miss.
-          prs=$(gh pr list --repo "$REPO" --state all --limit 30 --json body,createdAt \
-            --jq "[.[] | select(.createdAt >= \"$STARTED\") | select((.body // \"\") | test(\"(?i)(closes|fixes|resolves) #$N\\\\b\"))] | length")
-          # Only comments Claude created during this run, carrying its marker, count: Codex
+          # Count only comments Claude created during this run that carry its marker: Codex
           # and Copilot also comment on a fix-ci PR, `since` matches edits to older comments,
           # and an @claude mention answered meanwhile also posts as claude[bot].
-          comments=$(gh api "repos/$REPO/issues/$N/comments?since=$STARTED" \
-            --jq "[.[] | select(.user.login == \"claude[bot]\" and .created_at >= \"$STARTED\" and ((.body // \"\") | contains(\"factory-run:$GITHUB_RUN_ID\")))] | length")
-          if [ "${prs:-0}" = 0 ] && [ "${comments:-0}" = 0 ]; then
-            msg="The factory build $RUN_URL ended without a pull request that closes #$N or a comment on #$N. Its transcript, if the repository is private and the run finished, is the run's claude-transcript artifact."
+          comments=$(gh api --paginate "repos/$REPO/issues/$N/comments?since=$STARTED&per_page=100" \
+            --jq ".[] | select(.user.login == \"claude[bot]\" and .created_at >= \"$STARTED\" and ((.body // \"\") | test(\"(^|\\\\n)factory-run:${GITHUB_RUN_ID}[ \\\\r]*(\\\\n|$)\"))) | .id" | wc -l | tr -d ' ')
+          if [ "$comments" = 0 ]; then
+            msg="The factory build $RUN_URL ended without its closing comment on #$N (a pull request link, or what is left). If the repository is private and the run finished, the claude-transcript artifact lists the tools it called and how it ended."
             gh issue comment "$N" --repo "$REPO" --body "$msg" || true
             echo "::error::$msg"
             exit 1
           fi
-          echo "pull requests: $prs, comments: $comments"
+          echo "build comments: $comments"

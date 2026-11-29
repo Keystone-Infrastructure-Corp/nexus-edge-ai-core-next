@@ -54,8 +54,8 @@ rule() {
 }
 
 # Stub gh: log each call; `pr view` prints GH_FORK (every call fails when GH_FAIL=1);
-# `issue view` applies the caller's --jq to GH_LABELS; `pr list` to GH_PRS; `api` to
-# GH_COMMENTS (the server's `since` filter is not applied: fixtures are post-start).
+# `issue view` applies the caller's --jq to GH_LABELS; `api` to GH_COMMENTS (the
+# server's `since` filter is not applied: fixtures are post-start).
 mkdir -p "$TMP/bin"
 cat >"$TMP/bin/gh" <<'STUB'
 #!/usr/bin/env bash
@@ -67,7 +67,6 @@ for a in "$@"; do [ "$prev" = --jq ] && jq="$a"; prev="$a"; done
 case "$1 $2" in
   "pr view") printf '%s\n' "$GH_FORK" ;;
   "issue view") printf '%s' "{\"labels\":$GH_LABELS}" | jq -r "$jq" ;;
-  "pr list") printf '%s' "$GH_PRS" | jq -r "$jq" ;;
   api*) printf '%s' "$GH_COMMENTS" | jq -r "$jq" ;;
 esac
 STUB
@@ -146,7 +145,8 @@ if [ -f "$C" ]; then
   if script "$C" "Write the build prompt" GITHUB_OUTPUT; then
     : >"$TMP/out"
     GITHUB_EVENT_NAME=issues GH_LABELS="[$SPEC]" GITHUB_OUTPUT="$TMP/out" bash -e "$TMP/step.sh" >/dev/null 2>&1 || true
-    if grep -qF 'authorizes pushing that branch' "$TMP/out" && grep -qF 'fails the build' "$TMP/out" &&
+    if grep -qF 'authorizes pushing that branch' "$TMP/out" && grep -qF 'Ending without that comment fails the build' "$TMP/out" &&
+       grep -qF 'comment on #9 with the pull request link' "$TMP/out" &&
        grep -qF 'Start every comment you post with the line factory-run:77' "$TMP/out" &&
        grep -Eq '^started=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$' "$TMP/out"; then
       ok "build prompt authorizes the push, names the run marker and records its start"
@@ -155,42 +155,44 @@ if [ -f "$C" ]; then
     fi
   fi
 
-  # A build that leaves no closing PR and no Claude comment fails, and says so on #N.
-  if script "$C" "Check the build left a pull request or a comment" "gh pr list"; then
+  # A build passes only with its own closing comment: by claude[bot], created during the
+  # run, carrying this run's marker. Anything else fails and is reported on #N.
+  if script "$C" "Check the build left its closing comment" "gh api"; then
     T0=2026-01-01T00:00:00Z; NEW=2026-01-01T00:05:00Z; OLD=2025-12-31T23:00:00Z
-    cm() { printf '[{"user":{"login":"%s"},"created_at":"%s","body":"%s"}]' "$1" "$2" "${3-factory-run:77\\nstopped short}"; }
-    for c in "closing PR|$T0|[{\"body\":\"Closes #9\\\\n\",\"createdAt\":\"$NEW\"}]|[]|pass" \
-             "PR from before the build|$T0|[{\"body\":\"Closes #9\",\"createdAt\":\"$OLD\"}]|[]|fail" \
-             "PR closing another issue|$T0|[{\"body\":\"Closes #90\",\"createdAt\":\"$NEW\"}]|[]|fail" \
-             "Claude comment|$T0|[]|$(cm 'claude[bot]' "$NEW")|pass" \
-             "Claude comment edited, not created, in the run|$T0|[]|$(cm 'claude[bot]' "$OLD")|fail" \
-             "Claude comment without this run's marker|$T0|[]|$(cm 'claude[bot]' "$NEW" 'answering a mention')|fail" \
-             "human login containing claude|$T0|[]|$(cm 'claude-someone' "$NEW")|fail" \
-             "Codex comment only|$T0|[]|$(cm 'chatgpt-codex-connector[bot]' "$NEW")|fail" \
-             "PR with no body beside a Claude comment|$T0|[{\"body\":null,\"createdAt\":\"$NEW\"}]|$(cm 'claude[bot]' "$NEW")|pass" \
-             "no start time||[{\"body\":\"Closes #9\",\"createdAt\":\"$NEW\"}]|[]|fail" \
-             "nothing|$T0|[]|[]|fail"; do
-      IFS='|' read -r name start prs comments want <<<"$c"
+    cm() { printf '[{"id":1,"user":{"login":"%s"},"created_at":"%s","body":"%s"}]' "$1" "$2" "${3-factory-run:77\\nopened #12}"; }
+    for c in "closing comment|$T0|$(cm 'claude[bot]' "$NEW")|pass" \
+             "two closing comments|$T0|[{\"id\":1,\"user\":{\"login\":\"claude[bot]\"},\"created_at\":\"$NEW\",\"body\":\"factory-run:77\"},{\"id\":2,\"user\":{\"login\":\"claude[bot]\"},\"created_at\":\"$NEW\",\"body\":\"factory-run:77\"}]|pass" \
+             "comment edited, not created, in the run|$T0|$(cm 'claude[bot]' "$OLD")|fail" \
+             "comment without this run's marker|$T0|$(cm 'claude[bot]' "$NEW" 'answering a mention')|fail" \
+             "another run's marker|$T0|$(cm 'claude[bot]' "$NEW" 'factory-run:78')|fail" \
+             "marker of a longer run id|$T0|$(cm 'claude[bot]' "$NEW" 'factory-run:770')|fail" \
+             "marker mid-sentence|$T0|$(cm 'claude[bot]' "$NEW" 'see factory-run:77 later')|fail" \
+             "comment with no body|$T0|[{\"id\":1,\"user\":{\"login\":\"claude[bot]\"},\"created_at\":\"$NEW\",\"body\":null}]|fail" \
+             "human login containing claude|$T0|$(cm 'claude-someone' "$NEW")|fail" \
+             "Codex comment with the marker|$T0|$(cm 'chatgpt-codex-connector[bot]' "$NEW")|fail" \
+             "no start time||$(cm 'claude[bot]' "$NEW")|fail" \
+             "nothing|$T0|[]|fail"; do
+      IFS='|' read -r name start comments want <<<"$c"
       : >"$GH_STUB_LOG"; rc=0
-      N=9 STARTED="$start" JOB_STATUS=success RUN_URL=u GH_PRS="$prs" GH_COMMENTS="$comments" bash -e "$TMP/step.sh" >/dev/null 2>&1 || rc=$?
+      N=9 STARTED="$start" JOB_STATUS=success RUN_URL=u GH_COMMENTS="$comments" bash -e "$TMP/step.sh" >/dev/null 2>&1 || rc=$?
       if { [ "$want" = pass ] && [ "$rc" -eq 0 ]; } || { [ "$want" = fail ] && [ "$rc" -ne 0 ]; }; then
         ok "outcome check: $name -> $want"
       else
         bad "outcome check: $name -> exit $rc, want $want"
       fi
     done
-    # The last case (nothing) must have asked for every state, filtered by time, and told #9.
-    if grep -q 'pr list .*--state all' "$GH_STUB_LOG" && grep -q 'comments?since=2026' "$GH_STUB_LOG" &&
-       grep -q 'issue comment 9 ' "$GH_STUB_LOG"; then
-      ok "outcome check: queries every PR state, comments since the start, and comments on a failure"
+    # The last case (nothing) must have read every page since the start, and told #9.
+    if grep -q 'api --paginate repos/o/r/issues/9/comments?since=2026' "$GH_STUB_LOG" &&
+       grep -q 'issue comment 9 .*without its closing comment' "$GH_STUB_LOG"; then
+      ok "outcome check: reads every page of comments since the start and reports a failure on #9"
     else
-      bad "outcome check: missing --state all, since=, or the failure comment; log: $(tr '\n' ' ' <"$GH_STUB_LOG")"
+      bad "outcome check: missing --paginate, since=, or the failure comment; log: $(tr '\n' ' ' <"$GH_STUB_LOG")"
     fi
     # An earlier failed step (an expired token, no spec label) is reported on #9, and the
     # step's condition lets it run after that failure.
     : >"$GH_STUB_LOG"; rc=0
-    N=9 STARTED="$T0" JOB_STATUS=failure RUN_URL=u GH_PRS='[]' GH_COMMENTS='[]' bash -e "$TMP/step.sh" >/dev/null 2>&1 || rc=$?
-    cond="$(grep -A1 -- '- name: Check the build left a pull request or a comment' "$C" | grep 'if:')"
+    N=9 STARTED="$T0" JOB_STATUS=failure RUN_URL=u GH_COMMENTS='[]' bash -e "$TMP/step.sh" >/dev/null 2>&1 || rc=$?
+    cond="$(grep -A1 -- '- name: Check the build left its closing comment' "$C" | grep 'if:')"
     if [ "$rc" -ne 0 ] && grep -q 'issue comment 9 .*failed before it finished' "$GH_STUB_LOG" &&
        grep -qF '!cancelled()' <<<"$cond"; then
       ok "outcome check: runs after an earlier failure and reports it on the work order"
@@ -199,32 +201,32 @@ if [ -f "$C" ]; then
     fi
   fi
 
-  # The kept transcript is a digest: Claude's text, tool calls and the result, with tool
-  # output dropped and token shapes redacted; an unparsable transcript keeps nothing.
-  if script "$C" "Digest the transcript" jq; then
-    tok() { printf '%s%s' "$1" "AAAAAAAAAAAAAAAAAAAAAAAAAAAA"; }
-    jq -n --arg a "$(tok sk-ant-oat01-)" --arg g "$(tok ghs_)" '[
+  # The kept transcript is structure only: tool names in order and how the run ended. No
+  # text survives, secret or not; an unparsable transcript keeps nothing.
+  if script "$C" "Summarize the transcript" jq; then
+    jq -n '[
       {type:"system",subtype:"init"},
-      {type:"assistant",message:{content:[{type:"text",text:"reading the spec"},
-        {type:"tool_use",name:"Bash",input:{command:("echo " + $a + " " + $g + " AKIAABCDEFGHIJKLMNOP xoxb-1234567890-abc")}}]}},
-      {type:"user",message:{content:[{type:"tool_result",content:"PASSWORD=hunter2\n-----BEGIN RSA PRIVATE KEY-----"}]}},
-      {type:"result",subtype:"success",num_turns:3,result:"stopped: asked to push"}]' >"$TMP/exec.json"
+      {type:"assistant",message:{content:[{type:"text",text:"PASSWORD=hunter2 here"},
+        {type:"tool_use",name:"Bash",input:{command:"curl -u admin:hunter2 https://x"}}]}},
+      {type:"user",message:{content:[{type:"tool_result",content:"-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----"}]}},
+      {type:"assistant",message:{content:[{type:"tool_use",name:"Edit",input:{file_path:"AGENTS.md"}}]}},
+      {type:"result",subtype:"success",is_error:false,num_turns:3,result:"secret hunter2",
+        permission_denials:[{tool_name:"Bash",tool_input:{command:"git push"}}]}]' >"$TMP/exec.json"
     : >"$TMP/out"; rc=0
     RUNNER_TEMP="$TMP" SRC="$TMP/exec.json" GITHUB_OUTPUT="$TMP/out" bash -e "$TMP/step.sh" >/dev/null 2>&1 || rc=$?
     d="$TMP/claude-transcript.txt"
-    if [ "$rc" -eq 0 ] && [ -f "$d" ] && grep -qx 'CLAUDE: reading the spec' "$d" &&
-       grep -q '^TOOL Bash: .*\[REDACTED\] \[REDACTED\] \[REDACTED\] \[REDACTED\]' "$d" && grep -qF 'RESULT success turns=3: stopped: asked to push' "$d" &&
-       ! grep -qE 'hunter2|PRIVATE KEY|sk-ant-|ghs_|AKIA|xoxb' "$d" && grep -qF "path=$d" "$TMP/out"; then
-      ok "transcript digest keeps text, tool calls and the result, drops tool output, redacts tokens"
+    want="$(printf 'TOOL Bash\nTOOL Edit\nRESULT subtype=success is_error=false turns=3 denied=Bash')"
+    if [ "$rc" -eq 0 ] && [ -f "$d" ] && [ "$(cat "$d")" = "$want" ] && grep -qF "path=$d" "$TMP/out"; then
+      ok "transcript summary keeps only tool names and the run's end, no text"
     else
-      bad "transcript digest kept a secret, lost Claude's text or result, or wrote no path; rc=$rc"
+      bad "transcript summary is not exactly the tool names and result line; rc=$rc got: $(tr '\n' '|' <"$d" 2>/dev/null)"
     fi
     printf 'not json' >"$TMP/bad.json"; rm -f "$d"; : >"$TMP/out"; rc=0
     RUNNER_TEMP="$TMP" SRC="$TMP/bad.json" GITHUB_OUTPUT="$TMP/out" bash -e "$TMP/step.sh" >/dev/null 2>&1 || rc=$?
     if [ "$rc" -eq 0 ] && ! grep -q '^path=' "$TMP/out"; then
-      ok "transcript digest keeps nothing when the transcript cannot be parsed"
+      ok "transcript summary keeps nothing when the transcript cannot be parsed"
     else
-      bad "transcript digest kept output from an unparsable transcript, or failed the job; rc=$rc"
+      bad "transcript summary kept output from an unparsable transcript, or failed the job; rc=$rc"
     fi
   fi
 
