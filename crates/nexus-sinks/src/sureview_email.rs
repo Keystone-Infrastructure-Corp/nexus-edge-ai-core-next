@@ -434,7 +434,9 @@ mod tests {
     }
 
     /// The name is operator-typed text going into a mail header. A
-    /// line break in it must not start a header of its own.
+    /// line break in it must not start a header of its own. The
+    /// `alarm_subject` assertion is the guard; lettre also encodes a
+    /// word containing CR/LF, so the header check is defence in depth.
     #[test]
     fn a_line_break_in_the_name_stays_inside_the_subject() {
         let event = named_event("Lot 7\r\nBcc: spy@example.com");

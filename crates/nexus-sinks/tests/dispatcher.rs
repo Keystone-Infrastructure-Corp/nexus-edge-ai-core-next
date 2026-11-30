@@ -26,6 +26,7 @@
 //! | `backlogged_event_still_waits_the_full_alert_clip_build_grace` | grace runs from the row |
 //! | `a_sink_that_names_cameras_is_handed_the_configured_name` | camera-name stamp |
 //! | `a_sink_that_does_not_name_cameras_is_handed_no_name` | camera-name opt-in |
+//! | `an_unreadable_camera_name_still_delivers` | camera-name lookup fails open |
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::PathBuf;
@@ -1621,4 +1622,52 @@ async fn a_sink_that_does_not_name_cameras_is_handed_no_name() {
     .await;
 
     assert_eq!(*sink.delivered_camera_names.lock(), vec![None]);
+}
+
+/// Naming the camera is not worth holding the alarm: a name lookup
+/// that fails is skipped and the alert goes out with the camera id
+/// alone, on its first attempt.
+#[tokio::test]
+async fn an_unreadable_camera_name_still_delivers() {
+    let (store, _tmp) = fresh_store().await;
+    store
+        .upsert_camera(&sample_camera(19, "16 Bldg 7227 Lot"))
+        .await
+        .unwrap();
+
+    let id = SinkId::new("webhook", "unreadable").unwrap();
+    let sink = Arc::new(ScriptedSink::new(id.clone(), vec![Ok(())]).wanting_name());
+    let registry = Arc::new(SinkRegistry::new());
+    registry.replace(vec![sink.clone()]);
+
+    let (_alert, row) = enqueue_one(&store, 19, "rule.unread", id.as_str()).await;
+    // A `name` stored as a blob, not text, fails the lookup's decode.
+    sqlx::query("UPDATE cameras SET name = CAST(name AS BLOB) WHERE id = 19")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    assert!(store.camera_name(19).await.is_err());
+
+    dispatcher::process_row(
+        &store,
+        &registry,
+        &AllowAllPolicy,
+        None,
+        None,
+        None,
+        TEST_DELIVER_TIMEOUT,
+        row.clone(),
+    )
+    .await;
+
+    assert_eq!(*sink.delivered_camera_names.lock(), vec![None]);
+    let after = store
+        .outbox_for_event(&row.event_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(after.status, OutboxStatus::Sent);
+    assert_eq!(after.attempts, 1);
 }
