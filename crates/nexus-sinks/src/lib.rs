@@ -172,6 +172,12 @@ pub enum SinkHealth {
 // AlertSink trait
 // ---------------------------------------------------------------------------
 
+/// `event.context` key holding the camera's configured name, stamped by
+/// the dispatcher at delivery time for sinks whose
+/// [`AlertSink::wants_camera_name`] is true. Never persisted: the
+/// stored `events.payload_json` keeps only the numeric `camera_id`.
+pub const CAMERA_NAME_CONTEXT_KEY: &str = "camera_name";
+
 /// One configured delivery target.
 ///
 /// Implementations are async and must be cancellation-safe — the
@@ -209,6 +215,18 @@ pub trait AlertSink: Send + Sync {
     /// [`AlertSink::deliver`]. Sinks that never attach a clip skip
     /// this wait entirely.
     fn wants_clip(&self) -> bool {
+        false
+    }
+
+    /// Whether this sink names the camera in operator-facing text.
+    /// Default `false`. When `true`, the dispatcher looks up the
+    /// camera's configured name before calling [`AlertSink::deliver`]
+    /// and stamps it on `event.context` under
+    /// [`CAMERA_NAME_CONTEXT_KEY`]; read it back with [`camera_name`].
+    /// The edge camera id is a SQLite rowid that rarely matches a
+    /// site's own camera numbering, so a monitoring operator reading
+    /// "camera 19" needs the name to find the right camera.
+    fn wants_camera_name(&self) -> bool {
         false
     }
 

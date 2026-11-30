@@ -353,12 +353,94 @@ mod tests {
         assert!(SureViewEmailSink::new(&c).is_ok());
     }
 
+    /// `sample_event` as the dispatcher hands it to a sink that
+    /// [wants the camera name](AlertSink::wants_camera_name).
+    fn named_event(name: &str) -> AlertEvent {
+        let mut event = sample_event();
+        event.context.insert(
+            crate::CAMERA_NAME_CONTEXT_KEY.to_string(),
+            serde_json::Value::String(name.to_string()),
+        );
+        event
+    }
+
     #[test]
     fn subject_carries_label_and_camera() {
         let s = api::alarm_subject(&sample_event());
         assert!(s.contains("person"));
         assert!(s.contains("camera 42"));
         assert!(s.contains("high"));
+    }
+
+    #[test]
+    fn sink_asks_the_dispatcher_for_the_camera_name() {
+        assert!(sink("siteX").wants_camera_name());
+    }
+
+    #[test]
+    fn subject_names_the_camera_and_keeps_its_id() {
+        assert_eq!(
+            api::alarm_subject(&named_event("16 Bldg 7227 Lot")),
+            "Nexus: person on 16 Bldg 7227 Lot (camera 42, high priority)"
+        );
+    }
+
+    #[test]
+    fn subject_without_a_name_is_the_numeric_id_alone() {
+        assert_eq!(
+            api::alarm_subject(&sample_event()),
+            "Nexus: person on camera 42 (high priority)"
+        );
+    }
+
+    #[test]
+    fn subject_with_a_blank_name_is_the_numeric_id_alone() {
+        assert_eq!(
+            api::alarm_subject(&named_event(" \t ")),
+            "Nexus: person on camera 42 (high priority)"
+        );
+    }
+
+    #[test]
+    fn body_names_the_camera_and_keeps_its_id() {
+        let body = api::alarm_body(&named_event("16 Bldg 7227 Lot"), None);
+        assert!(
+            body.contains("\nCamera: 16 Bldg 7227 Lot (camera 42)\n"),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn body_without_a_name_is_the_numeric_id_alone() {
+        let body = api::alarm_body(&sample_event(), None);
+        assert!(body.contains("\nCamera: 42\n"), "{body}");
+    }
+
+    /// The name is operator-typed text going into a mail header. A
+    /// line break in it must not start a header of its own.
+    #[test]
+    fn a_line_break_in_the_name_stays_inside_the_subject() {
+        let event = named_event("Lot 7\r\nBcc: spy@example.com");
+        assert_eq!(
+            api::alarm_subject(&event),
+            "Nexus: person on Lot 7 Bcc: spy@example.com (camera 42, high priority)"
+        );
+        let msg = sink("siteX").build_message(&event, Vec::new()).unwrap();
+        let formatted = String::from_utf8(msg.formatted()).unwrap();
+        assert!(
+            !formatted.lines().any(|l| l.starts_with("Bcc:")),
+            "{formatted}"
+        );
+    }
+
+    #[test]
+    fn message_subject_names_the_camera() {
+        let msg = sink("siteX")
+            .build_message(&named_event("16 Bldg 7227 Lot"), Vec::new())
+            .unwrap();
+        let formatted = String::from_utf8(msg.formatted()).unwrap();
+        let expected = "Subject: Nexus: person on 16 Bldg 7227 Lot (camera 42, high priority)";
+        assert!(formatted.contains(expected), "{formatted}");
     }
 
     #[test]
@@ -385,6 +467,19 @@ mod tests {
         let formatted = String::from_utf8(msg.formatted()).unwrap();
         assert!(formatted.contains("8nrawg1sxc@us.sureviewops.com"));
         assert!(formatted.contains("Subject: Nexus: person on camera 42"));
+    }
+
+    #[test]
+    fn message_to_is_keyed_by_camera_id_not_name() {
+        let mut c = cfg("siteX");
+        c.alarm_emails.insert(
+            "42".to_string(),
+            "cam42point@us.sureviewops.com".to_string(),
+        );
+        let s = SureViewEmailSink::new(&c).unwrap();
+        let msg = s.build_message(&named_event("16"), Vec::new()).unwrap();
+        let formatted = String::from_utf8(msg.formatted()).unwrap();
+        assert!(formatted.contains("cam42point@us.sureviewops.com"));
     }
 
     #[test]
