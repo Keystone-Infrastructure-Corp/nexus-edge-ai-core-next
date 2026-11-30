@@ -199,6 +199,8 @@ jobs:
           # and factory:fix-ci needs it to read failed-run logs.
           additional_permissions: |
             actions: read
+            checks: read
+            statuses: read
           # An empty prompt keeps @claude mentions in interactive (tag) mode.
           prompt: ${{ steps.prompt.outputs.text }}
           # Intake labels issues as the factory App, and the action rejects bots not named
