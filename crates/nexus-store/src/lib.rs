@@ -589,6 +589,18 @@ impl Store {
         Ok((readable, unreadable))
     }
 
+    /// The camera's configured name, or `None` when no camera has this
+    /// id. Reads the `name` column, which every camera write keeps equal
+    /// to `config_json`'s `name`, so one alert's lookup does not decode
+    /// the camera's whole config.
+    pub async fn camera_name(&self, id: CameraId) -> Result<Option<String>, StoreError> {
+        let name = sqlx::query_scalar("SELECT name FROM cameras WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(name)
+    }
+
     pub async fn upsert_camera(&self, cam: &CameraConfig) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await?;
         self.upsert_camera_tx(&mut tx, cam).await?;

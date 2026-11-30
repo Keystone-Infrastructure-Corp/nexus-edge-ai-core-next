@@ -56,14 +56,23 @@ pub const KIND: &str = "sureview_email";
 pub mod api {
     use nexus_types::{AlertEvent, Severity};
 
-    /// Operator-facing alarm `Subject` built from the alert.
+    /// Operator-facing alarm `Subject` built from the alert. Names the
+    /// camera when the dispatcher stamped its name, and always keeps the
+    /// numeric edge camera id, which existing SureView setups may key on:
+    /// `Nexus: person on 16 Bldg 7227 Lot (camera 19, high priority)`,
+    /// or `Nexus: person on camera 19 (high priority)` with no name.
     pub fn alarm_subject(event: &AlertEvent) -> String {
-        format!(
-            "Nexus: {} on camera {} ({} priority)",
-            event.label,
-            event.camera_id,
-            severity_word(event.severity),
-        )
+        let severity = severity_word(event.severity);
+        match crate::camera_name(event) {
+            Some(name) => format!(
+                "Nexus: {} on {name} (camera {}, {severity} priority)",
+                event.label, event.camera_id,
+            ),
+            None => format!(
+                "Nexus: {} on camera {} ({severity} priority)",
+                event.label, event.camera_id,
+            ),
+        }
     }
 
     /// Plain-text alarm body. When `location` is set its decimal
@@ -75,8 +84,12 @@ pub mod api {
             body.push_str(loc);
             body.push_str("\n\n");
         }
+        let camera = match crate::camera_name(event) {
+            Some(name) => format!("{name} (camera {})", event.camera_id),
+            None => event.camera_id.to_string(),
+        };
         body.push_str("Nexus Edge AI alert\n");
-        body.push_str(&format!("Camera: {}\n", event.camera_id));
+        body.push_str(&format!("Camera: {camera}\n"));
         body.push_str(&format!("Label: {}\n", event.label));
         body.push_str(&format!("Severity: {}\n", severity_word(event.severity)));
         body.push_str(&format!("Time: {}\n", event.captured_at.to_rfc3339()));
@@ -246,6 +259,10 @@ impl AlertSink for SureViewEmailSink {
 
     fn wants_clip(&self) -> bool {
         self.cfg.attach_clip
+    }
+
+    fn wants_camera_name(&self) -> bool {
+        true
     }
 
     async fn deliver(&self, event: &AlertEvent) -> Result<(), SinkError> {

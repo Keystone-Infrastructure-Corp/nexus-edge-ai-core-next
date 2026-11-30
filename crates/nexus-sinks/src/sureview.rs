@@ -56,14 +56,23 @@ pub mod api {
         base64::engine::general_purpose::STANDARD.encode(api_key.as_bytes())
     }
 
-    /// Operator-facing alarm `text` built from the alert.
+    /// Operator-facing alarm `text` built from the alert. Names the
+    /// camera when the dispatcher stamped its name, and always keeps the
+    /// numeric edge camera id, which existing SureView setups may key on:
+    /// `Nexus: person on 16 Bldg 7227 Lot (camera 19, high priority)`,
+    /// or `Nexus: person on camera 19 (high priority)` with no name.
     pub fn alarm_text(event: &AlertEvent) -> String {
-        format!(
-            "Nexus: {} on camera {} ({} priority)",
-            event.label,
-            event.camera_id,
-            severity_word(event.severity),
-        )
+        let severity = severity_word(event.severity);
+        match crate::camera_name(event) {
+            Some(name) => format!(
+                "Nexus: {} on {name} (camera {}, {severity} priority)",
+                event.label, event.camera_id,
+            ),
+            None => format!(
+                "Nexus: {} on camera {} ({severity} priority)",
+                event.label, event.camera_id,
+            ),
+        }
     }
 
     /// Human-readable severity word for the alarm text.
@@ -175,6 +184,10 @@ impl AlertSink for SureViewSink {
 
     fn id(&self) -> &SinkId {
         &self.id
+    }
+
+    fn wants_camera_name(&self) -> bool {
+        true
     }
 
     async fn deliver(&self, event: &AlertEvent) -> Result<(), SinkError> {

@@ -996,6 +996,34 @@ pub async fn process_row(
         }
     }
 
+    // (3.6) Camera name, for sinks that put it in operator-facing text.
+    // The event carries only the numeric edge id, a SQLite rowid that
+    // rarely matches the site's own camera numbering, so the current
+    // configured name is looked up here, after any clip wait so a
+    // waiting row does not repeat the read. Stamped on this row's own
+    // copy of the event, never persisted. A failed lookup or a deleted
+    // camera delivers with the id alone: naming the camera is not worth
+    // delaying the alarm.
+    if sink.wants_camera_name() {
+        match store.camera_name(event.camera_id).await {
+            Ok(Some(name)) => {
+                event.context.insert(
+                    crate::CAMERA_NAME_CONTEXT_KEY.to_string(),
+                    serde_json::Value::String(name),
+                );
+            }
+            Ok(None) => {}
+            Err(e) => {
+                warn!(
+                    outbox_id = row.id,
+                    camera_id = event.camera_id,
+                    error = %e,
+                    "sink dispatcher: camera name lookup failed; sending the camera id only"
+                );
+            }
+        }
+    }
+
     // (4) Actual delivery, bounded. A sink is not trusted to return:
     // `tick` joins every sink group before fetching the next batch, so an
     // unbounded `deliver()` future stops the whole drain loop and the
