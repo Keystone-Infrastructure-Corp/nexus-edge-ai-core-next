@@ -56,14 +56,23 @@ pub mod api {
         base64::engine::general_purpose::STANDARD.encode(api_key.as_bytes())
     }
 
-    /// Operator-facing alarm `text` built from the alert.
+    /// Operator-facing alarm `text` built from the alert. Names the
+    /// camera when the dispatcher stamped its name, and always keeps the
+    /// numeric edge camera id, which existing SureView setups may key on:
+    /// `Nexus: person on 16 Bldg 7227 Lot (camera 19, high priority)`,
+    /// or `Nexus: person on camera 19 (high priority)` with no name.
     pub fn alarm_text(event: &AlertEvent) -> String {
-        format!(
-            "Nexus: {} on camera {} ({} priority)",
-            event.label,
-            event.camera_id,
-            severity_word(event.severity),
-        )
+        let severity = severity_word(event.severity);
+        match crate::camera_name(event) {
+            Some(name) => format!(
+                "Nexus: {} on {name} (camera {}, {severity} priority)",
+                event.label, event.camera_id,
+            ),
+            None => format!(
+                "Nexus: {} on camera {} ({severity} priority)",
+                event.label, event.camera_id,
+            ),
+        }
     }
 
     /// Human-readable severity word for the alarm text.
@@ -175,6 +184,10 @@ impl AlertSink for SureViewSink {
 
     fn id(&self) -> &SinkId {
         &self.id
+    }
+
+    fn wants_camera_name(&self) -> bool {
+        true
     }
 
     async fn deliver(&self, event: &AlertEvent) -> Result<(), SinkError> {
@@ -304,6 +317,49 @@ mod tests {
         assert!(text.contains("camera 42"));
         // No location configured → field omitted.
         assert!(payload.get("location").is_none());
+    }
+
+    /// `sample_event` as the dispatcher hands it to a sink that
+    /// [wants the camera name](AlertSink::wants_camera_name).
+    fn named_event(name: &str) -> AlertEvent {
+        let mut event = sample_event();
+        event.context.insert(
+            crate::CAMERA_NAME_CONTEXT_KEY.to_string(),
+            serde_json::Value::String(name.to_string()),
+        );
+        event
+    }
+
+    #[test]
+    fn sink_asks_the_dispatcher_for_the_camera_name() {
+        assert!(sink("siteX").wants_camera_name());
+    }
+
+    #[test]
+    fn text_names_the_camera_and_keeps_its_id() {
+        let event = named_event("16 Bldg 7227 Lot");
+        let payload = sink("siteX").build_alarm_payload(&event);
+        assert_eq!(
+            payload["text"],
+            "Nexus: person on 16 Bldg 7227 Lot (camera 42, high priority)"
+        );
+    }
+
+    #[test]
+    fn text_without_a_name_is_the_numeric_id_alone() {
+        let payload = sink("siteX").build_alarm_payload(&sample_event());
+        let text = payload["text"].as_str().unwrap();
+        assert_eq!(text, "Nexus: person on camera 42 (high priority)");
+    }
+
+    #[test]
+    fn system_identifier_is_keyed_by_camera_id_not_name() {
+        let mut c = cfg("siteX");
+        c.system_identifiers
+            .insert("42".to_string(), "cam42-point".to_string());
+        let s = SureViewSink::new(&c).unwrap();
+        let payload = s.build_alarm_payload(&named_event("16"));
+        assert_eq!(payload["systemIdentifier"], "cam42-point");
     }
 
     #[test]

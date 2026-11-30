@@ -24,6 +24,9 @@
 //! | `future_dated_event_does_not_wait_forever` | clock-skew wait bound           |
 //! | `backlogged_event_still_waits_the_full_clip_link_grace` | grace runs from the row |
 //! | `backlogged_event_still_waits_the_full_alert_clip_build_grace` | grace runs from the row |
+//! | `a_sink_that_names_cameras_is_handed_the_configured_name` | camera-name stamp |
+//! | `a_sink_that_does_not_name_cameras_is_handed_no_name` | camera-name opt-in |
+//! | `an_unreadable_camera_name_still_delivers` | camera-name lookup fails open |
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::PathBuf;
@@ -37,7 +40,7 @@ use nexus_bus::{topic, BroadcastBus, Bus, BusExt};
 use nexus_config::{CameraConfig, StoreConfig};
 use nexus_sinks::backoff::MAX_ATTEMPTS;
 use nexus_sinks::dispatcher::{self, AllowAllPolicy, DeliveryPolicy, DeliveryVerdict};
-use nexus_sinks::{AlertSink, SinkError, SinkId, SinkRegistry};
+use nexus_sinks::{AlertSink, SinkError, SinkId, SinkRegistry, CAMERA_NAME_CONTEXT_KEY};
 use nexus_store::{ClipClose, NewAlertClip, NewClip};
 use nexus_store::{OutboxRow, OutboxStatus, Store, SuppressionReason};
 use nexus_types::{AlertEvent, Artifacts, Severity};
@@ -120,8 +123,11 @@ struct ScriptedSink {
     id: SinkId,
     calls: AtomicUsize,
     wants_clip: bool,
+    wants_camera_name: bool,
     script: parking_lot::Mutex<Vec<Result<(), SinkError>>>,
     delivered_captured_at: parking_lot::Mutex<Vec<DateTime<Utc>>>,
+    /// `context[CAMERA_NAME_CONTEXT_KEY]` of every delivered event.
+    delivered_camera_names: parking_lot::Mutex<Vec<Option<serde_json::Value>>>,
 }
 
 impl ScriptedSink {
@@ -135,8 +141,10 @@ impl ScriptedSink {
             id,
             calls: AtomicUsize::new(0),
             wants_clip: false,
+            wants_camera_name: false,
             script: parking_lot::Mutex::new(script),
             delivered_captured_at: parking_lot::Mutex::new(Vec::new()),
+            delivered_camera_names: parking_lot::Mutex::new(Vec::new()),
         }
     }
 
@@ -144,6 +152,13 @@ impl ScriptedSink {
     /// the dispatcher runs its clip-resolution / grace-window path.
     fn wanting_clip(mut self) -> Self {
         self.wants_clip = true;
+        self
+    }
+
+    /// Builder toggle: make this sink name the camera, so the
+    /// dispatcher stamps the configured camera name on the event.
+    fn wanting_name(mut self) -> Self {
+        self.wants_camera_name = true;
         self
     }
 
@@ -163,9 +178,15 @@ impl AlertSink for ScriptedSink {
     fn wants_clip(&self) -> bool {
         self.wants_clip
     }
+    fn wants_camera_name(&self) -> bool {
+        self.wants_camera_name
+    }
     async fn deliver(&self, event: &AlertEvent) -> Result<(), SinkError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.delivered_captured_at.lock().push(event.captured_at);
+        self.delivered_camera_names
+            .lock()
+            .push(event.context.get(CAMERA_NAME_CONTEXT_KEY).cloned());
         let mut script = self.script.lock();
         script
             .pop()
@@ -1530,4 +1551,123 @@ async fn a_delivery_outcome_publishes_an_id_and_an_enum_only() {
         .as_deref()
         .unwrap()
         .contains("hook.example"));
+}
+
+// ---------------------------------------------------------------------------
+// Camera name
+// ---------------------------------------------------------------------------
+
+/// Edge camera ids are SQLite rowids that rarely match a site's own
+/// camera numbering, so a sink that names cameras in operator-facing
+/// text is handed the camera's configured name, looked up at delivery.
+#[tokio::test]
+async fn a_sink_that_names_cameras_is_handed_the_configured_name() {
+    let (store, _tmp) = fresh_store().await;
+    store
+        .upsert_camera(&sample_camera(19, "16 Bldg 7227 Lot"))
+        .await
+        .unwrap();
+
+    let id = SinkId::new("webhook", "named").unwrap();
+    let sink = Arc::new(ScriptedSink::new(id.clone(), vec![Ok(())]).wanting_name());
+    let registry = Arc::new(SinkRegistry::new());
+    registry.replace(vec![sink.clone()]);
+
+    let (_alert, row) = enqueue_one(&store, 19, "rule.named", id.as_str()).await;
+    dispatcher::process_row(
+        &store,
+        &registry,
+        &AllowAllPolicy,
+        None,
+        None,
+        None,
+        TEST_DELIVER_TIMEOUT,
+        row,
+    )
+    .await;
+
+    assert_eq!(
+        *sink.delivered_camera_names.lock(),
+        vec![Some(serde_json::json!("16 Bldg 7227 Lot"))]
+    );
+}
+
+/// The name is stamped only for sinks that ask: every other sink (a
+/// webhook that forwards the whole event, say) gets the event as
+/// stored.
+#[tokio::test]
+async fn a_sink_that_does_not_name_cameras_is_handed_no_name() {
+    let (store, _tmp) = fresh_store().await;
+    store
+        .upsert_camera(&sample_camera(19, "16 Bldg 7227 Lot"))
+        .await
+        .unwrap();
+
+    let id = SinkId::new("webhook", "plain").unwrap();
+    let sink = Arc::new(ScriptedSink::new(id.clone(), vec![Ok(())]));
+    let registry = Arc::new(SinkRegistry::new());
+    registry.replace(vec![sink.clone()]);
+
+    let (_alert, row) = enqueue_one(&store, 19, "rule.plain", id.as_str()).await;
+    dispatcher::process_row(
+        &store,
+        &registry,
+        &AllowAllPolicy,
+        None,
+        None,
+        None,
+        TEST_DELIVER_TIMEOUT,
+        row,
+    )
+    .await;
+
+    assert_eq!(*sink.delivered_camera_names.lock(), vec![None]);
+}
+
+/// Naming the camera is not worth holding the alarm: a name lookup
+/// that fails is skipped and the alert goes out with the camera id
+/// alone, on its first attempt.
+#[tokio::test]
+async fn an_unreadable_camera_name_still_delivers() {
+    let (store, _tmp) = fresh_store().await;
+    store
+        .upsert_camera(&sample_camera(19, "16 Bldg 7227 Lot"))
+        .await
+        .unwrap();
+
+    let id = SinkId::new("webhook", "unreadable").unwrap();
+    let sink = Arc::new(ScriptedSink::new(id.clone(), vec![Ok(())]).wanting_name());
+    let registry = Arc::new(SinkRegistry::new());
+    registry.replace(vec![sink.clone()]);
+
+    let (_alert, row) = enqueue_one(&store, 19, "rule.unread", id.as_str()).await;
+    // A `name` stored as a blob, not text, fails the lookup's decode.
+    sqlx::query("UPDATE cameras SET name = CAST(name AS BLOB) WHERE id = 19")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    assert!(store.camera_name(19).await.is_err());
+
+    dispatcher::process_row(
+        &store,
+        &registry,
+        &AllowAllPolicy,
+        None,
+        None,
+        None,
+        TEST_DELIVER_TIMEOUT,
+        row.clone(),
+    )
+    .await;
+
+    assert_eq!(*sink.delivered_camera_names.lock(), vec![None]);
+    let after = store
+        .outbox_for_event(&row.event_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(after.status, OutboxStatus::Sent);
+    assert_eq!(after.attempts, 1);
 }

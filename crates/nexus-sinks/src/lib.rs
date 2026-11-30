@@ -172,6 +172,29 @@ pub enum SinkHealth {
 // AlertSink trait
 // ---------------------------------------------------------------------------
 
+/// `event.context` key holding the camera's configured name, stamped by
+/// the dispatcher at delivery time for sinks whose
+/// [`AlertSink::wants_camera_name`] is true. Never persisted: the
+/// stored `events.payload_json` keeps only the numeric `camera_id`.
+pub const CAMERA_NAME_CONTEXT_KEY: &str = "camera_name";
+
+/// The camera name the dispatcher stamped under
+/// [`CAMERA_NAME_CONTEXT_KEY`], ready for one line of operator-facing
+/// text. `None` when there is none or it is blank, so the caller falls
+/// back to the numeric camera id. Camera names are operator-typed and
+/// unvalidated, and this text can land in an email `Subject`: a run of
+/// whitespace or control characters (a pasted line break) becomes one
+/// space.
+pub fn camera_name(event: &AlertEvent) -> Option<String> {
+    let raw = event.context.get(CAMERA_NAME_CONTEXT_KEY)?.as_str()?;
+    let name = raw
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!name.is_empty()).then_some(name)
+}
+
 /// One configured delivery target.
 ///
 /// Implementations are async and must be cancellation-safe — the
@@ -209,6 +232,18 @@ pub trait AlertSink: Send + Sync {
     /// [`AlertSink::deliver`]. Sinks that never attach a clip skip
     /// this wait entirely.
     fn wants_clip(&self) -> bool {
+        false
+    }
+
+    /// Whether this sink names the camera in operator-facing text.
+    /// Default `false`. When `true`, the dispatcher looks up the
+    /// camera's configured name before calling [`AlertSink::deliver`]
+    /// and stamps it on `event.context` under
+    /// [`CAMERA_NAME_CONTEXT_KEY`]; read it back with [`camera_name`].
+    /// The edge camera id is a SQLite rowid that rarely matches a
+    /// site's own camera numbering, so a monitoring operator reading
+    /// "camera 19" needs the name to find the right camera.
+    fn wants_camera_name(&self) -> bool {
         false
     }
 
