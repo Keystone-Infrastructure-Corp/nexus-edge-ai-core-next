@@ -647,6 +647,7 @@ sudo reboot
 | `NEXUS_CUDA_APT_VERSION` | `12-9` | CUDA runtime version suffix. |
 | `NEXUS_CUDNN_LEGACY_VERSION` | `9.10.2.21-1` | Exact Pascal/Volta/Maxwell-compatible cuDNN package version. Used only for compute capability below 7.5. |
 | `NEXUS_ORT_CUDA_VERSION` | `1.24.1` | ONNX Runtime version. Must match the ABI the engine was built against. |
+| `NEXUS_ORT_CUDA_SHA256` | pinned for `1.24.1` | SHA-256 of the NuGet package. Set it with `NEXUS_ORT_CUDA_VERSION`; another version is not checked without it. |
 | `NEXUS_ORT_CUDA_DIR` | `/opt/nexus/vendor/onnxruntime-cuda` | Where the CUDA runtime is staged. |
 | `NEXUS_CUDA_DEVICE` | `0` | Which GPU the CUDA EP binds, on a multi-GPU host. Read by the engine at runtime, not by the installer. |
 
@@ -1907,7 +1908,7 @@ sudo apt install -y nodejs
 # alone on production boxes; building from source needs the -dev
 # packages too).
 sudo apt install -y \
-    pkg-config build-essential cmake git ca-certificates curl libssl-dev \
+    pkg-config build-essential cmake git ca-certificates curl unzip libssl-dev \
     libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
     gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
     gstreamer1.0-libav gstreamer1.0-tools gstreamer1.0-vaapi
@@ -1915,10 +1916,15 @@ sudo apt install -y \
 # ONNX Runtime 1.24.1 (must match the workspace `ort` crate pin —
 # `ort = "=2.0.0-rc.12"` with feature `api-24` binds to the 1.24.x ABI;
 # the crate panics at session creation if the dylib isn't 1.24.x).
+# From Microsoft's NuGet package (a zip): the microsoft/onnxruntime GitHub
+# repository, the former source, answers 404.
 ORT_VER=1.24.1
-curl -fsSL "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VER}/onnxruntime-linux-x64-${ORT_VER}.tgz" \
-  | sudo tar -xz -C /opt
-sudo mv "/opt/onnxruntime-linux-x64-${ORT_VER}" /opt/onnxruntime
+curl -fsSL -o /tmp/ort.nupkg \
+  "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/${ORT_VER}/microsoft.ml.onnxruntime.${ORT_VER}.nupkg"
+# One chain: a digest mismatch stops before anything is unpacked.
+echo "5fca4421974b450711520f17a27e527fec60a78c2b6f9db3b05c159d9b5a346d  /tmp/ort.nupkg" | sha256sum -c - \
+  && sudo mkdir -p /opt/onnxruntime/lib \
+  && sudo unzip -j -o /tmp/ort.nupkg 'runtimes/linux-x64/native/*' -d /opt/onnxruntime/lib
 echo '/opt/onnxruntime/lib' | sudo tee /etc/ld.so.conf.d/onnxruntime.conf
 sudo ldconfig
 
