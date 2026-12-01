@@ -3151,9 +3151,8 @@ struct CameraFrameStatsView {
     analysed_fps: f32,
     source_width: u32,
     source_height: u32,
-    /// M_TILE_REINFER (G1) — number of frames on which the tile
-    /// cascade fired successfully. Zero on cameras that never
-    /// opted in via `behavior.tile_enabled`.
+    /// Number of frames with a successful stage-2 pass, including
+    /// long-distance discovery and the crowded-scene tile cascade.
     tile_invocations: u64,
     /// Total tile boxes stage-1 did not already have (after the merge's
     /// de-duplication and the global `top_k`) across all `tile_invocations`.
