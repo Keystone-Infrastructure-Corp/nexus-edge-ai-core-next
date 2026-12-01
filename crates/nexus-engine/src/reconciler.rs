@@ -149,12 +149,14 @@ pub(crate) struct EntryKey {
     /// SPEC-093 — the camera's effective detector `(kind, input width)`,
     /// from [`effective_detector`]. The router picks the camera's layer
     /// with it at spawn, and a fixed long-distance frame no longer moves
-    /// `supervisor_dims` when it changes.
+    /// `supervisor_dims` when it changes. Compared only while the mode is
+    /// stored on ([`EntryKey::detector_changed`]).
     detector: (String, u32),
     /// SPEC-093 — the tiling the supervisor runs, resolved at spawn from
     /// `behavior` and `detector`. Compared, but for `supervisor_width`
-    /// (which `supervisor_dims` covers), so an edit that changes what the
-    /// mode resolves to restarts the camera even when no raw field moved.
+    /// (which `supervisor_dims` covers). With the mode stored on it is the
+    /// only tiling comparison, so an edit restarts the camera exactly when
+    /// what the mode resolves to moves.
     tiling: EffectiveTiling,
     /// The camera's `behavior` block. Most of it is consumed once inside
     /// `run_camera` — the static-object filter, the detector-skip policy,
@@ -182,7 +184,8 @@ impl PartialEq for EntryKey {
             codec,
             analysis_url,
             score_threshold,
-            detector,
+            // Compared in `detector_changed`, only while the mode is stored on.
+            detector: _,
             tiling,
             behavior,
             zones,
@@ -192,7 +195,7 @@ impl PartialEq for EntryKey {
             && *codec == other.codec
             && *analysis_url == other.analysis_url
             && *score_threshold == other.score_threshold
-            && *detector == other.detector
+            && !self.detector_changed(other)
             && EffectiveTiling {
                 supervisor_width: None,
                 ..tiling.clone()
@@ -206,6 +209,15 @@ impl PartialEq for EntryKey {
 }
 
 impl EntryKey {
+    /// SPEC-093 — whether the effective detector moved while long-distance
+    /// mode is stored on either side, where a fixed frame can hide it. Stored
+    /// off, only `supervisor_dims` and `score_threshold` see the detector, as
+    /// before the mode existed.
+    fn detector_changed(&self, other: &Self) -> bool {
+        (self.behavior.long_distance_mode || other.behavior.long_distance_mode)
+            && self.detector != other.detector
+    }
+
     /// What an entry for `cam` holds when nothing has changed.
     fn wanted(args: &ReconcilerArgs, cam: &CameraConfig) -> Self {
         let (kind, width) =
@@ -282,9 +294,11 @@ impl EntryKey {
 ///   the resolved `supervisor_width`.** If it ever stops, move the field
 ///   into the compared chain in the same commit.
 ///
-/// The tiling fields stay compared raw, so any edit of them restarts, as
-/// before SPEC-093; [`EntryKey`] also compares their resolved
-/// [`EffectiveTiling`], which a detector change alone can move.
+/// The raw tiling fields are compared only while `long_distance_mode` is
+/// stored off on both sides, so any edit of them restarts, as before
+/// SPEC-093. Stored on, [`EntryKey`]'s resolved [`EffectiveTiling`] decides
+/// alone: a raw edit the mode ignores or resolves to the same value is a
+/// no-op, and a toggle is named by `long_distance_mode`.
 /// * `detector_downscale_to_width` / `detector_downscale_to_height` — these
 ///   select a pre-built inference layer keyed on `(kind, width, height)`,
 ///   and `InferenceRouter` builds its layer set once at boot from the
@@ -332,6 +346,7 @@ fn changed_behavior_field(started: &CameraBehavior, want: &CameraBehavior) -> Op
         // SPEC-089: names the saved policy; applied live with it.
         recording_policy_revision: _,
     } = want;
+    let raw_tiling = !*long_distance_mode && !started.long_distance_mode;
 
     if *parking_lot_mode != started.parking_lot_mode {
         Some("parking_lot_mode")
@@ -358,17 +373,17 @@ fn changed_behavior_field(started: &CameraBehavior, want: &CameraBehavior) -> Op
         Some("supervisor_upscale_clear_secs")
     } else if *supervisor_downscale_to_width != started.supervisor_downscale_to_width {
         Some("supervisor_downscale_to_width")
-    } else if *tile_enabled != started.tile_enabled {
+    } else if raw_tiling && *tile_enabled != started.tile_enabled {
         Some("tile_enabled")
-    } else if *tile_trigger != started.tile_trigger {
+    } else if raw_tiling && *tile_trigger != started.tile_trigger {
         Some("tile_trigger")
-    } else if *tile_max_per_frame != started.tile_max_per_frame {
+    } else if raw_tiling && *tile_max_per_frame != started.tile_max_per_frame {
         Some("tile_max_per_frame")
-    } else if *tile_grid != started.tile_grid {
+    } else if raw_tiling && *tile_grid != started.tile_grid {
         Some("tile_grid")
-    } else if *tile_discovery_cells != started.tile_discovery_cells {
+    } else if raw_tiling && *tile_discovery_cells != started.tile_discovery_cells {
         Some("tile_discovery_cells")
-    } else if *tile_discovery_revisit_secs != started.tile_discovery_revisit_secs {
+    } else if raw_tiling && *tile_discovery_revisit_secs != started.tile_discovery_revisit_secs {
         Some("tile_discovery_revisit_secs")
     } else if *long_distance_mode != started.long_distance_mode {
         Some("long_distance_mode")
@@ -796,7 +811,7 @@ async fn reconcile(args: &ReconcilerArgs) -> anyhow::Result<()> {
                         camera_id = cam_id,
                         "camera reconciler: score threshold changed; restarting supervisor"
                     );
-                } else if entry.key.detector != want.detector {
+                } else if entry.key.detector_changed(&want) {
                     info!(
                         camera_id = cam_id,
                         prev_kind = %entry.key.detector.0,
@@ -817,12 +832,18 @@ async fn reconcile(args: &ReconcilerArgs) -> anyhow::Result<()> {
                          (its source ended, or the camera was deleted and re-created); \
                          restarting supervisor"
                     );
-                } else {
+                } else if let Some(field) =
+                    changed_behavior_field(&entry.key.behavior, &want.behavior)
+                {
                     info!(
                         camera_id = cam_id,
-                        field = changed_behavior_field(&entry.key.behavior, &want.behavior)
-                            .unwrap_or("unknown"),
-                        "camera reconciler: camera behavior changed; restarting supervisor"
+                        field, "camera reconciler: camera behavior changed; restarting supervisor"
+                    );
+                } else {
+                    // Only the resolved tiling is left: a raw tiling edit with the mode stored on.
+                    info!(
+                        camera_id = cam_id,
+                        "camera reconciler: resolved tiling changed; restarting supervisor"
                     );
                 }
                 if !stop_camera(args, cam_id).await {
@@ -2518,6 +2539,198 @@ mod tests {
             assert_eq!(a.supervisor_dims, after_dims, "{what}: frame after");
             assert_eq!(b != a, restarts, "{what}: restarts");
         }
+    }
+
+    /// SPEC-093 — the restart boundary on two running cameras. Stored off, the
+    /// mode changes nothing: raw tiling edits restart and detector edits a
+    /// frame hides do not, as before the mode existed. Stored on, a tiling edit
+    /// restarts only when what the camera resolves to moves, and a detector
+    /// edit always does. Each row edits camera 7 alone; camera 8 is left alone
+    /// and a later pass leaves both alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tiling_and_detector_edits_restart_by_what_the_camera_runs() {
+        type Shape = fn(&mut CameraConfig);
+        // what, mode stored on, before, after, camera 7 restarts
+        let rows: Vec<(&str, bool, Shape, Shape, bool)> = vec![
+            (
+                "on: an ignored tile_grid edit",
+                true,
+                |_| {},
+                |c| c.behavior.tile_grid = Some(TileGridConfig::G2x2),
+                false,
+            ),
+            (
+                "on: cells set to the resolved default",
+                true,
+                |_| {},
+                |c| c.behavior.tile_discovery_cells = vec![0, 1, 2],
+                false,
+            ),
+            (
+                "on: revisit set to the resolved default",
+                true,
+                |_| {},
+                |c| c.behavior.tile_discovery_revisit_secs = Some(3),
+                false,
+            ),
+            (
+                "on: cap set to the resolved default",
+                true,
+                |_| {},
+                |c| c.behavior.tile_max_per_frame = Some(1),
+                false,
+            ),
+            (
+                "on: tile_enabled without a trigger leaves the cascade off",
+                true,
+                |_| {},
+                |c| c.behavior.tile_enabled = Some(true),
+                false,
+            ),
+            (
+                "on: cells edit",
+                true,
+                |_| {},
+                |c| c.behavior.tile_discovery_cells = vec![4],
+                true,
+            ),
+            (
+                "on: revisit edit",
+                true,
+                |_| {},
+                |c| c.behavior.tile_discovery_revisit_secs = Some(7),
+                true,
+            ),
+            (
+                "on: cap edit",
+                true,
+                |_| {},
+                |c| c.behavior.tile_max_per_frame = Some(2),
+                true,
+            ),
+            (
+                "on: the crowded-scene cascade turned on",
+                true,
+                |_| {},
+                |c| {
+                    c.behavior.tile_enabled = Some(true);
+                    c.behavior.tile_trigger = Some(5);
+                },
+                true,
+            ),
+            (
+                "on but inactive (ensemble): the raw grid of a running cascade",
+                true,
+                |c| {
+                    ld_detector(c, "ensemble", 512);
+                    c.behavior.tile_enabled = Some(true);
+                    c.behavior.tile_trigger = Some(5);
+                    c.behavior.tile_grid = Some(TileGridConfig::G3x3);
+                },
+                |c| {
+                    ld_detector(c, "ensemble", 512);
+                    c.behavior.tile_enabled = Some(true);
+                    c.behavior.tile_trigger = Some(5);
+                    c.behavior.tile_grid = Some(TileGridConfig::G2x2);
+                },
+                true,
+            ),
+            (
+                "on: a detector width the fixed frame masks",
+                true,
+                |c| ld_detector(c, "mock", 512),
+                |c| ld_detector(c, "mock", 1024),
+                true,
+            ),
+            (
+                "off: a detector width a saved 1536 supervisor_width masks",
+                false,
+                |c| {
+                    c.behavior.supervisor_width = Some(1536);
+                    ld_detector(c, "mock", 512);
+                },
+                |c| {
+                    c.behavior.supervisor_width = Some(1536);
+                    ld_detector(c, "mock", 1024);
+                },
+                false,
+            ),
+            (
+                "off: a detector kind edit at the same width",
+                false,
+                |c| ld_detector(c, "mock", 512),
+                |c| ld_detector(c, "ensemble", 512),
+                false,
+            ),
+            (
+                "off: a supervisor_width edit that moves the frame",
+                false,
+                |_| {},
+                |c| c.behavior.supervisor_width = Some(1024),
+                true,
+            ),
+            (
+                "off: a score threshold edit",
+                false,
+                |c| ld_detector(c, "mock", 512),
+                |c| {
+                    ld_detector(c, "mock", 512);
+                    if let Some(m) = c.detector.model_override.as_mut() {
+                        m.score_threshold = 0.6;
+                    }
+                },
+                true,
+            ),
+            (
+                "off: a raw tile_grid edit",
+                false,
+                |_| {},
+                |c| c.behavior.tile_grid = Some(TileGridConfig::G2x2),
+                true,
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (what, mode, before, after, restarts) in rows {
+            let shaped = |shape: Shape| {
+                let mut c = cam(None);
+                c.behavior.long_distance_mode = mode;
+                shape(&mut c);
+                c
+            };
+            let dir = tempfile::tempdir().expect("tempdir");
+            let recorder = ScriptedRecorder::new(&[
+                (7, SourceScript::NeverEnds),
+                (8, SourceScript::NeverEnds),
+            ]);
+            let args = reconciler_args(
+                recorder.clone(),
+                dir.path(),
+                &[shaped(before), cam_with_id(8)],
+            )
+            .await;
+            reconcile(&args).await.expect("initial pass");
+            let entry = |id: CameraId| args.handles.lock().get(&id).cloned().expect("running");
+            let (seven, eight) = (entry(7), entry(8));
+            args.store
+                .upsert_camera(&shaped(after))
+                .await
+                .expect("edit");
+            reconcile(&args).await.expect("pass after the edit");
+            let edited = entry(7);
+            let restarted = !Arc::ptr_eq(&edited.task, &seven.task);
+            let neighbour_alone = Arc::ptr_eq(&entry(8).task, &eight.task);
+            reconcile(&args).await.expect("a later pass");
+            let settled = Arc::ptr_eq(&entry(7).task, &edited.task)
+                && Arc::ptr_eq(&entry(8).task, &eight.task);
+            abort_all(&args.handles);
+            if (restarted, neighbour_alone, settled) != (restarts, true, true) {
+                wrong.push(format!(
+                    "{what}: camera 7 restarted {restarted} (want {restarts}), \
+                     camera 8 left alone {neighbour_alone}, settled {settled}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// SPEC-093 — a boot entry with no tap and the reprobe floor size a
