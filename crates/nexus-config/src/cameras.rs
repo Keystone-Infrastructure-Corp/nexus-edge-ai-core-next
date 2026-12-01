@@ -339,7 +339,7 @@ pub struct CameraBehavior {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tile_discovery_revisit_secs: Option<u32>,
     /// SPEC-093 — one switch for far-area discovery crops, resolved with
-    /// the camera's effective detector.
+    /// the camera's effective detector by [`Self::effective_tiling`].
     /// Never serialized when false, so a camera that never set it keeps
     /// its old shape.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -387,6 +387,13 @@ pub enum TileGridConfig {
     G3x3,
 }
 
+// SPEC-093 long-distance defaults. Not field-validated: the single-camera
+// trial decides whether they stand.
+const LONG_DISTANCE_SUPERVISOR_WIDTH: u32 = 1536;
+const LONG_DISTANCE_CELLS: [u32; 3] = [0, 1, 2];
+const LONG_DISTANCE_REVISIT_SECS: u32 = 3;
+const LONG_DISTANCE_MAX_PER_FRAME: u32 = 1;
+
 /// SPEC-093 — the tiling a camera runs, from [`CameraBehavior::effective_tiling`].
 /// Every consumer reads this instead of the raw tiling fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -418,13 +425,44 @@ impl CameraBehavior {
     /// effective detector input width and model kind (camera override, else
     /// core default), which this block does not hold. Never changes `self`.
     pub fn effective_tiling(&self, detector_width: u32, effective_kind: &str) -> EffectiveTiling {
-        let _ = (detector_width, effective_kind);
+        let inactive_reason = if !self.long_distance_mode {
+            None
+        } else if effective_kind == "ensemble" {
+            Some("the effective model kind is ensemble")
+        } else if detector_width >= LONG_DISTANCE_SUPERVISOR_WIDTH {
+            Some("the detector input width is already 1536 or more")
+        } else {
+            None
+        };
+        let crowd_cascade_enabled = self.tile_enabled == Some(true) && self.tile_trigger.is_some();
+        if self.long_distance_mode && inactive_reason.is_none() {
+            return EffectiveTiling {
+                long_distance_in_effect: true,
+                long_distance_inactive_reason: None,
+                discovery_enabled: true,
+                crowd_cascade_enabled,
+                grid: TileGridConfig::G3x3,
+                supervisor_width: Some(LONG_DISTANCE_SUPERVISOR_WIDTH),
+                discovery_cells: if self.tile_discovery_cells.is_empty() {
+                    LONG_DISTANCE_CELLS.to_vec()
+                } else {
+                    self.tile_discovery_cells.clone()
+                },
+                discovery_revisit_secs: self
+                    .tile_discovery_revisit_secs
+                    .unwrap_or(LONG_DISTANCE_REVISIT_SECS),
+                max_per_frame: self
+                    .tile_max_per_frame
+                    .unwrap_or(LONG_DISTANCE_MAX_PER_FRAME),
+                trigger: self.tile_trigger,
+            };
+        }
         EffectiveTiling {
             long_distance_in_effect: false,
-            long_distance_inactive_reason: None,
+            long_distance_inactive_reason: inactive_reason,
             discovery_enabled: self.tile_enabled == Some(true)
                 && !self.tile_discovery_cells.is_empty(),
-            crowd_cascade_enabled: self.tile_enabled == Some(true) && self.tile_trigger.is_some(),
+            crowd_cascade_enabled,
             grid: self.tile_grid.unwrap_or(TileGridConfig::G2x2),
             supervisor_width: self.supervisor_width,
             discovery_cells: self.tile_discovery_cells.clone(),
