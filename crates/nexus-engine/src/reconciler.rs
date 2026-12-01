@@ -285,6 +285,8 @@ fn changed_behavior_field(started: &CameraBehavior, want: &CameraBehavior) -> Op
         tile_grid,
         tile_discovery_cells,
         tile_discovery_revisit_secs,
+        // SPEC-093: resolved into tiling once at spawn, like the fields above.
+        long_distance_mode,
         // Excluded — see the doc comment above. Named, not `..`, so a new
         // field cannot join them by accident.
         supervisor_width: _,
@@ -333,6 +335,8 @@ fn changed_behavior_field(started: &CameraBehavior, want: &CameraBehavior) -> Op
         Some("tile_discovery_cells")
     } else if *tile_discovery_revisit_secs != started.tile_discovery_revisit_secs {
         Some("tile_discovery_revisit_secs")
+    } else if *long_distance_mode != started.long_distance_mode {
+        Some("long_distance_mode")
     } else {
         None
     }
@@ -5276,6 +5280,7 @@ mod tests {
             ("tile_discovery_revisit_secs", |b| {
                 b.tile_discovery_revisit_secs = Some(8)
             }),
+            ("long_distance_mode", |b| b.long_distance_mode = true),
         ];
 
         for (field, mutate) in mutations {

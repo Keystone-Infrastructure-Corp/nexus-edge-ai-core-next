@@ -338,6 +338,12 @@ pub struct CameraBehavior {
     /// too small for the cells they are re-run less often than every frame.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tile_discovery_revisit_secs: Option<u32>,
+    /// SPEC-093 — one switch for far-area discovery crops, resolved with
+    /// the camera's effective detector.
+    /// Never serialized when false, so a camera that never set it keeps
+    /// its old shape.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub long_distance_mode: bool,
     /// SPEC-089 — how recording activity is decided. `None` (default) is
     /// legacy and is never serialized, so an old core sees no new key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -502,7 +508,15 @@ impl CameraConfig {
     /// zone needs the policy, so a save never silently falls back to legacy.
     /// A parking zone filters nothing, so a minimum-area override on it is
     /// refused rather than silently ignored.
+    ///
+    /// SPEC-093: a `tile_discovery_cells` index above 8 is refused; cells are
+    /// row-major indices of at most a 3×3 grid.
     pub fn validate_finite(&self) -> Result<(), String> {
+        if let Some(cell) = self.behavior.tile_discovery_cells.iter().find(|c| **c > 8) {
+            return Err(format!(
+                "tile_discovery_cells index {cell} is above 8 (a 3×3 grid has cells 0..=8)"
+            ));
+        }
         let parking_zone = self.zones.iter().any(|z| z.kind == ZoneKind::Parking);
         match &self.behavior.parking_policy_v2 {
             None if parking_zone => {
