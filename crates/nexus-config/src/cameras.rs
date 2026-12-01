@@ -387,6 +387,54 @@ pub enum TileGridConfig {
     G3x3,
 }
 
+/// SPEC-093 — the tiling a camera runs, from [`CameraBehavior::effective_tiling`].
+/// Every consumer reads this instead of the raw tiling fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveTiling {
+    /// `long_distance_mode` is stored on and the detector allows it.
+    pub long_distance_in_effect: bool,
+    /// Why a stored-on `long_distance_mode` is not in effect; `None` when it
+    /// is stored off or in effect.
+    pub long_distance_inactive_reason: Option<&'static str>,
+    /// Discovery cells are scheduled: by the mode, or by `tile_enabled`
+    /// with cells set.
+    pub discovery_enabled: bool,
+    /// The crowded-scene cascade: `tile_enabled` true and a `tile_trigger`
+    /// set, whatever the mode. The trigger is still checked above 0 per frame.
+    pub crowd_cascade_enabled: bool,
+    pub grid: TileGridConfig,
+    /// `behavior.supervisor_width` as the supervisor should read it: `None`
+    /// derives it from the detector width, which still raises a lower value.
+    pub supervisor_width: Option<u32>,
+    /// Cells outside `grid` are still dropped by the scheduler.
+    pub discovery_cells: Vec<u32>,
+    pub discovery_revisit_secs: u32,
+    pub max_per_frame: u32,
+    pub trigger: Option<u32>,
+}
+
+impl CameraBehavior {
+    /// SPEC-093 — the one resolver of this camera's tiling, given its
+    /// effective detector input width and model kind (camera override, else
+    /// core default), which this block does not hold. Never changes `self`.
+    pub fn effective_tiling(&self, detector_width: u32, effective_kind: &str) -> EffectiveTiling {
+        let _ = (detector_width, effective_kind);
+        EffectiveTiling {
+            long_distance_in_effect: false,
+            long_distance_inactive_reason: None,
+            discovery_enabled: self.tile_enabled == Some(true)
+                && !self.tile_discovery_cells.is_empty(),
+            crowd_cascade_enabled: self.tile_enabled == Some(true) && self.tile_trigger.is_some(),
+            grid: self.tile_grid.unwrap_or(TileGridConfig::G2x2),
+            supervisor_width: self.supervisor_width,
+            discovery_cells: self.tile_discovery_cells.clone(),
+            discovery_revisit_secs: self.tile_discovery_revisit_secs.unwrap_or(5),
+            max_per_frame: self.tile_max_per_frame.unwrap_or(3),
+            trigger: self.tile_trigger,
+        }
+    }
+}
+
 /// SPEC-089 per-camera recording activity mode.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
