@@ -1131,8 +1131,8 @@ fn long_distance_mode_false_is_omitted_and_old_fields_keep_their_shape() {
 }
 
 /// SPEC-093: discovery cells are 3×3 row-major indices, so 9 or more is
-/// refused by the validation every camera write shares (config load, admin
-/// API, fleet apply). 0..=8 is accepted.
+/// refused by camera validation, which config load and admin camera writes
+/// run. 0..=8 is accepted.
 #[test]
 fn tile_discovery_cell_above_8_is_refused() {
     let cam = |cells: &str| -> CameraConfig {
@@ -1309,6 +1309,34 @@ fn long_distance_leaves_the_crowd_cascade_to_tile_enabled_and_trigger() {
     }
 }
 
+/// SPEC-093: `tile_enabled` true with no trigger runs no crowd cascade,
+/// whether the mode is in effect or stored on but inactive.
+#[test]
+fn long_distance_tile_enabled_without_a_trigger_runs_no_crowd_cascade() {
+    let b = CameraBehavior {
+        long_distance_mode: true,
+        tile_enabled: Some(true),
+        tile_trigger: None,
+        ..CameraBehavior::default()
+    };
+    for (width, kind, in_effect) in [
+        (512, "yolo", true),
+        (1536, "yolo", false),
+        (512, "ensemble", false),
+    ] {
+        let t = b.effective_tiling(width, kind);
+        assert_eq!(
+            (
+                t.long_distance_in_effect,
+                t.crowd_cascade_enabled,
+                t.trigger
+            ),
+            (in_effect, false, None),
+            "{width} {kind}"
+        );
+    }
+}
+
 /// SPEC-093: an ensemble kind or a detector already 1536 or wider resolves a
 /// stored-on mode, and its discovery crops, off, with a reason (ensemble
 /// first when both apply). The crowd cascade and every saved tiling field
@@ -1392,8 +1420,8 @@ fn long_distance_inactive_leaves_the_crowd_cascade_to_tile_enabled_and_trigger()
     }
 }
 
-/// SPEC-093: a Fleet change to an ensemble kind is never refused because a
-/// camera stores the mode on; `tile_enabled` true on ensemble still is.
+/// SPEC-093: `Config::validate` with an ensemble kind never refuses a camera
+/// that stores the mode on; `tile_enabled` true on ensemble still is.
 #[test]
 fn long_distance_on_with_an_ensemble_kind_still_validates() {
     let mut cfg = Config::default();
