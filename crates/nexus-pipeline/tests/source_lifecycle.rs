@@ -146,6 +146,7 @@ async fn spawn(
         zones: vec![],
     };
     store.upsert_camera(&cam).await.expect("seed cameras row");
+    let tiling = cam.behavior.effective_tiling(512, "yolo");
     spawn_camera(
         cam,
         Arc::new(NoDetections),
@@ -164,6 +165,7 @@ async fn spawn(
         nexus_pipeline::StaticAnchorClearRegistry::new(),
         512,
         288,
+        tiling,
         Arc::new(nexus_pipeline::NoopSightingHook),
         nexus_pipeline::supervisor::SightingSchedulerConfig::default(),
         Vec::new(),

@@ -232,6 +232,7 @@ async fn the_supervisor_ages_a_track_in_capture_time_when_inference_slows() {
         dir.path().join("clips"),
     ));
 
+    let tiling = cam.behavior.effective_tiling(512, "yolo");
     let handle = spawn_camera(
         cam,
         Arc::new(SlowingDetector {
@@ -252,6 +253,7 @@ async fn the_supervisor_ages_a_track_in_capture_time_when_inference_slows() {
         nexus_pipeline::StaticAnchorClearRegistry::new(),
         640,
         480,
+        tiling,
         Arc::new(nexus_pipeline::NoopSightingHook),
         nexus_pipeline::supervisor::SightingSchedulerConfig::default(),
         Vec::new(),

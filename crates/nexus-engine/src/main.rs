@@ -887,6 +887,8 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
         &clips_dir,
         &cameras,
         default_detector_width,
+        // The active router's, as `ReconcilerArgs` resolves it (SPEC-093).
+        router.default_kind(),
         cfg.runtime.clips.pre_roll_secs,
         cfg.runtime.decode.mode,
         bus.clone(),
@@ -2532,6 +2534,7 @@ async fn build_recorder(
     clips_dir: &std::path::Path,
     cameras: &[CameraConfig],
     default_detector_width: u32,
+    default_detector_kind: &str,
     pre_roll_secs: u32,
     decode_mode: nexus_config::DecodeMode,
     bus: Arc<dyn nexus_bus::Bus>,
@@ -2565,6 +2568,7 @@ async fn build_recorder(
                 clips_dir,
                 cameras,
                 default_detector_width,
+                default_detector_kind,
                 pre_roll_secs,
                 decode_mode,
                 bus,
@@ -2614,6 +2618,7 @@ async fn build_gst_recorder(
     clips_dir: &std::path::Path,
     cameras: &[CameraConfig],
     default_detector_width: u32,
+    default_detector_kind: &str,
     pre_roll_secs: u32,
     decode_mode: nexus_config::DecodeMode,
     bus: Arc<dyn nexus_bus::Bus>,
@@ -2658,7 +2663,11 @@ async fn build_gst_recorder(
         // allows a larger native-16:9 ladder rung via
         // `behavior.supervisor_width`. The boot entry records the built
         // tap's frame, and the supervisor is spawned at the entry's.
-        let (rgb_w, rgb_h) = crate::reconciler::supervisor_dims_for(cam, default_detector_width);
+        let (rgb_w, rgb_h) = crate::reconciler::supervisor_dims_for(
+            cam,
+            default_detector_width,
+            default_detector_kind,
+        );
         // Autodetect codec for cameras stored with `codec=None`
         // (operator picked "auto", or row predates the column).
         // Mirrors what `create_camera` does at create-time; needed
@@ -2770,6 +2779,7 @@ async fn build_gst_recorder(
     clips_dir: &std::path::Path,
     cameras: &[CameraConfig],
     _default_detector_width: u32,
+    _default_detector_kind: &str,
     _pre_roll_secs: u32,
     _decode_mode: nexus_config::DecodeMode,
     bus: Arc<dyn nexus_bus::Bus>,

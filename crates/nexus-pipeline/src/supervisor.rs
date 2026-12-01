@@ -11,7 +11,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nexus_bus::{topic, Bus, BusExt};
-use nexus_config::{AnnotatorConfig, CameraConfig, ClipsConfig, StaticObjectConfig};
+use nexus_config::{
+    AnnotatorConfig, CameraConfig, ClipsConfig, EffectiveTiling, StaticObjectConfig,
+};
 use nexus_inference::{label_matches_any_prompt, Detector};
 use nexus_rules::RuleEvaluator;
 use nexus_store::Store;
@@ -264,6 +266,11 @@ impl Drop for AbortOnDrop {
 /// `RtspSource` when the recorder does NOT provide a shared frame
 /// source; with the shared source, the recorder owns the same
 /// dims via [`crate::recorder::ClipRecorder::add_camera_ingester`].
+///
+/// `tiling` is the camera's tiling resolved by the engine with
+/// [`nexus_config::CameraBehavior::effective_tiling`] against the same
+/// detector the dims came from; the supervisor never reads the raw
+/// tiling fields of `cfg.behavior`.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_camera(
     cfg: CameraConfig,
@@ -283,6 +290,7 @@ pub fn spawn_camera(
     static_clear: Arc<StaticAnchorClearRegistry>,
     supervisor_w: u32,
     supervisor_h: u32,
+    tiling: EffectiveTiling,
     sighting_hook: Arc<dyn SightingHook>,
     sighting_cfg: SightingSchedulerConfig,
     sighting_seed: Vec<EntityLocalSeed>,
@@ -356,6 +364,7 @@ pub fn spawn_camera(
         static_clear,
         supervisor_w,
         supervisor_h,
+        tiling,
         sighting_hook,
         sighting_cfg,
         sighting_seed,
@@ -439,6 +448,7 @@ async fn run_camera(
     static_clear: Arc<StaticAnchorClearRegistry>,
     supervisor_w: u32,
     supervisor_h: u32,
+    tiling: EffectiveTiling,
     sighting_hook: Arc<dyn SightingHook>,
     sighting_cfg: SightingSchedulerConfig,
     sighting_seed: Vec<EntityLocalSeed>,
@@ -513,14 +523,12 @@ async fn run_camera(
             None,
         );
         let mut detector_downscaled = false;
-        let mut tile_discovery = (!cfg.behavior.tile_discovery_cells.is_empty()).then(|| {
+        let tile_grid: crate::tile::TileGridConfig = tiling.grid.into();
+        let mut tile_discovery = tiling.discovery_enabled.then(|| {
             crate::tile::DiscoveryScheduler::new(
-                &cfg.behavior.tile_discovery_cells,
-                cfg.behavior
-                    .tile_grid
-                    .map(Into::into)
-                    .unwrap_or(crate::tile::TileGridConfig::G2x2),
-                Duration::from_secs(cfg.behavior.tile_discovery_revisit_secs.unwrap_or(5).into()),
+                &tiling.discovery_cells,
+                tile_grid,
+                Duration::from_secs(tiling.discovery_revisit_secs.into()),
             )
         });
         // M_PERF_CROWD Phase E2 — adaptive *supervisor frame*
@@ -876,9 +884,9 @@ async fn run_camera(
                 }
 
                 // M_TILE_REINFER (G1) — Phase B2 cascade: when this
-                // camera opted in via behavior.tile_enabled = Some(true)
-                // AND the stage-1 detection count crossed
-                // behavior.tile_trigger AND we're not on a skipped
+                // camera's resolved crowd cascade is on (tile_enabled =
+                // Some(true) with a tile_trigger) AND the stage-1
+                // detection count crossed the trigger AND we're not on a skipped
                 // frame (E1 invariant: G1 disabled when E1 skip fires
                 // same tick), re-run the SAME active_detector on a small
                 // set of cropped sub-regions chosen by stage-1 density.
@@ -892,25 +900,22 @@ async fn run_camera(
                 // set is de-duplicated by `tile::merge_stage2`.
                 // See docs/edge-core/M_TILE_REINFER.md.
                 //
-                // Discovery cells (`behavior.tile_discovery_cells`) are
-                // planned first and need no stage-1 detection or trigger.
-                let detections = if !skip_detector && cfg.behavior.tile_enabled == Some(true) {
-                    let density = cfg.behavior.tile_trigger.is_some_and(|t| {
-                        let trigger = t as usize;
-                        trigger > 0 && detections.len() >= trigger
-                    });
-                    let grid: crate::tile::TileGridConfig = cfg
-                        .behavior
-                        .tile_grid
-                        .map(Into::into)
-                        .unwrap_or(crate::tile::TileGridConfig::G2x2);
-                    let max_tiles = cfg.behavior.tile_max_per_frame.unwrap_or(3);
+                // Discovery cells (resolved, so long-distance mode included)
+                // are planned first and need no stage-1 detection or trigger.
+                let detections = if !skip_detector
+                    && (tiling.discovery_enabled || tiling.crowd_cascade_enabled)
+                {
+                    let density = tiling.crowd_cascade_enabled
+                        && tiling.trigger.is_some_and(|t| {
+                            let trigger = t as usize;
+                            trigger > 0 && detections.len() >= trigger
+                        });
                     let tiles = crate::tile::plan_tiles(
                         if density { &detections } else { &[] },
                         frame.width,
                         frame.height,
-                        grid,
-                        max_tiles,
+                        tile_grid,
+                        tiling.max_per_frame,
                         tile_discovery.as_mut(),
                         frame.captured_mono,
                     );

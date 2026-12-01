@@ -1125,6 +1125,7 @@ mod supervisor_shadow {
             ..Default::default()
         };
         let stats = Arc::new(FrameStatsRegistry::new());
+        let tiling = cam.behavior.effective_tiling(512, "yolo");
         let handle = spawn_camera(
             cam,
             detector.clone(),
@@ -1147,6 +1148,7 @@ mod supervisor_shadow {
             nexus_pipeline::StaticAnchorClearRegistry::new(),
             W,
             H,
+            tiling,
             Arc::new(nexus_pipeline::NoopSightingHook),
             SightingSchedulerConfig::default(),
             Vec::new(),

@@ -345,6 +345,7 @@ async fn rig(setup: Setup) -> Rig {
         ..Default::default()
     };
     let stats = Arc::new(FrameStatsRegistry::new());
+    let tiling = cam.behavior.effective_tiling(512, "yolo");
     let handle = spawn_camera(
         cam,
         detector.clone(),
@@ -363,6 +364,7 @@ async fn rig(setup: Setup) -> Rig {
         nexus_pipeline::StaticAnchorClearRegistry::new(),
         W,
         H,
+        tiling,
         Arc::new(nexus_pipeline::NoopSightingHook),
         SightingSchedulerConfig::default(),
         Vec::new(),

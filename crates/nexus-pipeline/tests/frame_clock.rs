@@ -407,6 +407,7 @@ async fn run(s: Scenario) -> Outcome {
         backend: s.tracker,
         ..Default::default()
     };
+    let tiling = cam.behavior.effective_tiling(512, "yolo");
     let handle = spawn_camera(
         cam,
         high.clone(),
@@ -425,6 +426,7 @@ async fn run(s: Scenario) -> Outcome {
         nexus_pipeline::StaticAnchorClearRegistry::new(),
         W,
         H,
+        tiling,
         Arc::new(nexus_pipeline::NoopSightingHook),
         SightingSchedulerConfig::default(),
         Vec::new(),

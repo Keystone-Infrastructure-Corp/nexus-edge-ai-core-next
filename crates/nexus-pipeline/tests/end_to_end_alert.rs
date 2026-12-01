@@ -138,6 +138,7 @@ async fn cel_rule_emits_alert_for_virtual_person() {
         .upsert_camera(&cam)
         .await
         .expect("seed cameras row for the virtual camera");
+    let tiling = cam.behavior.effective_tiling(512, "yolo");
     let handle = spawn_camera(
         cam,
         detector,
@@ -156,6 +157,7 @@ async fn cel_rule_emits_alert_for_virtual_person() {
         nexus_pipeline::StaticAnchorClearRegistry::new(),
         960,
         540,
+        tiling,
         std::sync::Arc::new(nexus_pipeline::NoopSightingHook),
         nexus_pipeline::supervisor::SightingSchedulerConfig::default(),
         Vec::new(),

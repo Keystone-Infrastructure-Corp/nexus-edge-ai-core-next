@@ -1558,6 +1558,7 @@ async fn run_reprobe(
     const MAX_INFLIGHT: usize = 8;
     const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
     let default_detector_width = s.current_inference_model.input_width;
+    let default_kind = s.current_inference_model.kind.as_str();
     let out = futures::stream::iter(cameras.into_iter().map(|cam| async move {
         let probed = match (
             &cam.onvif.endpoint,
@@ -1572,7 +1573,11 @@ async fn run_reprobe(
             .unwrap_or_else(|_| Err("timed out".to_string())),
             _ => Err("no ONVIF endpoint or credentials configured for this camera".to_string()),
         };
-        let sup = crate::camera_reprobe::supervisor_pixels_for(&cam, default_detector_width);
+        let sup = crate::camera_reprobe::supervisor_pixels_for(
+            &cam,
+            default_detector_width,
+            default_kind,
+        );
         crate::camera_reprobe::propose_for_camera(&cam, probed, sup, |u| {
             crate::diag_export::redact_url_credentials(u)
         })
@@ -7018,6 +7023,46 @@ mod tests {
             "the smallest profile covering a 1024x576 frame: {v}"
         );
         assert_eq!(v[0].get("below_detector_input"), None, "{v}");
+    }
+
+    /// SPEC-093 — the reprobe resolves a camera's long-distance mode with the
+    /// engine's active model kind: under an `ensemble` default a stored-on
+    /// mode is not in effect, so the camera still ranks against its 1024 px
+    /// detector frame rather than the mode's 1536 px one.
+    #[tokio::test]
+    async fn reprobe_resolves_long_distance_mode_with_the_active_model_kind() {
+        use axum::body::to_bytes;
+        let onvif = serve_onvif_media_stub().await;
+        let model = nexus_config::ModelConfig {
+            kind: "ensemble".into(),
+            ..wide_default_model()
+        };
+        let (app, store, _dir, _reg, _bus) = build_test_router_with_model(None, model).await;
+        seed_onvif_camera(
+            &store,
+            1,
+            Some(&format!("http://{onvif}/onvif/device_service")),
+        )
+        .await;
+        let mut cam = store.list_cameras().await.unwrap().remove(0);
+        cam.behavior.long_distance_mode = true;
+        store.upsert_camera(&cam).await.unwrap();
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/admin/cameras/reprobe")
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(loopback_peer()));
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let v: serde_json::Value =
+            serde_json::from_slice(&to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap();
+        let proposed = v[0]["proposed"].as_str().unwrap_or_default();
+        assert!(
+            proposed.ends_with("/third"),
+            "the smallest profile covering a 1024x576 frame: {v}"
+        );
     }
 
     /// An operator may not touch the imaging surface — that's
@@ -12899,6 +12944,7 @@ mod tests {
             &dir.path().join("clips"),
             &cfg.cameras,
             cfg.inference.model.input_width,
+            &cfg.inference.model.kind,
             cfg.runtime.clips.pre_roll_secs,
             cfg.runtime.decode.mode,
             Arc::new(nexus_bus::BroadcastBus::new(64)),
