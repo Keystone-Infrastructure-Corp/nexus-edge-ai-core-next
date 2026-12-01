@@ -146,12 +146,12 @@ pub(crate) struct EntryKey {
     /// router wraps the shared detector with it at spawn, so only a
     /// respawn applies an edit.
     score_threshold: Option<u32>,
-    /// SPEC-093 — the `(kind, input width)` of the layer the router really
-    /// runs the camera on ([`InferenceRouter::main_model`]): a never-built
-    /// override runs on the default. A fixed long-distance frame no longer
-    /// moves `supervisor_dims` when it changes. Compared only while the mode
-    /// is stored on ([`EntryKey::detector_changed`]).
-    detector: (String, u32),
+    /// SPEC-093 — the `(kind, input width, input height)` of the layer the
+    /// router really runs the camera on ([`InferenceRouter::main_model`]): a
+    /// never-built override runs on the default. A fixed long-distance frame
+    /// no longer moves `supervisor_dims` when it changes. Compared only while
+    /// the mode is stored on ([`EntryKey::detector_changed`]).
+    detector: (String, u32, u32),
     /// SPEC-093 — the tiling the supervisor runs, resolved at spawn from
     /// `behavior` and `detector`. Compared, but for `supervisor_width`
     /// (which `supervisor_dims` covers). With the mode stored on it is the
@@ -220,7 +220,7 @@ impl EntryKey {
 
     /// What an entry for `cam` holds when nothing has changed.
     fn wanted(args: &ReconcilerArgs, cam: &CameraConfig) -> Self {
-        let (kind, width) = args.router.main_model(cam);
+        let (kind, width, height) = args.router.main_model(cam);
         Self {
             url: cam.ingest.url.to_string(),
             supervisor_dims: supervisor_dims_for(cam, &args.router, args.default_detector_width),
@@ -232,7 +232,7 @@ impl EntryKey {
                 .as_ref()
                 .map(|m| m.score_threshold.to_bits()),
             tiling: cam.behavior.effective_tiling(width, &kind),
-            detector: (kind, width),
+            detector: (kind, width, height),
             behavior: cam.behavior.clone(),
             zones: cam.zones.clone(),
         }
@@ -465,7 +465,7 @@ pub(crate) fn supervisor_dims_for(
     router: &InferenceRouter,
     default_detector_width: u32,
 ) -> (u32, u32) {
-    let (kind, width) = router.main_model(cam);
+    let (kind, width, _) = router.main_model(cam);
     let requested = cam.detector.model_override.as_ref().map(|m| m.input_width);
     supervisor_dims_from(
         if cam.behavior.long_distance_mode {
@@ -2886,7 +2886,7 @@ mod tests {
             args.router = router;
             let want = EntryKey::wanted(&args, &cam);
             if let Some((kind, width)) = detector {
-                if want.detector != (kind.to_owned(), width) {
+                if (want.detector.0.as_str(), want.detector.1) != (kind, width) {
                     wrong.push(format!(
                         "{what}: detector {:?}, want ({kind}, {width})",
                         want.detector
@@ -2982,6 +2982,72 @@ mod tests {
                 reconciler_args(recorder.clone(), dir.path(), &[before, cam_with_id(8)]).await;
             if built {
                 args.router = mock_router_for(&[edited.clone(), cam_with_id(8)]);
+            }
+            reconcile(&args).await.expect("initial pass");
+            let entry = |id: CameraId| args.handles.lock().get(&id).cloned().expect("running");
+            let (seven, eight) = (entry(7), entry(8));
+            args.store.upsert_camera(&edited).await.expect("edit");
+            reconcile(&args).await.expect("pass after the edit");
+            let now = entry(7);
+            let restarted = !Arc::ptr_eq(&now.task, &seven.task);
+            let neighbour_alone = Arc::ptr_eq(&entry(8).task, &eight.task);
+            reconcile(&args).await.expect("a later pass");
+            let settled =
+                Arc::ptr_eq(&entry(7).task, &now.task) && Arc::ptr_eq(&entry(8).task, &eight.task);
+            abort_all(&args.handles);
+            if (restarted, neighbour_alone, settled) != (restarts, true, true) {
+                wrong.push(format!(
+                    "{what}: camera 7 restarted {restarted} (want {restarts}), \
+                     camera 8 left alone {neighbour_alone}, settled {settled}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// PR422 — the router keys a layer by kind, input width and input
+    /// height. With the mode stored on, the fixed long-distance frame and
+    /// tiling hide a height-only move between two built layers, so it must
+    /// still restart that camera alone. Stored off, the same edit restarts
+    /// nothing, as before SPEC-093. An edit to a height the router never
+    /// built runs on the default layer the camera already ran on, so it
+    /// restarts nothing either.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn long_distance_restarts_follow_a_height_only_layer_change() {
+        // what, mode stored on, height before, height after, after's layer
+        // built at boot, camera 7 restarts
+        let rows = [
+            ("on: both heights built", true, 320, 384, true, true),
+            ("off: both heights built", false, 320, 384, true, false),
+            ("on: an unbuilt height", true, 288, 384, false, false),
+        ];
+        let mut wrong = Vec::new();
+        for (what, mode, before_h, after_h, built, restarts) in rows {
+            // Same kind, width and score threshold on both sides: only the
+            // input height moves.
+            let mut before = cam(None);
+            before.behavior.long_distance_mode = mode;
+            ld_detector(&mut before, "mock", 512);
+            if let Some(m) = before.detector.model_override.as_mut() {
+                m.input_height = before_h;
+            }
+            let mut edited = before.clone();
+            if let Some(m) = edited.detector.model_override.as_mut() {
+                m.input_height = after_h;
+            }
+            let dir = tempfile::tempdir().expect("tempdir");
+            let recorder = ScriptedRecorder::new(&[
+                (7, SourceScript::NeverEnds),
+                (8, SourceScript::NeverEnds),
+            ]);
+            let mut args = reconciler_args(
+                recorder.clone(),
+                dir.path(),
+                &[before.clone(), cam_with_id(8)],
+            )
+            .await;
+            if built {
+                args.router = mock_router_for(&[before, edited.clone(), cam_with_id(8)]);
             }
             reconcile(&args).await.expect("initial pass");
             let entry = |id: CameraId| args.handles.lock().get(&id).cloned().expect("running");
@@ -6209,7 +6275,7 @@ mod tests {
             codec: c.ingest.codec,
             analysis_url: None,
             score_threshold: None,
-            detector: ("mock".into(), 512),
+            detector: ("mock".into(), 512, 288),
             tiling: behavior.effective_tiling(512, "mock"),
             behavior: behavior.clone(),
             zones: vec![],

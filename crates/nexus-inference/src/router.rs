@@ -352,12 +352,12 @@ impl InferenceRouter {
             .unwrap_or_else(|| self.default_key.clone())
     }
 
-    /// The `(kind, input width)` of the layer [`Self::main_key`] picks: what
-    /// the camera's main detector really runs, a never-built override
-    /// included (that runs on the default).
-    pub fn main_model(&self, cam: &CameraConfig) -> (String, u32) {
+    /// The `(kind, input width, input height)` of the layer
+    /// [`Self::main_key`] picks: what the camera's main detector really runs,
+    /// a never-built override included (that runs on the default).
+    pub fn main_model(&self, cam: &CameraConfig) -> (String, u32, u32) {
         let key = self.main_key(cam);
-        (key.kind, key.input_w)
+        (key.kind, key.input_w, key.input_h)
     }
 
     /// The camera's E3 low-res layer, when it asked for one and it built.
@@ -657,26 +657,40 @@ mod tests {
 
     /// `main_model` names the layer `detector_for_camera` runs: a built
     /// override's, the default for a camera without one, and the default for
-    /// an override the router never built.
+    /// an override the router never built. Two built layers that differ only
+    /// in input height are told apart; an unbuilt height runs on the default.
     #[test]
     fn main_model_names_the_layer_the_camera_really_runs_on() {
         let cfg = cfg_with_kind("mock");
-        let mut built = cam(1, Some("classifier_ensemble"));
-        if let Some(m) = built.detector.model_override.as_mut() {
-            m.input_width = 1024;
-        }
-        let router = InferenceRouter::build(&cfg, std::slice::from_ref(&built)).unwrap();
-        let mut stray = cam(99, Some("never_seen"));
-        if let Some(m) = stray.detector.model_override.as_mut() {
-            m.input_width = 1536;
-        }
+        let sized = |id: i64, kind: &str, w: u32, h: u32| {
+            let mut c = cam(id, Some(kind));
+            if let Some(m) = c.detector.model_override.as_mut() {
+                (m.input_width, m.input_height) = (w, h);
+            }
+            c
+        };
+        let built = sized(1, "classifier_ensemble", 1024, 288);
+        let (tall, taller) = (sized(3, "mock", 512, 320), sized(4, "mock", 512, 384));
+        let router =
+            InferenceRouter::build(&cfg, &[built.clone(), tall.clone(), taller.clone()]).unwrap();
+        let stray = sized(99, "never_seen", 1536, 288);
+        let unbuilt_height = sized(5, "mock", 512, 448);
         assert_eq!(
             router.main_model(&built),
-            ("classifier_ensemble".to_owned(), 1024)
+            ("classifier_ensemble".to_owned(), 1024, 288)
         );
-        assert_eq!(router.main_model(&cam(2, None)), ("mock".to_owned(), 512));
-        assert_eq!(router.main_model(&stray), ("mock".to_owned(), 512));
+        assert_eq!(
+            router.main_model(&cam(2, None)),
+            ("mock".to_owned(), 512, 288)
+        );
+        assert_eq!(router.main_model(&stray), ("mock".to_owned(), 512, 288));
         assert_eq!(router.detector_for_camera(&stray).name(), "mock");
+        assert_eq!(router.main_model(&tall), ("mock".to_owned(), 512, 320));
+        assert_eq!(router.main_model(&taller), ("mock".to_owned(), 512, 384));
+        assert_eq!(
+            router.main_model(&unbuilt_height),
+            ("mock".to_owned(), 512, 288)
+        );
     }
 
     #[test]

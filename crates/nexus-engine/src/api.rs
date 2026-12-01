@@ -3282,7 +3282,7 @@ fn long_distance_view(
             reason: Some("Camera configuration could not be read."),
         };
     };
-    let (kind, width) = router.main_model(cam);
+    let (kind, width, _) = router.main_model(cam);
     let tiling = cam.behavior.effective_tiling(width, &kind);
     LongDistanceView {
         effective_detector_input_width: Some(width),
