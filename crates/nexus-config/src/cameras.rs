@@ -404,7 +404,7 @@ pub struct EffectiveTiling {
     /// is stored off or in effect.
     pub long_distance_inactive_reason: Option<&'static str>,
     /// Discovery cells are scheduled: by the mode, or by `tile_enabled`
-    /// with cells set.
+    /// with cells set while the mode is stored off.
     pub discovery_enabled: bool,
     /// The crowded-scene cascade: `tile_enabled` true and a `tile_trigger`
     /// set, whatever the mode. The trigger is still checked above 0 per frame.
@@ -460,7 +460,9 @@ impl CameraBehavior {
         EffectiveTiling {
             long_distance_in_effect: false,
             long_distance_inactive_reason: inactive_reason,
-            discovery_enabled: self.tile_enabled == Some(true)
+            // A stored-on mode that is not in effect turns its discovery crops off too.
+            discovery_enabled: inactive_reason.is_none()
+                && self.tile_enabled == Some(true)
                 && !self.tile_discovery_cells.is_empty(),
             crowd_cascade_enabled,
             grid: self.tile_grid.unwrap_or(TileGridConfig::G2x2),
