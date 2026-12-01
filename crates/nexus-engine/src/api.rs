@@ -3245,6 +3245,51 @@ struct CameraFrameStatsView {
     /// reader never takes as legacy.
     #[serde(skip_serializing_if = "Option::is_none")]
     recording_activity: Option<RecordingActivityView>,
+    /// SPEC-093 — always present: its presence tells a reader this build
+    /// honours `long_distance_mode`.
+    long_distance: LongDistanceView,
+}
+
+/// SPEC-093 — a camera's long-distance detector as its stats report it. The
+/// inherited pair is always the core's active model, even under an override.
+/// With no readable camera config the effective values and `in_effect` are
+/// `null` and `reason` says so; unknown never reads as off.
+#[derive(serde::Serialize)]
+struct LongDistanceView {
+    effective_detector_input_width: Option<u32>,
+    effective_model_kind: Option<String>,
+    inherited_detector_input_width: u32,
+    inherited_model_kind: String,
+    in_effect: Option<bool>,
+    reason: Option<&'static str>,
+}
+
+/// SPEC-093 — `cam`'s [`LongDistanceView`] against the core's active model,
+/// resolved as the pipeline resolves it; `None` when its config was not read.
+fn long_distance_view(
+    core: &nexus_config::ModelConfig,
+    cam: Option<&CameraConfig>,
+) -> LongDistanceView {
+    let Some(cam) = cam else {
+        return LongDistanceView {
+            effective_detector_input_width: None,
+            effective_model_kind: None,
+            inherited_detector_input_width: core.input_width,
+            inherited_model_kind: core.kind.clone(),
+            in_effect: None,
+            reason: Some("Camera configuration could not be read."),
+        };
+    };
+    let (kind, width) = crate::reconciler::effective_detector(cam, &core.kind, core.input_width);
+    let tiling = cam.behavior.effective_tiling(width, kind);
+    LongDistanceView {
+        effective_detector_input_width: Some(width),
+        effective_model_kind: Some(kind.to_owned()),
+        inherited_detector_input_width: core.input_width,
+        inherited_model_kind: core.kind.clone(),
+        in_effect: Some(tiling.long_distance_in_effect),
+        reason: tiling.long_distance_inactive_reason,
+    }
 }
 
 /// SPEC-089 — the supervisor's runtime snapshot plus what only the recorder knows.
@@ -3323,22 +3368,31 @@ const ZONES_READ_ERROR: ZonesReceipt = ZonesReceipt::ReadError {
     error_code: (),
 };
 
-/// A camera's (`zones_runtime`, `parking_runtime`).
-type Receipts = (ZonesReceipt, ZonesReceipt);
+/// A camera's (`zones_runtime`, `parking_runtime`, `long_distance`), all from
+/// one read of its saved row.
+type SavedRow = (ZonesReceipt, ZonesReceipt, LongDistanceView);
 
-const RECEIPTS_READ_ERROR: Receipts = (ZONES_READ_ERROR, ZONES_READ_ERROR);
+/// The [`SavedRow`] of a camera whose saved row could not be read.
+fn saved_row_read_error(s: &ApiState) -> SavedRow {
+    (
+        ZONES_READ_ERROR,
+        ZONES_READ_ERROR,
+        long_distance_view(&s.current_inference_model, None),
+    )
+}
 
 /// SPEC-088 — each saved camera's zone application status, its desired
 /// revision hashed from the zones in the store now and its enabled flag read
 /// with them, so a read straight after a save already reports the saved
 /// zones, never the running ones as applied. SPEC-077 — beside it, the same
-/// for its parking tuple, read from the same row. `None` when the saved
+/// for its parking tuple, read from the same row. SPEC-093 — and its
+/// long-distance detector, from the same row. `None` when the saved
 /// cameras could not be read: then no camera's status is known, and each
-/// reads [`RECEIPTS_READ_ERROR`].
-async fn zones_runtime(
+/// reads [`saved_row_read_error`].
+async fn saved_rows(
     s: &ApiState,
     now: std::time::Instant,
-) -> Option<std::collections::HashMap<CameraId, Receipts>> {
+) -> Option<std::collections::HashMap<CameraId, SavedRow>> {
     let registry = s.frame_stats.zone_application();
     let parking = s.frame_stats.parking_application();
     // No save commits between this read and the requests it makes.
@@ -3357,12 +3411,20 @@ async fn zones_runtime(
         let parking = parking.snapshot(cam.id, &desired, cam.ingest.enabled, now);
         (
             cam.id,
-            (ZonesReceipt::Read(receipt), ZonesReceipt::Read(parking)),
+            (
+                ZonesReceipt::Read(receipt),
+                ZonesReceipt::Read(parking),
+                long_distance_view(&s.current_inference_model, Some(cam)),
+            ),
         )
     });
     Some(
         receipts
-            .chain(unreadable.into_iter().map(|id| (id, RECEIPTS_READ_ERROR)))
+            .chain(
+                unreadable
+                    .into_iter()
+                    .map(|id| (id, saved_row_read_error(s))),
+            )
             .collect(),
     )
 }
@@ -3377,9 +3439,10 @@ async fn get_camera_stats(
     Path(id): Path<CameraId>,
 ) -> Result<Json<CameraFrameStatsView>, ApiError> {
     let now = std::time::Instant::now();
-    let zones = zones_runtime(&s, now)
-        .await
-        .map_or(Some(RECEIPTS_READ_ERROR), |mut zones| zones.remove(&id));
+    let zones = saved_rows(&s, now).await.map_or_else(
+        || Some(saved_row_read_error(&s)),
+        |mut rows| rows.remove(&id),
+    );
     let snap = match (s.frame_stats.snapshot(id), &zones) {
         (Some(snap), _) => snap,
         (None, Some(_)) => nexus_pipeline::CameraFrameStats::default(),
@@ -3404,10 +3467,18 @@ fn build_camera_stats_view(
     id: CameraId,
     snap: &nexus_pipeline::CameraFrameStats,
     now: std::time::Instant,
-    receipts: Option<Receipts>,
+    row: Option<SavedRow>,
     recording_activity: Option<RecordingActivityView>,
 ) -> CameraFrameStatsView {
-    let (zones_runtime, parking_runtime) = receipts.unzip();
+    // No saved row: a camera with frames that is not saved.
+    let (zones_runtime, parking_runtime, long_distance) = match row {
+        Some((zones, parking, long_distance)) => (Some(zones), Some(parking), long_distance),
+        None => (
+            None,
+            None,
+            long_distance_view(&s.current_inference_model, None),
+        ),
+    };
     // Absent (camera has no RGB tap, or none of its frames have reached the
     // loop guard yet) reads as all-zero rather than 404 — the caller asked
     // for stats, and "no decode health recorded" is a zero, not an error.
@@ -3459,6 +3530,7 @@ fn build_camera_stats_view(
         zones_runtime,
         parking_runtime,
         recording_activity,
+        long_distance,
     }
 }
 
@@ -3470,7 +3542,7 @@ async fn get_all_camera_stats(
     State(s): State<ApiState>,
 ) -> Result<Json<Vec<CameraFrameStatsView>>, ApiError> {
     let now = std::time::Instant::now();
-    let mut zones = zones_runtime(&s, now).await;
+    let mut zones = saved_rows(&s, now).await;
     let mut stats = s.frame_stats.snapshot_all();
     for id in zones.iter().flat_map(|zones| zones.keys()) {
         stats.entry(*id).or_default();
@@ -3479,7 +3551,7 @@ async fn get_all_camera_stats(
     for (id, snap) in stats {
         let receipt = zones
             .as_mut()
-            .map_or(Some(RECEIPTS_READ_ERROR), |zones| zones.remove(&id));
+            .map_or_else(|| Some(saved_row_read_error(&s)), |rows| rows.remove(&id));
         let activity = recording_activity(&s, id, now).await;
         views.push(build_camera_stats_view(
             &s, id, &snap, now, receipt, activity,
@@ -10460,6 +10532,398 @@ mod tests {
                 "{key}: a row this build cannot read hid the failed read"
             );
         }
+    }
+
+    /// SPEC-093 — one camera's `long_distance` stats object from the single
+    /// read and from its batch row, on `prefix`'s routes (`/api/v1` or the
+    /// admin `/api/v1/admin`, with `token`). A missing row reads `null`.
+    async fn long_distance_stats(
+        app: &axum::Router,
+        prefix: &str,
+        token: Option<&str>,
+        id: nexus_types::CameraId,
+    ) -> (serde_json::Value, serde_json::Value) {
+        async fn get(app: &axum::Router, uri: String, token: Option<&str>) -> serde_json::Value {
+            let mut req = Request::builder().method(Method::GET).uri(&uri);
+            if let Some(token) = token {
+                req = req.header("authorization", format!("Bearer {token}"));
+            }
+            let mut req = req.body(Body::empty()).unwrap();
+            req.extensions_mut().insert(ConnectInfo(loopback_peer()));
+            let res = app.clone().oneshot(req).await.unwrap();
+            let status = res.status();
+            let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            let body = serde_json::from_slice(&bytes).unwrap_or_default();
+            assert_eq!(status, StatusCode::OK, "GET {uri}: {body}");
+            body
+        }
+        let one = get(app, format!("{prefix}/cameras/{id}/stats"), token).await;
+        let all = get(app, format!("{prefix}/cameras/stats"), token).await;
+        let row = all
+            .as_array()
+            .and_then(|rows| rows.iter().find(|r| r["camera_id"] == id))
+            .map_or(serde_json::Value::Null, |r| r["long_distance"].clone());
+        (one["long_distance"].clone(), row)
+    }
+
+    /// SPEC-093 — the six-key object, hand-written per case.
+    fn long_distance_json(
+        effective: Option<(u32, &str)>,
+        inherited: (u32, &str),
+        in_effect: Option<bool>,
+        reason: Option<&str>,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "effective_detector_input_width": effective.map(|e| e.0),
+            "effective_model_kind": effective.map(|e| e.1),
+            "inherited_detector_input_width": inherited.0,
+            "inherited_model_kind": inherited.1,
+            "in_effect": in_effect,
+            "reason": reason,
+        })
+    }
+
+    fn yolo_core(width: u32) -> nexus_config::ModelConfig {
+        nexus_config::ModelConfig {
+            input_width: width,
+            input_height: width * 9 / 16,
+            ..Default::default()
+        }
+    }
+
+    fn ensemble_core() -> nexus_config::ModelConfig {
+        nexus_config::ModelConfig {
+            kind: "ensemble".into(),
+            ..Default::default()
+        }
+    }
+
+    /// Replaces the saved camera's whole `model_override` with `json` in
+    /// its stored row, so absent override fields take the override's own
+    /// deserialization defaults.
+    async fn store_model_override(store: &Store, id: nexus_types::CameraId, json: &str) {
+        sqlx::query(
+            "UPDATE cameras SET config_json = json_set(config_json, '$.model_override', json(?)) \
+             WHERE id = ?",
+        )
+        .bind(json)
+        .bind(id)
+        .execute(store.pool())
+        .await
+        .expect("store the model override");
+    }
+
+    const LD_ENSEMBLE: &str = "the effective model kind is ensemble";
+    const LD_WIDE: &str = "the detector input width is already 1536 or more";
+    const LD_UNREAD: &str = "Camera configuration could not be read.";
+
+    /// SPEC-093 — every saved camera's stats carry `long_distance`, its
+    /// effective detector resolved as the pipeline resolves it (a whole
+    /// override with its own defaults, else the core's), the core's model
+    /// reported apart even under an override, and whether the stored mode is
+    /// in effect with the resolver's reason when not. Mode off still reports
+    /// the object. The single read and its batch row agree. Every case runs
+    /// on its own state and all are reported together.
+    #[tokio::test]
+    async fn long_distance_stats_report_each_saved_cameras_resolved_detector() {
+        struct Case {
+            name: &'static str,
+            core: nexus_config::ModelConfig,
+            mode: bool,
+            model_override: Option<&'static str>,
+            frames: bool,
+            want: serde_json::Value,
+        }
+        let yolo_1024 = r#"{"kind":"yolo","input_width":1024,"input_height":576}"#;
+        let cases = [
+            Case {
+                name: "mode off, inherits, with frames",
+                core: yolo_core(512),
+                mode: false,
+                model_override: None,
+                frames: true,
+                want: long_distance_json(Some((512, "yolo")), (512, "yolo"), Some(false), None),
+            },
+            Case {
+                name: "mode off, inherits, saved with no frame",
+                core: yolo_core(512),
+                mode: false,
+                model_override: None,
+                frames: false,
+                want: long_distance_json(Some((512, "yolo")), (512, "yolo"), Some(false), None),
+            },
+            Case {
+                name: "mode off under a restrictive override gives no reason",
+                core: yolo_core(512),
+                mode: false,
+                model_override: Some(r#"{"kind":"ensemble"}"#),
+                frames: false,
+                want: long_distance_json(Some((512, "ensemble")), (512, "yolo"), Some(false), None),
+            },
+            Case {
+                name: "mode on, eligible core, no override",
+                core: yolo_core(512),
+                mode: true,
+                model_override: None,
+                frames: true,
+                want: long_distance_json(Some((512, "yolo")), (512, "yolo"), Some(true), None),
+            },
+            Case {
+                name: "whole override with absent fields takes its own defaults",
+                core: yolo_core(1536),
+                mode: true,
+                model_override: Some(r#"{"kind":"yoloe"}"#),
+                frames: false,
+                want: long_distance_json(Some((512, "yoloe")), (1536, "yolo"), Some(true), None),
+            },
+            Case {
+                name: "eligible override over an ensemble core",
+                core: ensemble_core(),
+                mode: true,
+                model_override: Some(yolo_1024),
+                frames: false,
+                want: long_distance_json(Some((1024, "yolo")), (512, "ensemble"), Some(true), None),
+            },
+            Case {
+                name: "eligible override over a full-width core",
+                core: yolo_core(1536),
+                mode: true,
+                model_override: Some(yolo_1024),
+                frames: false,
+                want: long_distance_json(Some((1024, "yolo")), (1536, "yolo"), Some(true), None),
+            },
+            Case {
+                name: "ensemble override over an eligible core",
+                core: yolo_core(512),
+                mode: true,
+                model_override: Some(r#"{"kind":"ensemble"}"#),
+                frames: false,
+                want: long_distance_json(
+                    Some((512, "ensemble")),
+                    (512, "yolo"),
+                    Some(false),
+                    Some(LD_ENSEMBLE),
+                ),
+            },
+            Case {
+                name: "full-width override over an eligible core",
+                core: yolo_core(512),
+                mode: true,
+                model_override: Some(r#"{"kind":"yolo","input_width":1536,"input_height":864}"#),
+                frames: false,
+                want: long_distance_json(
+                    Some((1536, "yolo")),
+                    (512, "yolo"),
+                    Some(false),
+                    Some(LD_WIDE),
+                ),
+            },
+            Case {
+                name: "stored on, inherits an ensemble core",
+                core: ensemble_core(),
+                mode: true,
+                model_override: None,
+                frames: true,
+                want: long_distance_json(
+                    Some((512, "ensemble")),
+                    (512, "ensemble"),
+                    Some(false),
+                    Some(LD_ENSEMBLE),
+                ),
+            },
+            Case {
+                name: "stored on, inherits a full-width core",
+                core: yolo_core(1536),
+                mode: true,
+                model_override: None,
+                frames: false,
+                want: long_distance_json(
+                    Some((1536, "yolo")),
+                    (1536, "yolo"),
+                    Some(false),
+                    Some(LD_WIDE),
+                ),
+            },
+        ];
+        let mut failures = Vec::new();
+        for case in cases {
+            let (mut state, store, _dir, _reg, _bus) = build_test_state(None).await;
+            state.current_inference_model = Arc::new(case.core);
+            store_default_camera(&store, true).await;
+            let mut camera = store.list_cameras().await.expect("list cameras")[0].clone();
+            camera.behavior.long_distance_mode = case.mode;
+            store.upsert_camera(&camera).await.expect("save the camera");
+            if let Some(json) = case.model_override {
+                store_model_override(&store, camera.id, json).await;
+            }
+            if case.frames {
+                let epoch = state.frame_stats.begin_session(camera.id);
+                state
+                    .frame_stats
+                    .observe_frame(camera.id, epoch, chrono::Utc::now(), 512, 288);
+            }
+            let app = super::router(state);
+            let got = long_distance_stats(&app, "/api/v1", None, camera.id).await;
+            if got != (case.want.clone(), case.want.clone()) {
+                failures.push(format!(
+                    "{}: want {} in both reads, got single {} batch {}",
+                    case.name, case.want, got.0, got.1
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// SPEC-093 — removing a saved override hands the camera back to the
+    /// core's model in both directions, read through both admin routes.
+    #[tokio::test]
+    async fn long_distance_stats_follow_a_removed_override_back_to_the_core() {
+        const ADMIN_SECRET: &[u8] = b"long-distance-stats-secret";
+        let token = sign_admin_jwt(ADMIN_SECRET);
+        let cases = [
+            (
+                "eligible override removed over an ensemble core",
+                ensemble_core(),
+                r#"{"kind":"yolo","input_width":1024,"input_height":576}"#,
+                long_distance_json(Some((1024, "yolo")), (512, "ensemble"), Some(true), None),
+                long_distance_json(
+                    Some((512, "ensemble")),
+                    (512, "ensemble"),
+                    Some(false),
+                    Some(LD_ENSEMBLE),
+                ),
+            ),
+            (
+                "ensemble override removed over an eligible core",
+                yolo_core(512),
+                r#"{"kind":"ensemble"}"#,
+                long_distance_json(
+                    Some((512, "ensemble")),
+                    (512, "yolo"),
+                    Some(false),
+                    Some(LD_ENSEMBLE),
+                ),
+                long_distance_json(Some((512, "yolo")), (512, "yolo"), Some(true), None),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (name, core, model_override, with, without) in cases {
+            let (mut state, store, _dir, _reg, _bus) = build_test_state(Some(ADMIN_SECRET)).await;
+            state.current_inference_model = Arc::new(core);
+            store_default_camera(&store, true).await;
+            let mut camera = store.list_cameras().await.expect("list cameras")[0].clone();
+            camera.behavior.long_distance_mode = true;
+            store.upsert_camera(&camera).await.expect("save the camera");
+            store_model_override(&store, camera.id, model_override).await;
+            let app = super::router(state);
+            for (step, want) in [("with override", with), ("override removed", without)] {
+                if step == "override removed" {
+                    store_model_override(&store, camera.id, "null").await;
+                }
+                let got = long_distance_stats(&app, "/api/v1/admin", Some(&token), camera.id).await;
+                if got != (want.clone(), want.clone()) {
+                    failures.push(format!(
+                        "{name}, {step}: want {want} in both reads, got single {} batch {}",
+                        got.0, got.1
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// SPEC-093 — a stats row with no readable camera config still carries
+    /// the object, so it still signals support: the core's model known, the
+    /// camera-effective values and `in_effect` `null`, never guessed off.
+    /// That holds for a frame-only camera that is not saved, a saved row
+    /// this build cannot read, and every row while the store cannot list the
+    /// cameras, which the next read after the store recovers resolves again.
+    #[tokio::test]
+    async fn long_distance_stats_report_unknown_values_without_a_readable_config() {
+        let (mut state, store, _dir, _reg, _bus) = build_test_state(None).await;
+        state.current_inference_model = Arc::new(wide_default_model());
+        store_default_camera(&store, true).await;
+        let mut camera = store.list_cameras().await.expect("list cameras")[0].clone();
+        camera.behavior.long_distance_mode = true;
+        store.upsert_camera(&camera).await.expect("save the camera");
+        let (id, orphan, undecodable) = (camera.id, camera.id + 1, camera.id + 2);
+        let mut unreadable = camera.clone();
+        unreadable.id = undecodable;
+        store
+            .upsert_camera(&unreadable)
+            .await
+            .expect("save a camera");
+        sqlx::query(
+            "UPDATE cameras SET config_json = json_set(config_json, '$.codec', 'av1') WHERE id = ?",
+        )
+        .bind(undecodable)
+        .execute(store.pool())
+        .await
+        .expect("give it a codec this build cannot read");
+        for cam in [id, orphan] {
+            let epoch = state.frame_stats.begin_session(cam);
+            state
+                .frame_stats
+                .observe_frame(cam, epoch, chrono::Utc::now(), 512, 288);
+        }
+        let app = super::router(state);
+        let known = long_distance_json(Some((1024, "yolo")), (1024, "yolo"), Some(true), None);
+        let unknown = long_distance_json(None, (1024, "yolo"), None, Some(LD_UNREAD));
+
+        let mut failures = Vec::new();
+        let mut check =
+            |name: &str, got: (serde_json::Value, serde_json::Value), want: &serde_json::Value| {
+                if got != (want.clone(), want.clone()) {
+                    failures.push(format!(
+                        "{name}: want {want} in both reads, got single {} batch {}",
+                        got.0, got.1
+                    ));
+                }
+            };
+        check(
+            "saved with frames",
+            long_distance_stats(&app, "/api/v1", None, id).await,
+            &known,
+        );
+        check(
+            "frame-only orphan",
+            long_distance_stats(&app, "/api/v1", None, orphan).await,
+            &unknown,
+        );
+        check(
+            "undecodable saved row",
+            long_distance_stats(&app, "/api/v1", None, undecodable).await,
+            &unknown,
+        );
+
+        sqlx::query("ALTER TABLE cameras RENAME TO cameras_away")
+            .execute(store.pool())
+            .await
+            .expect("make the saved cameras unreadable");
+        check(
+            "store unreadable, camera with frames",
+            long_distance_stats(&app, "/api/v1", None, id).await,
+            &unknown,
+        );
+        // With the store unreadable the batch has frames only, so a frameless
+        // camera answers on the single read alone, as its zone receipt does.
+        let frameless = long_distance_stats(&app, "/api/v1", None, undecodable).await;
+        check(
+            "store unreadable, frameless camera (single read)",
+            (frameless.0.clone(), frameless.0),
+            &unknown,
+        );
+
+        sqlx::query("ALTER TABLE cameras_away RENAME TO cameras")
+            .execute(store.pool())
+            .await
+            .expect("make the saved cameras readable again");
+        check(
+            "store recovered",
+            long_distance_stats(&app, "/api/v1", None, id).await,
+            &known,
+        );
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     /// An admin JSON request from a loopback peer; its status.
