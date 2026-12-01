@@ -1310,39 +1310,86 @@ fn long_distance_leaves_the_crowd_cascade_to_tile_enabled_and_trigger() {
 }
 
 /// SPEC-093: an ensemble kind or a detector already 1536 or wider resolves a
-/// stored-on mode off, with a reason (ensemble first when both apply), and
-/// the camera keeps every legacy tiling field as saved.
-#[test]
-fn long_distance_resolves_off_on_ensemble_or_full_width_keeping_legacy() {
+/// stored-on mode, and its discovery crops, off, with a reason (ensemble
+/// first when both apply). The crowd cascade and every saved tiling field
+/// stay as stored.
+fn assert_stored_on_resolves_off(width: u32, kind: &str, reason_names: &str) {
     let b = CameraBehavior {
         long_distance_mode: true,
         ..legacy_tuned()
     };
-    for (width, kind, reason_names) in [
-        (512, "ensemble", "ensemble"),
-        (1536, "yolo", "1536"),
-        (2048, "yolo", "1536"),
-        (1536, "ensemble", "ensemble"),
+    let t = b.effective_tiling(width, kind);
+    let reason = t
+        .long_distance_inactive_reason
+        .unwrap_or_else(|| panic!("{width} {kind}: a reason is reported"));
+    assert!(reason.contains(reason_names), "{width} {kind}: {reason}");
+    assert_eq!(
+        t,
+        EffectiveTiling {
+            long_distance_inactive_reason: Some(reason),
+            discovery_enabled: false,
+            ..legacy_tuned_tiling()
+        },
+        "{width} {kind}"
+    );
+}
+
+#[test]
+fn long_distance_inactive_on_ensemble_512_turns_discovery_off() {
+    assert_stored_on_resolves_off(512, "ensemble", "ensemble");
+}
+
+#[test]
+fn long_distance_inactive_on_yolo_1536_turns_discovery_off() {
+    assert_stored_on_resolves_off(1536, "yolo", "1536");
+}
+
+#[test]
+fn long_distance_inactive_on_yolo_2048_turns_discovery_off() {
+    assert_stored_on_resolves_off(2048, "yolo", "1536");
+}
+
+#[test]
+fn long_distance_inactive_on_ensemble_1536_turns_discovery_off() {
+    assert_stored_on_resolves_off(1536, "ensemble", "ensemble");
+}
+
+/// SPEC-093: stored off, an ineligible detector reports no reason and keeps
+/// legacy discovery exactly as today.
+#[test]
+fn long_distance_stored_off_keeps_legacy_discovery_on_any_detector() {
+    for (width, kind) in [
+        (512, "ensemble"),
+        (1536, "yolo"),
+        (2048, "yolo"),
+        (1536, "ensemble"),
     ] {
-        let t = b.effective_tiling(width, kind);
-        let reason = t
-            .long_distance_inactive_reason
-            .unwrap_or_else(|| panic!("{width} {kind}: a reason is reported"));
-        assert!(reason.contains(reason_names), "{width} {kind}: {reason}");
         assert_eq!(
-            t,
-            EffectiveTiling {
-                long_distance_inactive_reason: Some(reason),
-                ..legacy_tuned_tiling()
-            },
+            legacy_tuned().effective_tiling(width, kind),
+            legacy_tuned_tiling(),
             "{width} {kind}"
         );
     }
-    // Stored off, an ineligible detector reports no reason.
-    assert_eq!(
-        legacy_tuned().effective_tiling(1536, "ensemble"),
-        legacy_tuned_tiling()
-    );
+}
+
+/// SPEC-093: a stored-on mode that is not in effect leaves the crowd cascade
+/// to `tile_enabled` and the trigger alone.
+#[test]
+fn long_distance_inactive_leaves_the_crowd_cascade_to_tile_enabled_and_trigger() {
+    for (tile_enabled, want_cascade) in [(None, false), (Some(false), false), (Some(true), true)] {
+        let b = CameraBehavior {
+            long_distance_mode: true,
+            tile_enabled,
+            tile_trigger: Some(5),
+            ..CameraBehavior::default()
+        };
+        let t = b.effective_tiling(1536, "yolo");
+        assert_eq!(
+            (t.discovery_enabled, t.crowd_cascade_enabled, t.trigger),
+            (false, want_cascade, Some(5)),
+            "tile_enabled = {tile_enabled:?}"
+        );
+    }
 }
 
 /// SPEC-093: a Fleet change to an ensemble kind is never refused because a
