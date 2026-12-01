@@ -2344,6 +2344,17 @@ mod tests {
     #[tokio::test]
     async fn long_distance_restart_key_sees_detector_transitions_a_fixed_frame_masks() {
         type Shape = fn(&mut CameraConfig);
+        // what, default kind, default width, before, after, frames, restarts
+        type Row = (
+            &'static str,
+            &'static str,
+            u32,
+            Shape,
+            Shape,
+            (u32, u32),
+            (u32, u32),
+            bool,
+        );
         let dir = tempfile::tempdir().expect("tempdir");
         let recorder = Arc::new(RecordingRecorder::default());
         let ensemble_router = {
@@ -2356,7 +2367,7 @@ mod tests {
             };
             Arc::new(InferenceRouter::build(&inference, &[]).expect("ensemble router"))
         };
-        let rows: Vec<(&str, &str, u32, Shape, Shape, (u32, u32), (u32, u32), bool)> = vec![
+        let rows: Vec<Row> = vec![
             (
                 "an override 512 -> 1536 under a saved 1536 supervisor_width",
                 "mock",
@@ -6332,7 +6343,7 @@ mod tests {
             // Cameras 9, 10 and 11 size the same at either default width.
             assert_eq!(
                 start.key == EntryKey::wanted(&args, cam),
-                matches!(cam.id, 9 | 10 | 11),
+                matches!(cam.id, 9..=11),
                 "camera {}: the guard must see a frame the widths split",
                 cam.id
             );
