@@ -1390,25 +1390,19 @@ pub(crate) fn spawn_supervisor(
     }
     let det_w = start.key.detector.1;
     let tiling = start.key.tiling.clone();
-    if tiling.long_distance_in_effect {
-        info!(
-            camera_id = cam.id,
-            long_distance_mode = true,
-            grid = ?tiling.grid,
-            supervisor_width = sup_w,
-            cells = ?tiling.discovery_cells,
-            revisit_secs = tiling.discovery_revisit_secs,
-            max_per_frame = tiling.max_per_frame,
-            "camera reconciler: long-distance mode in effect"
-        );
-    } else if let Some(reason) = tiling.long_distance_inactive_reason {
-        info!(
-            camera_id = cam.id,
-            long_distance_mode = true,
-            reason,
-            "camera reconciler: long-distance mode is stored on but not in effect"
-        );
-    }
+    // `reason` is recorded only when the mode is stored on but not in effect.
+    info!(
+        camera_id = cam.id,
+        long_distance_mode = cam.behavior.long_distance_mode,
+        long_distance_in_effect = tiling.long_distance_in_effect,
+        reason = tiling.long_distance_inactive_reason,
+        grid = ?tiling.grid,
+        supervisor_width = sup_w,
+        cells = ?tiling.discovery_cells,
+        revisit_secs = tiling.discovery_revisit_secs,
+        max_per_frame = tiling.max_per_frame,
+        "camera reconciler: resolved tiling"
+    );
     if let Some(reason) = discovery_cells_inert_reason(&tiling, sup_w, det_w) {
         warn!(
             camera_id = cam.id,
@@ -2598,6 +2592,136 @@ mod tests {
                 "{what}: reprobe floor"
             );
         }
+    }
+
+    /// Each event's fields, as `name -> Debug`, from the thread it is set on.
+    #[derive(Clone, Default)]
+    struct EventFields(Arc<std::sync::Mutex<Vec<HashMap<String, String>>>>);
+
+    impl tracing::Subscriber for EventFields {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = HashMap::new();
+            event.record(&mut |f: &tracing::field::Field, v: &dyn std::fmt::Debug| {
+                fields.insert(f.name().to_owned(), format!("{v:?}"));
+            });
+            self.0.lock().unwrap().push(fields);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// SPEC-093 — every camera start logs its stored mode and the tiling it
+    /// resolved to once: mode off, mode in effect, and mode stored on but
+    /// inactive, which also says why.
+    #[tokio::test]
+    async fn every_camera_start_logs_its_resolved_tiling_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let off = cam(None);
+        let mut eligible = cam_with_id(8);
+        eligible.behavior.long_distance_mode = true;
+        let mut inactive = cam_with_id(9);
+        inactive.behavior.long_distance_mode = true;
+        ld_detector(&mut inactive, "mock", 1536);
+        let recorder = ScriptedRecorder::new(&[
+            (7, SourceScript::NeverEnds),
+            (8, SourceScript::NeverEnds),
+            (9, SourceScript::NeverEnds),
+        ]);
+        let args = reconciler_args(recorder, dir.path(), &[off, eligible, inactive]).await;
+        let logs = EventFields::default();
+        let guard = tracing::subscriber::set_default(logs.clone());
+        reconcile(&args).await.expect("first pass");
+        drop(guard);
+        abort_all(&args.handles);
+
+        let reason = "\"the detector input width is already 1536 or more\"";
+        let mut wrong = Vec::new();
+        // camera, then each field's expected value; `None` means absent
+        for (id, want) in [
+            (
+                7,
+                [
+                    Some("false"),
+                    Some("false"),
+                    None,
+                    Some("G2x2"),
+                    Some("512"),
+                    Some("[]"),
+                    Some("5"),
+                    Some("3"),
+                ],
+            ),
+            (
+                8,
+                [
+                    Some("true"),
+                    Some("true"),
+                    None,
+                    Some("G3x3"),
+                    Some("1536"),
+                    Some("[0, 1, 2]"),
+                    Some("3"),
+                    Some("1"),
+                ],
+            ),
+            (
+                9,
+                [
+                    Some("true"),
+                    Some("false"),
+                    Some(reason),
+                    Some("G2x2"),
+                    Some("1536"),
+                    Some("[]"),
+                    Some("5"),
+                    Some("3"),
+                ],
+            ),
+        ] {
+            let events: Vec<_> = logs
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| {
+                    e.get("camera_id") == Some(&id.to_string())
+                        && e.contains_key("long_distance_mode")
+                })
+                .cloned()
+                .collect();
+            if events.len() != 1 {
+                wrong.push(format!(
+                    "camera {id}: {} resolved-tiling events",
+                    events.len()
+                ));
+                continue;
+            }
+            let names = [
+                "long_distance_mode",
+                "long_distance_in_effect",
+                "reason",
+                "grid",
+                "supervisor_width",
+                "cells",
+                "revisit_secs",
+                "max_per_frame",
+            ];
+            for (name, want) in names.into_iter().zip(want) {
+                let got = events[0].get(name).map(String::as_str);
+                if got != want {
+                    wrong.push(format!("camera {id}: {name} is {got:?}, want {want:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// The router wraps the shared detector with the camera's own
