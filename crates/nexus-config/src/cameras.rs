@@ -307,7 +307,7 @@ pub struct CameraBehavior {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tile_trigger: Option<u32>,
     /// M_TILE_REINFER (G1) — per-frame cap on stage-2 invocations.
-    /// `None` defaults to `3` at the call site (a 2×2 grid yields
+    /// With long-distance mode off, `None` defaults to `3` (a 2×2 grid yields
     /// at most 4 cells; capping at 3 keeps the worst-case latency
     /// budget within one extra detector cost). Operators raise this
     /// to allow more thorough coverage on higher-power boxes, or lower
@@ -315,20 +315,24 @@ pub struct CameraBehavior {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tile_max_per_frame: Option<u32>,
     /// M_TILE_REINFER (G1) — grid preset (square-only to preserve
-    /// 16:9 per cell). `None` defaults to `G2x2` at the call site.
+    /// 16:9 per cell). With long-distance mode off, `None` defaults to `G2x2`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tile_grid: Option<TileGridConfig>,
     /// Discovery crops: row-major cell indices of [`tile_grid`] (`0` =
     /// top-left) that get a stage-2 pass on a schedule even when stage-1
     /// found nothing there. The density cascade above can only re-examine
     /// cells stage-1 already detected in, so it never finds a distant
-    /// object stage-1 missed outright. Needs `tile_enabled = true`; works
-    /// with or without `tile_trigger`. Only adds detail when
+    /// object stage-1 missed outright. With long-distance mode off, needs
+    /// `tile_enabled = true` and non-empty cells; works with or without
+    /// `tile_trigger`. Effective long-distance mode uses a 3×3 grid and
+    /// defaults empty cells to the top row, independently of `tile_enabled`.
+    /// Only adds detail when
     /// [`supervisor_width`] is above the detector input width. Due cells
-    /// are taken first out of `tile_max_per_frame`. Empty = off.
+    /// are taken first out of `tile_max_per_frame`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tile_discovery_cells: Vec<u32>,
-    /// Seconds after which a discovery cell is due again. `None` = 5.
+    /// Seconds after which a discovery cell is due again. `None` uses the
+    /// resolver default: 5 with the mode off, 3 while it is in effect.
     /// The real interval is this plus `ceil(cells / tile_max_per_frame)`
     /// analysed frames, so size it against the camera's analysed fps.
     /// A cell that found something stage-1 missed is re-run on the next
