@@ -198,16 +198,15 @@ fn parse_wxh(s: &str) -> Option<(u32, u32)> {
 /// Pixel count of the supervisor frame this camera's analysis will run
 /// at, which is the floor a substream has to clear.
 ///
-/// `default_detector_width` and `default_kind` are the engine's active
-/// `inference.model` input width and kind, what a camera with no model
-/// override analyses with: the same values the reconciler sizes the
-/// camera's supervisor with.
+/// `router` is the engine's running inference router and
+/// `default_detector_width` its active `inference.model` input width: the
+/// same values the reconciler sizes the camera's supervisor with.
 pub fn supervisor_pixels_for(
     cam: &CameraConfig,
+    router: &nexus_inference::InferenceRouter,
     default_detector_width: u32,
-    default_kind: &str,
 ) -> u64 {
-    let (w, h) = crate::reconciler::supervisor_dims_for(cam, default_detector_width, default_kind);
+    let (w, h) = crate::reconciler::supervisor_dims_for(cam, router, default_detector_width);
     u64::from(w) * u64::from(h)
 }
 
@@ -217,6 +216,25 @@ mod tests {
     use crate::discovery::onvif_media::MediaStream;
     use nexus_config::{CameraBehavior, CameraDetector, CameraIngest, CameraOnvif, CameraTalkDown};
     use url::Url;
+
+    /// The engine's router with a `kind` default at `width`, booted with
+    /// `cameras`, so it builds their overrides' layers.
+    fn router(
+        kind: &str,
+        width: u32,
+        cameras: &[CameraConfig],
+    ) -> nexus_inference::InferenceRouter {
+        let inference = nexus_config::InferenceConfig {
+            backend: nexus_config::InferenceBackendKind::InProcess,
+            model: nexus_config::ModelConfig {
+                kind: kind.into(),
+                input_width: width,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        nexus_inference::InferenceRouter::build(&inference, cameras).expect("router")
+    }
 
     fn redact(s: &str) -> String {
         s.replace("secret", "<redacted>")
@@ -440,7 +458,11 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                supervisor_pixels_for(&cam, default_width, default_kind),
+                supervisor_pixels_for(
+                    &cam,
+                    &router(default_kind, default_width, std::slice::from_ref(&cam)),
+                    default_width
+                ),
                 want,
                 "{what}"
             );
@@ -513,7 +535,11 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                supervisor_pixels_for(&cam, default_width, "mock"),
+                supervisor_pixels_for(
+                    &cam,
+                    &router("mock", default_width, std::slice::from_ref(&cam)),
+                    default_width
+                ),
                 want,
                 "{what}"
             );

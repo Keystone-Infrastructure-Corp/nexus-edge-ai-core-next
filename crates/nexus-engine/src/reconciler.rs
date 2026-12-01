@@ -146,11 +146,11 @@ pub(crate) struct EntryKey {
     /// router wraps the shared detector with it at spawn, so only a
     /// respawn applies an edit.
     score_threshold: Option<u32>,
-    /// SPEC-093 — the camera's effective detector `(kind, input width)`,
-    /// from [`effective_detector`]. The router picks the camera's layer
-    /// with it at spawn, and a fixed long-distance frame no longer moves
-    /// `supervisor_dims` when it changes. Compared only while the mode is
-    /// stored on ([`EntryKey::detector_changed`]).
+    /// SPEC-093 — the `(kind, input width)` of the layer the router really
+    /// runs the camera on ([`InferenceRouter::main_model`]): a never-built
+    /// override runs on the default. A fixed long-distance frame no longer
+    /// moves `supervisor_dims` when it changes. Compared only while the mode
+    /// is stored on ([`EntryKey::detector_changed`]).
     detector: (String, u32),
     /// SPEC-093 — the tiling the supervisor runs, resolved at spawn from
     /// `behavior` and `detector`. Compared, but for `supervisor_width`
@@ -220,15 +220,10 @@ impl EntryKey {
 
     /// What an entry for `cam` holds when nothing has changed.
     fn wanted(args: &ReconcilerArgs, cam: &CameraConfig) -> Self {
-        let (kind, width) =
-            effective_detector(cam, args.router.default_kind(), args.default_detector_width);
+        let (kind, width) = args.router.main_model(cam);
         Self {
             url: cam.ingest.url.to_string(),
-            supervisor_dims: supervisor_dims_for(
-                cam,
-                args.default_detector_width,
-                args.router.default_kind(),
-            ),
+            supervisor_dims: supervisor_dims_for(cam, &args.router, args.default_detector_width),
             codec: cam.ingest.codec,
             analysis_url: cam.ingest.analysis_url.as_ref().map(ToString::to_string),
             score_threshold: cam
@@ -236,8 +231,8 @@ impl EntryKey {
                 .model_override
                 .as_ref()
                 .map(|m| m.score_threshold.to_bits()),
-            detector: (kind.to_owned(), width),
-            tiling: cam.behavior.effective_tiling(width, kind),
+            tiling: cam.behavior.effective_tiling(width, &kind),
+            detector: (kind, width),
             behavior: cam.behavior.clone(),
             zones: cam.zones.clone(),
         }
@@ -454,39 +449,31 @@ impl BootSessions {
     }
 }
 
-/// A camera's effective detector `(kind, input width)`: its whole
-/// `model_override` when present (that override's own defaults fill what it
-/// leaves out), else the engine's active default kind and width.
-pub(crate) fn effective_detector<'a>(
-    cam: &'a CameraConfig,
-    default_kind: &'a str,
-    default_detector_width: u32,
-) -> (&'a str, u32) {
-    cam.detector
-        .model_override
-        .as_ref()
-        .map_or((default_kind, default_detector_width), |m| {
-            (m.kind.as_str(), m.input_width)
-        })
-}
-
 /// The supervisor (RGB analysis) frame `(width, height)` a camera runs at:
-/// its detector input width — the `model_override`'s, else
-/// `default_detector_width` — raised to the `supervisor_width` its
+/// its detector input width raised to the `supervisor_width` its
 /// [`CameraBehavior::effective_tiling`] resolves (the raw field, or
-/// long-distance mode's) when that is larger. The only copy of the rule:
+/// long-distance mode's) when that is larger. Tiling resolves against the
+/// layer `router` really runs the camera on. With the mode stored on, that
+/// layer's width is the detector width; stored off, the requested width (the
+/// `model_override`'s, else `default_detector_width`) is, as before SPEC-093.
+/// The only copy of the rule:
 /// the no-change guard and the boot RGB tap in `build_gst_recorder` size
 /// from it, boot's entries record the tap's frame, and `camera_reprobe` and
 /// discovery rank substreams against it.
 pub(crate) fn supervisor_dims_for(
     cam: &CameraConfig,
+    router: &InferenceRouter,
     default_detector_width: u32,
-    default_kind: &str,
 ) -> (u32, u32) {
-    let (kind, width) = effective_detector(cam, default_kind, default_detector_width);
+    let (kind, width) = router.main_model(cam);
+    let requested = cam.detector.model_override.as_ref().map(|m| m.input_width);
     supervisor_dims_from(
-        cam.detector.model_override.as_ref().map(|m| m.input_width),
-        cam.behavior.effective_tiling(width, kind).supervisor_width,
+        if cam.behavior.long_distance_mode {
+            Some(width)
+        } else {
+            requested
+        },
+        cam.behavior.effective_tiling(width, &kind).supervisor_width,
         default_detector_width,
     )
 }
@@ -1409,7 +1396,15 @@ pub(crate) fn spawn_supervisor(
             );
         }
     }
-    let det_w = start.key.detector.1;
+    // Stored off, the warning compares the requested width, as before SPEC-093.
+    let det_w = if cam.behavior.long_distance_mode {
+        start.key.detector.1
+    } else {
+        cam.detector
+            .model_override
+            .as_ref()
+            .map_or(args.default_detector_width, |m| m.input_width)
+    };
     let tiling = start.key.tiling.clone();
     // `reason` is recorded only when the mode is stored on but not in effect.
     info!(
@@ -1803,7 +1798,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                supervisor_dims_for(&cam, default_width, "mock"),
+                supervisor_dims_for(&cam, &router_for("mock", default_width, &[]), default_width),
                 want,
                 "{what}"
             );
@@ -2372,16 +2367,6 @@ mod tests {
         );
         let dir = tempfile::tempdir().expect("tempdir");
         let recorder = Arc::new(RecordingRecorder::default());
-        let ensemble_router = {
-            let mut c = cam(None);
-            ld_detector(&mut c, "ensemble", 512);
-            let inference = nexus_config::InferenceConfig {
-                backend: nexus_config::InferenceBackendKind::InProcess,
-                model: c.detector.model_override.clone().expect("override"),
-                ..Default::default()
-            };
-            Arc::new(InferenceRouter::build(&inference, &[]).expect("ensemble router"))
-        };
         let rows: Vec<Row> = vec![
             (
                 "an override 512 -> 1536 under a saved 1536 supervisor_width",
@@ -2515,25 +2500,26 @@ mod tests {
             ),
         ];
         let mut args = reconciler_args(recorder, dir.path(), &[]).await;
-        let mock_router = args.router.clone();
         for (what, default_kind, default_width, before, after, before_dims, after_dims, restarts) in
             rows
         {
-            args.router = if default_kind == "ensemble" {
-                ensemble_router.clone()
-            } else {
-                mock_router.clone()
-            };
-            args.default_detector_width = default_width;
             let shaped = |shape: Shape| {
                 let mut c = cam(None);
                 c.behavior.long_distance_mode = true;
                 shape(&mut c);
                 c
             };
+            let (before, after) = (shaped(before), shaped(after));
+            // Booted with both sides, so each override's layer is built.
+            args.router = router_for(
+                default_kind,
+                default_width,
+                &[before.clone(), after.clone()],
+            );
+            args.default_detector_width = default_width;
             let (b, a) = (
-                EntryKey::wanted(&args, &shaped(before)),
-                EntryKey::wanted(&args, &shaped(after)),
+                EntryKey::wanted(&args, &before),
+                EntryKey::wanted(&args, &after),
             );
             assert_eq!(b.supervisor_dims, before_dims, "{what}: frame before");
             assert_eq!(a.supervisor_dims, after_dims, "{what}: frame after");
@@ -2702,12 +2688,14 @@ mod tests {
                 (7, SourceScript::NeverEnds),
                 (8, SourceScript::NeverEnds),
             ]);
-            let args = reconciler_args(
+            let mut args = reconciler_args(
                 recorder.clone(),
                 dir.path(),
                 &[shaped(before), cam_with_id(8)],
             )
             .await;
+            // Booted with the edit too, so every override's layer is built.
+            args.router = mock_router_for(&[shaped(before), shaped(after), cam_with_id(8)]);
             reconcile(&args).await.expect("initial pass");
             let entry = |id: CameraId| args.handles.lock().get(&id).cloned().expect("running");
             let (seven, eight) = (entry(7), entry(8));
@@ -2741,54 +2729,44 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let recorder = Arc::new(RecordingRecorder::default());
         let mut args = reconciler_args(recorder.clone(), dir.path(), &[]).await;
-        let mut ensemble = cam(None);
-        ld_detector(&mut ensemble, "ensemble", 512);
-        let inference = nexus_config::InferenceConfig {
-            backend: nexus_config::InferenceBackendKind::InProcess,
-            model: ensemble.detector.model_override.clone().expect("override"),
-            ..Default::default()
-        };
-        let ensemble_router =
-            Arc::new(InferenceRouter::build(&inference, &[]).expect("ensemble router"));
-        let mock_router = args.router.clone();
         let on = |shape: fn(&mut CameraConfig)| {
             let mut c = cam(None);
             c.behavior.long_distance_mode = true;
             shape(&mut c);
             c
         };
-        for (what, router, width, cam, dims) in [
+        for (what, default_kind, width, cam, dims) in [
             (
                 "mode on, inherited eligible",
-                &mock_router,
+                "mock",
                 512,
                 on(|_| {}),
                 (1536, 864),
             ),
             (
                 "mode on, inherited ensemble",
-                &ensemble_router,
+                "ensemble",
                 512,
                 on(|_| {}),
                 (512, 288),
             ),
             (
                 "mode on, inherited full width",
-                &mock_router,
+                "mock",
                 1536,
                 on(|_| {}),
                 (1536, 864),
             ),
             (
                 "mode on, eligible override over an ensemble default",
-                &ensemble_router,
+                "ensemble",
                 512,
                 on(|c| ld_detector(c, "mock", 640)),
                 (1536, 864),
             ),
-            ("mode off", &mock_router, 512, cam(None), (512, 288)),
+            ("mode off", "mock", 512, cam(None), (512, 288)),
         ] {
-            args.router = router.clone();
+            args.router = router_for(default_kind, width, std::slice::from_ref(&cam));
             args.default_detector_width = width;
             let mut boot = register_boot_sessions(recorder.as_ref(), Vec::new()).await;
             let booted = EntryKey::at_boot(&args, &cam, &mut boot)
@@ -2796,15 +2774,235 @@ mod tests {
                 .supervisor_dims;
             assert_eq!(booted, dims, "{what}: boot frame");
             assert_eq!(
-                crate::camera_reprobe::supervisor_pixels_for(
-                    &cam,
-                    width,
-                    args.router.default_kind()
-                ),
+                crate::camera_reprobe::supervisor_pixels_for(&cam, &args.router, width),
                 u64::from(dims.0) * u64::from(dims.1),
                 "{what}: reprobe floor"
             );
         }
+    }
+
+    /// A router whose default is [`ld_detector`]'s `kind` at `width`, booted
+    /// with `cameras`, so it builds their overrides' layers.
+    fn router_for(kind: &str, width: u32, cameras: &[CameraConfig]) -> Arc<InferenceRouter> {
+        let mut c = cam(None);
+        ld_detector(&mut c, kind, width);
+        let inference = nexus_config::InferenceConfig {
+            backend: nexus_config::InferenceBackendKind::InProcess,
+            model: c.detector.model_override.expect("override"),
+            ..Default::default()
+        };
+        Arc::new(InferenceRouter::build(&inference, cameras).expect("router"))
+    }
+
+    fn mock_router_for(cameras: &[CameraConfig]) -> Arc<InferenceRouter> {
+        router_for("mock", 512, cameras)
+    }
+
+    fn ensemble_router_for(cameras: &[CameraConfig]) -> Arc<InferenceRouter> {
+        router_for("ensemble", 512, cameras)
+    }
+
+    /// PR422 — long-distance resolution reads the layer the router really
+    /// selects for the camera. An override the router never built (added
+    /// after boot) runs on the default layer, as
+    /// `router_falls_back_to_default_for_unknown_override_kind` pins, so the
+    /// mode, the frame, boot and reprobe follow the default, in both
+    /// directions. A built override is followed as requested. Stored off, the
+    /// frame keeps sizing by the requested width, as before SPEC-093.
+    #[tokio::test]
+    async fn long_distance_resolves_against_the_layer_the_router_selected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let recorder = Arc::new(RecordingRecorder::default());
+        let mut args = reconciler_args(recorder.clone(), dir.path(), &[]).await;
+        let shaped = |mode: bool, kind: &str, width: u32| {
+            let mut c = cam(None);
+            c.behavior.long_distance_mode = mode;
+            ld_detector(&mut c, kind, width);
+            c
+        };
+        let (on_ensemble, on_640) = (shaped(true, "ensemble", 512), shaped(true, "mock", 640));
+        let off_1024 = shaped(false, "mock", 1024);
+        // what, router, camera, detector (mode on only), in effect, frame
+        type Row = (
+            &'static str,
+            Arc<InferenceRouter>,
+            CameraConfig,
+            Option<(&'static str, u32)>,
+            bool,
+            (u32, u32),
+        );
+        let rows: Vec<Row> = vec![
+            (
+                "on: an unbuilt ensemble override runs on the eligible mock default",
+                mock_router_for(&[]),
+                on_ensemble.clone(),
+                Some(("mock", 512)),
+                true,
+                (1536, 864),
+            ),
+            (
+                "on: an unbuilt eligible override runs on the ensemble default",
+                ensemble_router_for(&[]),
+                on_640.clone(),
+                Some(("ensemble", 512)),
+                false,
+                (512, 288),
+            ),
+            (
+                "on: a built ensemble override over the mock default",
+                mock_router_for(std::slice::from_ref(&on_ensemble)),
+                on_ensemble.clone(),
+                Some(("ensemble", 512)),
+                false,
+                (512, 288),
+            ),
+            (
+                "on: a built eligible override over the ensemble default",
+                ensemble_router_for(std::slice::from_ref(&on_640)),
+                on_640.clone(),
+                Some(("mock", 640)),
+                true,
+                (1536, 864),
+            ),
+            (
+                "off: an unbuilt override still sizes the frame by its requested width",
+                mock_router_for(&[]),
+                off_1024.clone(),
+                None,
+                false,
+                (1024, 576),
+            ),
+            (
+                "off: the same override built",
+                mock_router_for(std::slice::from_ref(&off_1024)),
+                off_1024.clone(),
+                None,
+                false,
+                (1024, 576),
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (what, router, cam, detector, in_effect, dims) in rows {
+            args.router = router;
+            let want = EntryKey::wanted(&args, &cam);
+            if let Some((kind, width)) = detector {
+                if want.detector != (kind.to_owned(), width) {
+                    wrong.push(format!(
+                        "{what}: detector {:?}, want ({kind}, {width})",
+                        want.detector
+                    ));
+                }
+            }
+            if want.tiling.long_distance_in_effect != in_effect {
+                wrong.push(format!(
+                    "{what}: in effect {}, want {in_effect}",
+                    want.tiling.long_distance_in_effect
+                ));
+            }
+            if want.supervisor_dims != dims {
+                wrong.push(format!(
+                    "{what}: frame {:?}, want {dims:?}",
+                    want.supervisor_dims
+                ));
+            }
+            let mut boot = register_boot_sessions(recorder.as_ref(), Vec::new()).await;
+            let booted = EntryKey::at_boot(&args, &cam, &mut boot)
+                .key
+                .supervisor_dims;
+            if booted != dims {
+                wrong.push(format!("{what}: boot frame {booted:?}, want {dims:?}"));
+            }
+            let floor = crate::camera_reprobe::supervisor_pixels_for(
+                &cam,
+                &args.router,
+                args.default_detector_width,
+            );
+            if floor != u64::from(dims.0) * u64::from(dims.1) {
+                wrong.push(format!("{what}: reprobe floor {floor}, want {dims:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// PR422 — on a running camera with the mode stored on, an edit to an
+    /// override the router never built changes nothing the camera runs, so it
+    /// restarts nothing; the same edit with its layer built restarts that
+    /// camera alone. Stored off, restarts stay as before SPEC-093: the
+    /// requested width still moves the frame. Camera 8 is never restarted and
+    /// a later pass leaves both alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn long_distance_restarts_follow_the_layer_the_router_selected() {
+        type Shape = fn(&mut CameraConfig);
+        // what, mode stored on, after, after's layer built at boot, camera 7 restarts
+        let rows: Vec<(&str, bool, Shape, bool, bool)> = vec![
+            (
+                "on: an unbuilt ensemble override",
+                true,
+                |c| ld_detector(c, "ensemble", 512),
+                false,
+                false,
+            ),
+            (
+                "on: a built ensemble override",
+                true,
+                |c| ld_detector(c, "ensemble", 512),
+                true,
+                true,
+            ),
+            (
+                "off: an unbuilt override at the same requested width",
+                false,
+                |c| ld_detector(c, "ensemble", 512),
+                false,
+                false,
+            ),
+            (
+                "off: an unbuilt override that moves the requested frame",
+                false,
+                |c| ld_detector(c, "mock", 1024),
+                false,
+                true,
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (what, mode, after, built, restarts) in rows {
+            // Both sides carry an override at the default threshold, so the
+            // legacy `score_threshold` comparison stays equal throughout.
+            let mut before = cam(None);
+            before.behavior.long_distance_mode = mode;
+            ld_detector(&mut before, "mock", 512);
+            let mut edited = before.clone();
+            after(&mut edited);
+            let dir = tempfile::tempdir().expect("tempdir");
+            let recorder = ScriptedRecorder::new(&[
+                (7, SourceScript::NeverEnds),
+                (8, SourceScript::NeverEnds),
+            ]);
+            let mut args =
+                reconciler_args(recorder.clone(), dir.path(), &[before, cam_with_id(8)]).await;
+            if built {
+                args.router = mock_router_for(&[edited.clone(), cam_with_id(8)]);
+            }
+            reconcile(&args).await.expect("initial pass");
+            let entry = |id: CameraId| args.handles.lock().get(&id).cloned().expect("running");
+            let (seven, eight) = (entry(7), entry(8));
+            args.store.upsert_camera(&edited).await.expect("edit");
+            reconcile(&args).await.expect("pass after the edit");
+            let now = entry(7);
+            let restarted = !Arc::ptr_eq(&now.task, &seven.task);
+            let neighbour_alone = Arc::ptr_eq(&entry(8).task, &eight.task);
+            reconcile(&args).await.expect("a later pass");
+            let settled =
+                Arc::ptr_eq(&entry(7).task, &now.task) && Arc::ptr_eq(&entry(8).task, &eight.task);
+            abort_all(&args.handles);
+            if (restarted, neighbour_alone, settled) != (restarts, true, true) {
+                wrong.push(format!(
+                    "{what}: camera 7 restarted {restarted} (want {restarts}), \
+                     camera 8 left alone {neighbour_alone}, settled {settled}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// Each event's fields, as `name -> Debug`, from the thread it is set on.
@@ -6252,7 +6450,7 @@ mod tests {
                 (
                     c,
                     codec,
-                    supervisor_dims_for(c, args.default_detector_width, args.router.default_kind()),
+                    supervisor_dims_for(c, &args.router, args.default_detector_width),
                     true,
                 )
             })
@@ -6583,7 +6781,7 @@ mod tests {
             &dir.join("clips"),
             cameras,
             default_detector_width,
-            "mock",
+            &router_for("mock", default_detector_width, cameras),
             0,
             nexus_config::DecodeMode::default(),
             Arc::new(nexus_bus::BroadcastBus::new(64)),

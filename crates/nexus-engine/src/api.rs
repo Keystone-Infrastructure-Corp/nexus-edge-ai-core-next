@@ -249,6 +249,9 @@ pub struct ApiState {
     /// Restart-required: this value never changes for the
     /// lifetime of the process.
     pub current_inference_model: Arc<nexus_config::ModelConfig>,
+    /// The engine's running inference router, read only for which layer a
+    /// camera really runs on (SPEC-093 stats and the reprobe floor).
+    pub inference_router: Arc<nexus_inference::InferenceRouter>,
     /// `cfg.runtime.state_dir` snapshot — root directory the
     /// engine writes per-camera anchor registries
     /// (`static_objects/cam-<id>.json`) and other long-lived
@@ -1558,7 +1561,7 @@ async fn run_reprobe(
     const MAX_INFLIGHT: usize = 8;
     const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
     let default_detector_width = s.current_inference_model.input_width;
-    let default_kind = s.current_inference_model.kind.as_str();
+    let router = s.inference_router.as_ref();
     let out = futures::stream::iter(cameras.into_iter().map(|cam| async move {
         let probed = match (
             &cam.onvif.endpoint,
@@ -1573,11 +1576,8 @@ async fn run_reprobe(
             .unwrap_or_else(|_| Err("timed out".to_string())),
             _ => Err("no ONVIF endpoint or credentials configured for this camera".to_string()),
         };
-        let sup = crate::camera_reprobe::supervisor_pixels_for(
-            &cam,
-            default_detector_width,
-            default_kind,
-        );
+        let sup =
+            crate::camera_reprobe::supervisor_pixels_for(&cam, router, default_detector_width);
         crate::camera_reprobe::propose_for_camera(&cam, probed, sup, |u| {
             crate::diag_export::redact_url_credentials(u)
         })
@@ -3251,6 +3251,7 @@ struct CameraFrameStatsView {
 }
 
 /// SPEC-093 — a camera's long-distance detector as its stats report it. The
+/// effective pair is the layer the router really runs the camera on; the
 /// inherited pair is always the core's active model, even under an override.
 /// With no readable camera config the effective values and `in_effect` are
 /// `null` and `reason` says so; unknown never reads as off.
@@ -3264,10 +3265,11 @@ struct LongDistanceView {
     reason: Option<&'static str>,
 }
 
-/// SPEC-093 — `cam`'s [`LongDistanceView`] against the core's active model,
-/// resolved as the pipeline resolves it; `None` when its config was not read.
+/// SPEC-093 — `cam`'s [`LongDistanceView`]: the layer `router` runs it on and
+/// the core's active model; `None` when its config was not read.
 fn long_distance_view(
     core: &nexus_config::ModelConfig,
+    router: &nexus_inference::InferenceRouter,
     cam: Option<&CameraConfig>,
 ) -> LongDistanceView {
     let Some(cam) = cam else {
@@ -3280,11 +3282,11 @@ fn long_distance_view(
             reason: Some("Camera configuration could not be read."),
         };
     };
-    let (kind, width) = crate::reconciler::effective_detector(cam, &core.kind, core.input_width);
-    let tiling = cam.behavior.effective_tiling(width, kind);
+    let (kind, width) = router.main_model(cam);
+    let tiling = cam.behavior.effective_tiling(width, &kind);
     LongDistanceView {
         effective_detector_input_width: Some(width),
-        effective_model_kind: Some(kind.to_owned()),
+        effective_model_kind: Some(kind),
         inherited_detector_input_width: core.input_width,
         inherited_model_kind: core.kind.clone(),
         in_effect: Some(tiling.long_distance_in_effect),
@@ -3377,7 +3379,7 @@ fn saved_row_read_error(s: &ApiState) -> SavedRow {
     (
         ZONES_READ_ERROR,
         ZONES_READ_ERROR,
-        long_distance_view(&s.current_inference_model, None),
+        long_distance_view(&s.current_inference_model, &s.inference_router, None),
     )
 }
 
@@ -3414,7 +3416,7 @@ async fn saved_rows(
             (
                 ZonesReceipt::Read(receipt),
                 ZonesReceipt::Read(parking),
-                long_distance_view(&s.current_inference_model, Some(cam)),
+                long_distance_view(&s.current_inference_model, &s.inference_router, Some(cam)),
             ),
         )
     });
@@ -3476,7 +3478,7 @@ fn build_camera_stats_view(
         None => (
             None,
             None,
-            long_distance_view(&s.current_inference_model, None),
+            long_distance_view(&s.current_inference_model, &s.inference_router, None),
         ),
     };
     // Absent (camera has no RGB tap, or none of its frames have reached the
@@ -6300,8 +6302,33 @@ mod tests {
         Arc<dyn nexus_bus::Bus>,
     ) {
         let (mut state, store, dir, sink_registry, bus) = build_test_state(admin_secret).await;
-        state.current_inference_model = Arc::new(model);
+        boot_inference(&mut state, model, &[]);
         (super::router(state), store, dir, sink_registry, bus)
+    }
+
+    /// The router `main` boots on `model` with the saved `cameras`, building
+    /// their overrides' layers.
+    fn booted_router(
+        model: nexus_config::ModelConfig,
+        cameras: &[nexus_config::CameraConfig],
+    ) -> Arc<nexus_inference::InferenceRouter> {
+        let inference = nexus_config::InferenceConfig {
+            backend: nexus_config::InferenceBackendKind::InProcess,
+            model,
+            ..Default::default()
+        };
+        Arc::new(nexus_inference::InferenceRouter::build(&inference, cameras).expect("router"))
+    }
+
+    /// `state`'s active model and the router booted on it with `cameras`,
+    /// as `main` sets both.
+    fn boot_inference(
+        state: &mut super::ApiState,
+        model: nexus_config::ModelConfig,
+        cameras: &[nexus_config::CameraConfig],
+    ) {
+        state.inference_router = booted_router(model.clone(), cameras);
+        state.current_inference_model = Arc::new(model);
     }
 
     /// The state [`build_test_router_full`] routes, for a test that must
@@ -6445,6 +6472,7 @@ mod tests {
                 encoder: std::sync::Arc::new(tokio::sync::OnceCell::new()),
             },
             current_inference_model: std::sync::Arc::new(nexus_config::ModelConfig::default()),
+            inference_router: booted_router(nexus_config::ModelConfig::default(), &[]),
             // Static-anchors handler reads `<state_dir>/static_objects/cam-<id>.json`;
             // tests don't write that file so the endpoint returns
             // an empty anchor list, which is the documented behaviour
@@ -10748,7 +10776,6 @@ mod tests {
         let mut failures = Vec::new();
         for case in cases {
             let (mut state, store, _dir, _reg, _bus) = build_test_state(None).await;
-            state.current_inference_model = Arc::new(case.core);
             store_default_camera(&store, true).await;
             let mut camera = store.list_cameras().await.expect("list cameras")[0].clone();
             camera.behavior.long_distance_mode = case.mode;
@@ -10756,6 +10783,9 @@ mod tests {
             if let Some(json) = case.model_override {
                 store_model_override(&store, camera.id, json).await;
             }
+            // Booted with the saved camera, so its override's layer is built.
+            let saved = store.list_cameras().await.expect("list cameras");
+            boot_inference(&mut state, case.core, &saved);
             if case.frames {
                 let epoch = state.frame_stats.begin_session(camera.id);
                 state
@@ -10809,12 +10839,14 @@ mod tests {
         let mut failures = Vec::new();
         for (name, core, model_override, with, without) in cases {
             let (mut state, store, _dir, _reg, _bus) = build_test_state(Some(ADMIN_SECRET)).await;
-            state.current_inference_model = Arc::new(core);
             store_default_camera(&store, true).await;
             let mut camera = store.list_cameras().await.expect("list cameras")[0].clone();
             camera.behavior.long_distance_mode = true;
             store.upsert_camera(&camera).await.expect("save the camera");
             store_model_override(&store, camera.id, model_override).await;
+            // Booted with the override, so its layer is built.
+            let saved = store.list_cameras().await.expect("list cameras");
+            boot_inference(&mut state, core, &saved);
             let app = super::router(state);
             for (step, want) in [("with override", with), ("override removed", without)] {
                 if step == "override removed" {
@@ -10832,6 +10864,76 @@ mod tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
+    /// PR422 — the effective pair reports the layer the router really runs
+    /// the camera on. An override saved after the router booted was never
+    /// built, so the camera runs on the core default, in either direction,
+    /// and `in_effect`/`reason` follow that default. The inherited pair stays
+    /// the core's. Read through both authenticated admin routes.
+    #[tokio::test]
+    async fn long_distance_stats_follow_the_layer_the_router_selected() {
+        const ADMIN_SECRET: &[u8] = b"long-distance-router-secret";
+        let token = sign_admin_jwt(ADMIN_SECRET);
+        let yolo_1024 = r#"{"kind":"yolo","input_width":1024,"input_height":576}"#;
+        let cases = [
+            (
+                "on: an unbuilt ensemble override over an eligible core",
+                yolo_core(512),
+                true,
+                r#"{"kind":"ensemble"}"#,
+                long_distance_json(Some((512, "yolo")), (512, "yolo"), Some(true), None),
+            ),
+            (
+                "on: an unbuilt eligible override over an ensemble core",
+                ensemble_core(),
+                true,
+                yolo_1024,
+                long_distance_json(
+                    Some((512, "ensemble")),
+                    (512, "ensemble"),
+                    Some(false),
+                    Some(LD_ENSEMBLE),
+                ),
+            ),
+            (
+                "on: an unbuilt eligible override over a full-width core",
+                yolo_core(1536),
+                true,
+                yolo_1024,
+                long_distance_json(
+                    Some((1536, "yolo")),
+                    (1536, "yolo"),
+                    Some(false),
+                    Some(LD_WIDE),
+                ),
+            ),
+            (
+                "off: an unbuilt ensemble override",
+                yolo_core(512),
+                false,
+                r#"{"kind":"ensemble"}"#,
+                long_distance_json(Some((512, "yolo")), (512, "yolo"), Some(false), None),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (name, core, mode, model_override, want) in cases {
+            let (app, store, _dir, _reg, _bus) =
+                build_test_router_with_model(Some(ADMIN_SECRET), core).await;
+            store_default_camera(&store, true).await;
+            let mut camera = store.list_cameras().await.expect("list cameras")[0].clone();
+            camera.behavior.long_distance_mode = mode;
+            store.upsert_camera(&camera).await.expect("save the camera");
+            store_model_override(&store, camera.id, model_override).await;
+            let got = long_distance_stats(&app, "/api/v1/admin", Some(&token), camera.id).await;
+            if got != (want.clone(), want.clone()) {
+                failures.push(format!(
+                    "{name}: want {want} in both reads, got single {} batch {}",
+                    got.0, got.1
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
     /// SPEC-093 — a stats row with no readable camera config still carries
     /// the object, so it still signals support: the core's model known, the
     /// camera-effective values and `in_effect` `null`, never guessed off.
@@ -10841,7 +10943,7 @@ mod tests {
     #[tokio::test]
     async fn long_distance_stats_report_unknown_values_without_a_readable_config() {
         let (mut state, store, _dir, _reg, _bus) = build_test_state(None).await;
-        state.current_inference_model = Arc::new(wide_default_model());
+        boot_inference(&mut state, wide_default_model(), &[]);
         store_default_camera(&store, true).await;
         let mut camera = store.list_cameras().await.expect("list cameras")[0].clone();
         camera.behavior.long_distance_mode = true;
@@ -11133,7 +11235,7 @@ mod tests {
     async fn a_reprobe_apply_across_a_zone_save_keeps_the_save() {
         let onvif = serve_onvif_media_stub().await;
         let (mut state, store, _dir, _reg, _bus) = build_test_state(None).await;
-        state.current_inference_model = Arc::new(wide_default_model());
+        boot_inference(&mut state, wide_default_model(), &[]);
         let endpoint = format!("http://{onvif}/onvif/device_service");
         seed_onvif_camera(&store, 1, Some(&endpoint)).await;
         let mut b_camera = store.list_cameras().await.unwrap().remove(0);
@@ -11609,7 +11711,7 @@ mod tests {
             let _ = axum::serve(listener, stub.into_make_service()).await;
         });
         let (mut state, store, _dir, _reg, _bus) = build_test_state(Some(SECRET)).await;
-        state.current_inference_model = Arc::new(wide_default_model());
+        boot_inference(&mut state, wide_default_model(), &[]);
         for (id, addr, mode) in [
             (1, media, RecordingPolicyMode::Shadow),
             (31, device, RecordingPolicyMode::Observed),
@@ -13408,7 +13510,7 @@ mod tests {
             &dir.path().join("clips"),
             &cfg.cameras,
             cfg.inference.model.input_width,
-            &cfg.inference.model.kind,
+            &booted_router(cfg.inference.model.clone(), &cfg.cameras),
             cfg.runtime.clips.pre_roll_secs,
             cfg.runtime.decode.mode,
             Arc::new(nexus_bus::BroadcastBus::new(64)),

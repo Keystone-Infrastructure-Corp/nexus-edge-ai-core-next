@@ -352,6 +352,14 @@ impl InferenceRouter {
             .unwrap_or_else(|| self.default_key.clone())
     }
 
+    /// The `(kind, input width)` of the layer [`Self::main_key`] picks: what
+    /// the camera's main detector really runs, a never-built override
+    /// included (that runs on the default).
+    pub fn main_model(&self, cam: &CameraConfig) -> (String, u32) {
+        let key = self.main_key(cam);
+        (key.kind, key.input_w)
+    }
+
     /// The camera's E3 low-res layer, when it asked for one and it built.
     fn low_res_key(&self, cam: &CameraConfig) -> Option<LayerKey> {
         let key = LayerKey {
@@ -645,6 +653,30 @@ mod tests {
         let stray = cam(99, Some("never_seen"));
         let d = router.detector_for_camera(&stray);
         assert_eq!(d.name(), "mock");
+    }
+
+    /// `main_model` names the layer `detector_for_camera` runs: a built
+    /// override's, the default for a camera without one, and the default for
+    /// an override the router never built.
+    #[test]
+    fn main_model_names_the_layer_the_camera_really_runs_on() {
+        let cfg = cfg_with_kind("mock");
+        let mut built = cam(1, Some("classifier_ensemble"));
+        if let Some(m) = built.detector.model_override.as_mut() {
+            m.input_width = 1024;
+        }
+        let router = InferenceRouter::build(&cfg, std::slice::from_ref(&built)).unwrap();
+        let mut stray = cam(99, Some("never_seen"));
+        if let Some(m) = stray.detector.model_override.as_mut() {
+            m.input_width = 1536;
+        }
+        assert_eq!(
+            router.main_model(&built),
+            ("classifier_ensemble".to_owned(), 1024)
+        );
+        assert_eq!(router.main_model(&cam(2, None)), ("mock".to_owned(), 512));
+        assert_eq!(router.main_model(&stray), ("mock".to_owned(), 512));
+        assert_eq!(router.detector_for_camera(&stray).name(), "mock");
     }
 
     #[test]
