@@ -1099,6 +1099,66 @@ tile_grid = "g3x3"
     assert!(!obj.contains_key("behavior"));
 }
 
+/// SPEC-093: a stored `long_distance_mode = true` is kept by a decode and
+/// re-encode, from JSON (admin API, store) and TOML (config file) alike.
+#[test]
+fn long_distance_mode_true_survives_a_round_trip() {
+    let json = r#"{"id":1,"name":"c1","url":"rtsp://example/cam","long_distance_mode":true}"#;
+    let cam: CameraConfig = serde_json::from_str(json).unwrap();
+    let v = serde_json::to_value(&cam).unwrap();
+    assert_eq!(v["long_distance_mode"], serde_json::json!(true), "{v}");
+
+    let toml_cam: CameraConfig = toml::from_str(
+        "id = 1\nname = \"c1\"\nurl = \"rtsp://example/cam\"\nlong_distance_mode = true\n",
+    )
+    .unwrap();
+    let v = serde_json::to_value(&toml_cam).unwrap();
+    assert_eq!(v["long_distance_mode"], serde_json::json!(true), "{v}");
+}
+
+/// SPEC-093: a camera saved before the mode existed loads and re-encodes
+/// with no `long_distance_mode` key, and the older fields keep their shape
+/// (`parking_lot_mode` is still written when false).
+#[test]
+fn long_distance_mode_false_is_omitted_and_old_fields_keep_their_shape() {
+    let old = r#"{"id":1,"name":"c1","url":"rtsp://example/cam","parking_lot_mode":false,"tile_discovery_cells":[4]}"#;
+    let cam: CameraConfig = serde_json::from_str(old).unwrap();
+    let v = serde_json::to_value(&cam).unwrap();
+    let obj = v.as_object().unwrap();
+    assert!(!obj.contains_key("long_distance_mode"), "{v}");
+    assert_eq!(obj["parking_lot_mode"], serde_json::json!(false));
+    assert_eq!(obj["tile_discovery_cells"], serde_json::json!([4]));
+}
+
+/// SPEC-093: discovery cells are 3×3 row-major indices, so 9 or more is
+/// refused by the validation every camera write shares (config load, admin
+/// API, fleet apply). 0..=8 is accepted.
+#[test]
+fn tile_discovery_cell_above_8_is_refused() {
+    let cam = |cells: &str| -> CameraConfig {
+        toml::from_str(&format!(
+            "id = 1\nname = \"c1\"\nurl = \"rtsp://example/cam\"\ntile_discovery_cells = {cells}\n"
+        ))
+        .unwrap()
+    };
+    assert_eq!(cam("[0, 1, 2, 3, 4, 5, 6, 7, 8]").validate_finite(), Ok(()));
+    let why = cam("[0, 9]")
+        .validate_finite()
+        .expect_err("cell 9 is outside 3×3");
+    assert!(
+        why.contains("tile_discovery_cells") && why.contains('9'),
+        "{why}"
+    );
+
+    let mut cfg = Config::default();
+    cfg.cameras.push(cam("[12]"));
+    let err = cfg
+        .validate()
+        .expect_err("load refuses cell 12")
+        .to_string();
+    assert!(err.contains("tile_discovery_cells"), "{err}");
+}
+
 /// `tile_enabled = true` with the global model `kind = "ensemble"`
 /// must be rejected at load time. The ban is per the wedge plan
 /// (`docs/edge-core/M_TILE_REINFER.md`): per-member tile budgeting
