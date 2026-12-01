@@ -1099,6 +1099,345 @@ tile_grid = "g3x3"
     assert!(!obj.contains_key("behavior"));
 }
 
+/// SPEC-093: a stored `long_distance_mode = true` is kept by a decode and
+/// re-encode, from JSON (admin API, store) and TOML (config file) alike.
+#[test]
+fn long_distance_mode_true_survives_a_round_trip() {
+    let json = r#"{"id":1,"name":"c1","url":"rtsp://example/cam","long_distance_mode":true}"#;
+    let cam: CameraConfig = serde_json::from_str(json).unwrap();
+    let v = serde_json::to_value(&cam).unwrap();
+    assert_eq!(v["long_distance_mode"], serde_json::json!(true), "{v}");
+
+    let toml_cam: CameraConfig = toml::from_str(
+        "id = 1\nname = \"c1\"\nurl = \"rtsp://example/cam\"\nlong_distance_mode = true\n",
+    )
+    .unwrap();
+    let v = serde_json::to_value(&toml_cam).unwrap();
+    assert_eq!(v["long_distance_mode"], serde_json::json!(true), "{v}");
+}
+
+/// SPEC-093: a camera saved before the mode existed loads and re-encodes
+/// with no `long_distance_mode` key, and the older fields keep their shape
+/// (`parking_lot_mode` is still written when false).
+#[test]
+fn long_distance_mode_false_is_omitted_and_old_fields_keep_their_shape() {
+    let old = r#"{"id":1,"name":"c1","url":"rtsp://example/cam","parking_lot_mode":false,"tile_discovery_cells":[4]}"#;
+    let cam: CameraConfig = serde_json::from_str(old).unwrap();
+    let v = serde_json::to_value(&cam).unwrap();
+    let obj = v.as_object().unwrap();
+    assert!(!obj.contains_key("long_distance_mode"), "{v}");
+    assert_eq!(obj["parking_lot_mode"], serde_json::json!(false));
+    assert_eq!(obj["tile_discovery_cells"], serde_json::json!([4]));
+}
+
+/// SPEC-093: discovery cells are 3×3 row-major indices, so 9 or more is
+/// refused by camera validation, which config load and admin camera writes
+/// run. 0..=8 is accepted.
+#[test]
+fn tile_discovery_cell_above_8_is_refused() {
+    let cam = |cells: &str| -> CameraConfig {
+        toml::from_str(&format!(
+            "id = 1\nname = \"c1\"\nurl = \"rtsp://example/cam\"\ntile_discovery_cells = {cells}\n"
+        ))
+        .unwrap()
+    };
+    assert_eq!(cam("[0, 1, 2, 3, 4, 5, 6, 7, 8]").validate_finite(), Ok(()));
+    let why = cam("[0, 9]")
+        .validate_finite()
+        .expect_err("cell 9 is outside 3×3");
+    assert!(
+        why.contains("tile_discovery_cells") && why.contains('9'),
+        "{why}"
+    );
+
+    let mut cfg = Config::default();
+    cfg.cameras.push(cam("[12]"));
+    let err = cfg
+        .validate()
+        .expect_err("load refuses cell 12")
+        .to_string();
+    assert!(err.contains("tile_discovery_cells"), "{err}");
+}
+
+/// What a camera with no tiling field set runs today: nothing, at the
+/// supervisor's call-site defaults.
+fn tiling_off() -> EffectiveTiling {
+    EffectiveTiling {
+        long_distance_in_effect: false,
+        long_distance_inactive_reason: None,
+        discovery_enabled: false,
+        crowd_cascade_enabled: false,
+        grid: TileGridConfig::G2x2,
+        supervisor_width: None,
+        discovery_cells: vec![],
+        discovery_revisit_secs: 5,
+        max_per_frame: 3,
+        trigger: None,
+    }
+}
+
+/// A camera tuned by hand before SPEC-093: discovery on a 2×2 grid
+/// (cells 4..8 dropped later by the scheduler), explicit zeros, a trigger
+/// and a wider supervisor.
+fn legacy_tuned() -> CameraBehavior {
+    CameraBehavior {
+        tile_enabled: Some(true),
+        tile_trigger: Some(4),
+        tile_discovery_cells: vec![1, 4, 8],
+        tile_discovery_revisit_secs: Some(0),
+        tile_max_per_frame: Some(0),
+        supervisor_width: Some(1024),
+        ..CameraBehavior::default()
+    }
+}
+
+fn legacy_tuned_tiling() -> EffectiveTiling {
+    EffectiveTiling {
+        discovery_enabled: true,
+        crowd_cascade_enabled: true,
+        supervisor_width: Some(1024),
+        discovery_cells: vec![1, 4, 8],
+        discovery_revisit_secs: 0,
+        max_per_frame: 0,
+        trigger: Some(4),
+        ..tiling_off()
+    }
+}
+
+/// SPEC-093: with the mode off every tiling field resolves exactly as the
+/// supervisor reads it today.
+#[test]
+fn tile_resolution_with_long_distance_off_is_todays() {
+    assert_eq!(
+        CameraBehavior::default().effective_tiling(512, "yolo"),
+        tiling_off()
+    );
+    assert_eq!(
+        legacy_tuned().effective_tiling(512, "yolo"),
+        legacy_tuned_tiling()
+    );
+    let tiling_off_but_tuned = CameraBehavior {
+        tile_enabled: Some(false),
+        tile_grid: Some(TileGridConfig::G3x3),
+        ..legacy_tuned()
+    };
+    assert_eq!(
+        tiling_off_but_tuned.effective_tiling(512, "yolo"),
+        EffectiveTiling {
+            discovery_enabled: false,
+            crowd_cascade_enabled: false,
+            grid: TileGridConfig::G3x3,
+            ..legacy_tuned_tiling()
+        }
+    );
+}
+
+/// SPEC-093 table: the mode alone turns discovery on over the top row of a
+/// 3×3 grid at 1536 wide, revisiting every 3 s, one crop per frame.
+#[test]
+fn long_distance_on_with_nothing_else_resolves_the_defaults() {
+    let b = CameraBehavior {
+        long_distance_mode: true,
+        ..CameraBehavior::default()
+    };
+    assert_eq!(
+        b.effective_tiling(512, "yolo"),
+        EffectiveTiling {
+            long_distance_in_effect: true,
+            long_distance_inactive_reason: None,
+            discovery_enabled: true,
+            crowd_cascade_enabled: false,
+            grid: TileGridConfig::G3x3,
+            supervisor_width: Some(1536),
+            discovery_cells: vec![0, 1, 2],
+            discovery_revisit_secs: 3,
+            max_per_frame: 1,
+            trigger: None,
+        }
+    );
+    // 1024 is still below the mode's width, so the mode applies.
+    assert!(b.effective_tiling(1024, "yolo").long_distance_in_effect);
+}
+
+/// SPEC-093: explicit cells, revisit and cap win (zeros included), while an
+/// explicit grid or supervisor width is ignored.
+#[test]
+fn long_distance_explicit_cells_revisit_and_cap_win_grid_and_width_do_not() {
+    let b = CameraBehavior {
+        long_distance_mode: true,
+        tile_discovery_cells: vec![3, 7],
+        tile_discovery_revisit_secs: Some(0),
+        tile_max_per_frame: Some(0),
+        tile_grid: Some(TileGridConfig::G2x2),
+        supervisor_width: Some(1024),
+        ..CameraBehavior::default()
+    };
+    assert_eq!(
+        b.effective_tiling(512, "yolo"),
+        EffectiveTiling {
+            long_distance_in_effect: true,
+            long_distance_inactive_reason: None,
+            discovery_enabled: true,
+            crowd_cascade_enabled: false,
+            grid: TileGridConfig::G3x3,
+            supervisor_width: Some(1536),
+            discovery_cells: vec![3, 7],
+            discovery_revisit_secs: 0,
+            max_per_frame: 0,
+            trigger: None,
+        }
+    );
+}
+
+/// SPEC-093: the mode never switches the crowded-scene cascade on or off;
+/// `tile_enabled` true and a trigger still run it beside discovery.
+#[test]
+fn long_distance_leaves_the_crowd_cascade_to_tile_enabled_and_trigger() {
+    for (tile_enabled, want_cascade) in [(None, false), (Some(false), false), (Some(true), true)] {
+        let b = CameraBehavior {
+            long_distance_mode: true,
+            tile_enabled,
+            tile_trigger: Some(5),
+            ..CameraBehavior::default()
+        };
+        let t = b.effective_tiling(512, "yolo");
+        assert_eq!(
+            (t.discovery_enabled, t.crowd_cascade_enabled, t.trigger),
+            (true, want_cascade, Some(5)),
+            "tile_enabled = {tile_enabled:?}"
+        );
+    }
+}
+
+/// SPEC-093: `tile_enabled` true with no trigger runs no crowd cascade,
+/// whether the mode is in effect or stored on but inactive.
+#[test]
+fn long_distance_tile_enabled_without_a_trigger_runs_no_crowd_cascade() {
+    let b = CameraBehavior {
+        long_distance_mode: true,
+        tile_enabled: Some(true),
+        tile_trigger: None,
+        ..CameraBehavior::default()
+    };
+    for (width, kind, in_effect) in [
+        (512, "yolo", true),
+        (1536, "yolo", false),
+        (512, "ensemble", false),
+    ] {
+        let t = b.effective_tiling(width, kind);
+        assert_eq!(
+            (
+                t.long_distance_in_effect,
+                t.crowd_cascade_enabled,
+                t.trigger
+            ),
+            (in_effect, false, None),
+            "{width} {kind}"
+        );
+    }
+}
+
+/// SPEC-093: an ensemble kind or a detector already 1536 or wider resolves a
+/// stored-on mode, and its discovery crops, off, with a reason (ensemble
+/// first when both apply). The crowd cascade and every saved tiling field
+/// stay as stored.
+fn assert_stored_on_resolves_off(width: u32, kind: &str, reason_names: &str) {
+    let b = CameraBehavior {
+        long_distance_mode: true,
+        ..legacy_tuned()
+    };
+    let t = b.effective_tiling(width, kind);
+    let reason = t
+        .long_distance_inactive_reason
+        .unwrap_or_else(|| panic!("{width} {kind}: a reason is reported"));
+    assert!(reason.contains(reason_names), "{width} {kind}: {reason}");
+    assert_eq!(
+        t,
+        EffectiveTiling {
+            long_distance_inactive_reason: Some(reason),
+            discovery_enabled: false,
+            ..legacy_tuned_tiling()
+        },
+        "{width} {kind}"
+    );
+}
+
+#[test]
+fn long_distance_inactive_on_ensemble_512_turns_discovery_off() {
+    assert_stored_on_resolves_off(512, "ensemble", "ensemble");
+}
+
+#[test]
+fn long_distance_inactive_on_yolo_1536_turns_discovery_off() {
+    assert_stored_on_resolves_off(1536, "yolo", "1536");
+}
+
+#[test]
+fn long_distance_inactive_on_yolo_2048_turns_discovery_off() {
+    assert_stored_on_resolves_off(2048, "yolo", "1536");
+}
+
+#[test]
+fn long_distance_inactive_on_ensemble_1536_turns_discovery_off() {
+    assert_stored_on_resolves_off(1536, "ensemble", "ensemble");
+}
+
+/// SPEC-093: stored off, an ineligible detector reports no reason and keeps
+/// legacy discovery exactly as today.
+#[test]
+fn long_distance_stored_off_keeps_legacy_discovery_on_any_detector() {
+    for (width, kind) in [
+        (512, "ensemble"),
+        (1536, "yolo"),
+        (2048, "yolo"),
+        (1536, "ensemble"),
+    ] {
+        assert_eq!(
+            legacy_tuned().effective_tiling(width, kind),
+            legacy_tuned_tiling(),
+            "{width} {kind}"
+        );
+    }
+}
+
+/// SPEC-093: a stored-on mode that is not in effect leaves the crowd cascade
+/// to `tile_enabled` and the trigger alone.
+#[test]
+fn long_distance_inactive_leaves_the_crowd_cascade_to_tile_enabled_and_trigger() {
+    for (tile_enabled, want_cascade) in [(None, false), (Some(false), false), (Some(true), true)] {
+        let b = CameraBehavior {
+            long_distance_mode: true,
+            tile_enabled,
+            tile_trigger: Some(5),
+            ..CameraBehavior::default()
+        };
+        let t = b.effective_tiling(1536, "yolo");
+        assert_eq!(
+            (t.discovery_enabled, t.crowd_cascade_enabled, t.trigger),
+            (false, want_cascade, Some(5)),
+            "tile_enabled = {tile_enabled:?}"
+        );
+    }
+}
+
+/// SPEC-093: `Config::validate` with an ensemble kind never refuses a camera
+/// that stores the mode on; `tile_enabled` true on ensemble still is.
+#[test]
+fn long_distance_on_with_an_ensemble_kind_still_validates() {
+    let mut cfg = Config::default();
+    cfg.inference.model.kind = "ensemble".into();
+    cfg.cameras.push(
+        toml::from_str(
+            "id = 1\nname = \"c1\"\nurl = \"rtsp://example/cam\"\nlong_distance_mode = true\n",
+        )
+        .unwrap(),
+    );
+    cfg.validate()
+        .expect("the mode alone never rejects ensemble");
+    cfg.cameras[0].behavior.tile_enabled = Some(true);
+    assert!(cfg.validate().is_err(), "the tile_enabled ban is unchanged");
+}
+
 /// `tile_enabled = true` with the global model `kind = "ensemble"`
 /// must be rejected at load time. The ban is per the wedge plan
 /// (`docs/edge-core/M_TILE_REINFER.md`): per-member tile budgeting

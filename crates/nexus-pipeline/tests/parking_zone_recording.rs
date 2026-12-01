@@ -467,6 +467,7 @@ async fn run(s: Scenario, dir: &Path) -> Outcome {
     } else {
         Arc::from(build_tracker(&tracker_cfg))
     };
+    let tiling = cam.behavior.effective_tiling(512, "yolo");
     let handle = spawn_camera(
         cam,
         Arc::new(Cars {
@@ -488,6 +489,7 @@ async fn run(s: Scenario, dir: &Path) -> Outcome {
         nexus_pipeline::StaticAnchorClearRegistry::new(),
         SIZE.0,
         SIZE.1,
+        tiling,
         Arc::new(nexus_pipeline::NoopSightingHook),
         SightingSchedulerConfig::default(),
         Vec::new(),

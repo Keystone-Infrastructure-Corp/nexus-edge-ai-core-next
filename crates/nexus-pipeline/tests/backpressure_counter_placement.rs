@@ -125,6 +125,7 @@ async fn a_slow_analysis_loop_is_counted_as_backpressure_not_reported_healthy() 
     let stats = Arc::new(nexus_pipeline::FrameStatsRegistry::new());
     let detect_calls = Arc::new(AtomicUsize::new(0));
 
+    let tiling = cam.behavior.effective_tiling(512, "yolo");
     let handle = spawn_camera(
         cam,
         Arc::new(SlowDetector {
@@ -145,6 +146,7 @@ async fn a_slow_analysis_loop_is_counted_as_backpressure_not_reported_healthy() 
         nexus_pipeline::StaticAnchorClearRegistry::new(),
         960,
         540,
+        tiling,
         Arc::new(nexus_pipeline::NoopSightingHook),
         nexus_pipeline::supervisor::SightingSchedulerConfig::default(),
         Vec::new(),

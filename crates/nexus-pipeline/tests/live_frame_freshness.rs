@@ -114,6 +114,7 @@ async fn the_wall_keeps_painting_while_inference_never_completes() {
     let cache = Arc::new(LatestFrameCache::new());
     let detect_calls = Arc::new(AtomicUsize::new(0));
 
+    let tiling = cam.behavior.effective_tiling(512, "yolo");
     let handle = spawn_camera(
         cam,
         Arc::new(NeverReturnsDetector {
@@ -134,6 +135,7 @@ async fn the_wall_keeps_painting_while_inference_never_completes() {
         nexus_pipeline::StaticAnchorClearRegistry::new(),
         960,
         540,
+        tiling,
         Arc::new(nexus_pipeline::NoopSightingHook),
         nexus_pipeline::supervisor::SightingSchedulerConfig::default(),
         Vec::new(),

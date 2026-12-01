@@ -307,7 +307,7 @@ pub struct CameraBehavior {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tile_trigger: Option<u32>,
     /// M_TILE_REINFER (G1) — per-frame cap on stage-2 invocations.
-    /// `None` defaults to `3` at the call site (a 2×2 grid yields
+    /// With long-distance mode off, `None` defaults to `3` (a 2×2 grid yields
     /// at most 4 cells; capping at 3 keeps the worst-case latency
     /// budget within one extra detector cost). Operators raise this
     /// to allow more thorough coverage on higher-power boxes, or lower
@@ -315,20 +315,24 @@ pub struct CameraBehavior {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tile_max_per_frame: Option<u32>,
     /// M_TILE_REINFER (G1) — grid preset (square-only to preserve
-    /// 16:9 per cell). `None` defaults to `G2x2` at the call site.
+    /// 16:9 per cell). With long-distance mode off, `None` defaults to `G2x2`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tile_grid: Option<TileGridConfig>,
     /// Discovery crops: row-major cell indices of [`tile_grid`] (`0` =
     /// top-left) that get a stage-2 pass on a schedule even when stage-1
     /// found nothing there. The density cascade above can only re-examine
     /// cells stage-1 already detected in, so it never finds a distant
-    /// object stage-1 missed outright. Needs `tile_enabled = true`; works
-    /// with or without `tile_trigger`. Only adds detail when
+    /// object stage-1 missed outright. With long-distance mode off, needs
+    /// `tile_enabled = true` and non-empty cells; works with or without
+    /// `tile_trigger`. Effective long-distance mode uses a 3×3 grid and
+    /// defaults empty cells to the top row, independently of `tile_enabled`.
+    /// Only adds detail when
     /// [`supervisor_width`] is above the detector input width. Due cells
-    /// are taken first out of `tile_max_per_frame`. Empty = off.
+    /// are taken first out of `tile_max_per_frame`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tile_discovery_cells: Vec<u32>,
-    /// Seconds after which a discovery cell is due again. `None` = 5.
+    /// Seconds after which a discovery cell is due again. `None` uses the
+    /// resolver default: 5 with the mode off, 3 while it is in effect.
     /// The real interval is this plus `ceil(cells / tile_max_per_frame)`
     /// analysed frames, so size it against the camera's analysed fps.
     /// A cell that found something stage-1 missed is re-run on the next
@@ -338,6 +342,12 @@ pub struct CameraBehavior {
     /// too small for the cells they are re-run less often than every frame.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tile_discovery_revisit_secs: Option<u32>,
+    /// SPEC-093 — one switch for far-area discovery crops, resolved with
+    /// the camera's effective detector by [`Self::effective_tiling`].
+    /// Never serialized when false, so a camera that never set it keeps
+    /// its old shape.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub long_distance_mode: bool,
     /// SPEC-089 — how recording activity is decided. `None` (default) is
     /// legacy and is never serialized, so an old core sees no new key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -379,6 +389,94 @@ pub enum TileGridConfig {
     G2x2,
     /// 3 rows × 3 cols = 9 tiles, each at one-third supervisor resolution.
     G3x3,
+}
+
+// SPEC-093 long-distance defaults. Not field-validated: the single-camera
+// trial decides whether they stand.
+const LONG_DISTANCE_SUPERVISOR_WIDTH: u32 = 1536;
+const LONG_DISTANCE_CELLS: [u32; 3] = [0, 1, 2];
+const LONG_DISTANCE_REVISIT_SECS: u32 = 3;
+const LONG_DISTANCE_MAX_PER_FRAME: u32 = 1;
+
+/// SPEC-093 — the tiling a camera runs, from [`CameraBehavior::effective_tiling`].
+/// Every consumer reads this instead of the raw tiling fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveTiling {
+    /// `long_distance_mode` is stored on and the detector allows it.
+    pub long_distance_in_effect: bool,
+    /// Why a stored-on `long_distance_mode` is not in effect; `None` when it
+    /// is stored off or in effect.
+    pub long_distance_inactive_reason: Option<&'static str>,
+    /// Discovery cells are scheduled: by the mode, or by `tile_enabled`
+    /// with cells set while the mode is stored off.
+    pub discovery_enabled: bool,
+    /// The crowded-scene cascade: `tile_enabled` true and a `tile_trigger`
+    /// set, whatever the mode. The trigger is still checked above 0 per frame.
+    pub crowd_cascade_enabled: bool,
+    pub grid: TileGridConfig,
+    /// `behavior.supervisor_width` as the supervisor should read it: `None`
+    /// derives it from the detector width, which still raises a lower value.
+    pub supervisor_width: Option<u32>,
+    /// Cells outside `grid` are still dropped by the scheduler.
+    pub discovery_cells: Vec<u32>,
+    pub discovery_revisit_secs: u32,
+    pub max_per_frame: u32,
+    pub trigger: Option<u32>,
+}
+
+impl CameraBehavior {
+    /// SPEC-093 — the one resolver of this camera's tiling, given its
+    /// effective detector input width and model kind (camera override, else
+    /// core default), which this block does not hold. Never changes `self`.
+    pub fn effective_tiling(&self, detector_width: u32, effective_kind: &str) -> EffectiveTiling {
+        let inactive_reason = if !self.long_distance_mode {
+            None
+        } else if effective_kind == "ensemble" {
+            Some("the effective model kind is ensemble")
+        } else if detector_width >= LONG_DISTANCE_SUPERVISOR_WIDTH {
+            Some("the detector input width is already 1536 or more")
+        } else {
+            None
+        };
+        let crowd_cascade_enabled = self.tile_enabled == Some(true) && self.tile_trigger.is_some();
+        if self.long_distance_mode && inactive_reason.is_none() {
+            return EffectiveTiling {
+                long_distance_in_effect: true,
+                long_distance_inactive_reason: None,
+                discovery_enabled: true,
+                crowd_cascade_enabled,
+                grid: TileGridConfig::G3x3,
+                supervisor_width: Some(LONG_DISTANCE_SUPERVISOR_WIDTH),
+                discovery_cells: if self.tile_discovery_cells.is_empty() {
+                    LONG_DISTANCE_CELLS.to_vec()
+                } else {
+                    self.tile_discovery_cells.clone()
+                },
+                discovery_revisit_secs: self
+                    .tile_discovery_revisit_secs
+                    .unwrap_or(LONG_DISTANCE_REVISIT_SECS),
+                max_per_frame: self
+                    .tile_max_per_frame
+                    .unwrap_or(LONG_DISTANCE_MAX_PER_FRAME),
+                trigger: self.tile_trigger,
+            };
+        }
+        EffectiveTiling {
+            long_distance_in_effect: false,
+            long_distance_inactive_reason: inactive_reason,
+            // A stored-on mode that is not in effect turns its discovery crops off too.
+            discovery_enabled: inactive_reason.is_none()
+                && self.tile_enabled == Some(true)
+                && !self.tile_discovery_cells.is_empty(),
+            crowd_cascade_enabled,
+            grid: self.tile_grid.unwrap_or(TileGridConfig::G2x2),
+            supervisor_width: self.supervisor_width,
+            discovery_cells: self.tile_discovery_cells.clone(),
+            discovery_revisit_secs: self.tile_discovery_revisit_secs.unwrap_or(5),
+            max_per_frame: self.tile_max_per_frame.unwrap_or(3),
+            trigger: self.tile_trigger,
+        }
+    }
 }
 
 /// SPEC-089 per-camera recording activity mode.
@@ -502,7 +600,15 @@ impl CameraConfig {
     /// zone needs the policy, so a save never silently falls back to legacy.
     /// A parking zone filters nothing, so a minimum-area override on it is
     /// refused rather than silently ignored.
+    ///
+    /// SPEC-093: a `tile_discovery_cells` index above 8 is refused; cells are
+    /// row-major indices of at most a 3×3 grid.
     pub fn validate_finite(&self) -> Result<(), String> {
+        if let Some(cell) = self.behavior.tile_discovery_cells.iter().find(|c| **c > 8) {
+            return Err(format!(
+                "tile_discovery_cells index {cell} is above 8 (a 3×3 grid has cells 0..=8)"
+            ));
+        }
         let parking_zone = self.zones.iter().any(|z| z.kind == ZoneKind::Parking);
         match &self.behavior.parking_policy_v2 {
             None if parking_zone => {

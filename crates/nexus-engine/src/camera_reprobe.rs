@@ -198,11 +198,15 @@ fn parse_wxh(s: &str) -> Option<(u32, u32)> {
 /// Pixel count of the supervisor frame this camera's analysis will run
 /// at, which is the floor a substream has to clear.
 ///
-/// `default_detector_width` is the engine's `inference.model.input_width`,
-/// the width a camera with no model override analyses at: the same
-/// value the reconciler sizes the camera's supervisor with.
-pub fn supervisor_pixels_for(cam: &CameraConfig, default_detector_width: u32) -> u64 {
-    let (w, h) = crate::reconciler::supervisor_dims_for(cam, default_detector_width);
+/// `router` is the engine's running inference router and
+/// `default_detector_width` its active `inference.model` input width: the
+/// same values the reconciler sizes the camera's supervisor with.
+pub fn supervisor_pixels_for(
+    cam: &CameraConfig,
+    router: &nexus_inference::InferenceRouter,
+    default_detector_width: u32,
+) -> u64 {
+    let (w, h) = crate::reconciler::supervisor_dims_for(cam, router, default_detector_width);
     u64::from(w) * u64::from(h)
 }
 
@@ -212,6 +216,25 @@ mod tests {
     use crate::discovery::onvif_media::MediaStream;
     use nexus_config::{CameraBehavior, CameraDetector, CameraIngest, CameraOnvif, CameraTalkDown};
     use url::Url;
+
+    /// The engine's router with a `kind` default at `width`, booted with
+    /// `cameras`, so it builds their overrides' layers.
+    fn router(
+        kind: &str,
+        width: u32,
+        cameras: &[CameraConfig],
+    ) -> nexus_inference::InferenceRouter {
+        let inference = nexus_config::InferenceConfig {
+            backend: nexus_config::InferenceBackendKind::InProcess,
+            model: nexus_config::ModelConfig {
+                kind: kind.into(),
+                input_width: width,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        nexus_inference::InferenceRouter::build(&inference, cameras).expect("router")
+    }
 
     fn redact(s: &str) -> String {
         s.replace("secret", "<redacted>")
@@ -375,6 +398,77 @@ mod tests {
         assert!(p.reason.unwrap().contains("shift your zones"));
     }
 
+    /// SPEC-093 — the floor resolves long-distance mode with the engine's
+    /// default kind and width when the camera has no override, and with its
+    /// whole override when it has one.
+    #[test]
+    fn the_long_distance_floor_follows_the_inherited_or_overridden_detector() {
+        let shaped = |mode: bool, kind: Option<&str>, width: u32| {
+            let mut c = cam(None);
+            c.behavior.long_distance_mode = mode;
+            c.detector.model_override = kind.map(|k| nexus_config::ModelConfig {
+                kind: k.into(),
+                input_width: width,
+                ..Default::default()
+            });
+            c
+        };
+        for (what, cam, default_width, default_kind, want) in [
+            (
+                "inherited ensemble",
+                shaped(true, None, 0),
+                512,
+                "ensemble",
+                512 * 288,
+            ),
+            (
+                "inherited full width",
+                shaped(true, None, 0),
+                1536,
+                "mock",
+                1536 * 864,
+            ),
+            (
+                "inherited eligible",
+                shaped(true, None, 0),
+                512,
+                "mock",
+                1536 * 864,
+            ),
+            (
+                "an eligible override over an ensemble default",
+                shaped(true, Some("mock"), 512),
+                512,
+                "ensemble",
+                1536 * 864,
+            ),
+            (
+                "an ensemble override over an eligible default",
+                shaped(true, Some("ensemble"), 640),
+                512,
+                "mock",
+                640 * 360,
+            ),
+            (
+                "the mode off",
+                shaped(false, None, 0),
+                512,
+                "mock",
+                512 * 288,
+            ),
+        ] {
+            assert_eq!(
+                supervisor_pixels_for(
+                    &cam,
+                    &router(default_kind, default_width, std::slice::from_ref(&cam)),
+                    default_width
+                ),
+                want,
+                "{what}"
+            );
+        }
+    }
+
     /// The floor a substream is ranked against: the camera's supervisor
     /// frame, at the engine's default detector width when the camera has
     /// no model override.
@@ -424,8 +518,31 @@ mod tests {
                 512,
                 1024 * 576,
             ),
+            (
+                "long-distance mode in effect on the default",
+                shaped(&|c| c.behavior.long_distance_mode = true),
+                512,
+                1536 * 864,
+            ),
+            (
+                "long-distance mode in effect over an ignored supervisor_width",
+                shaped(&|c| {
+                    c.behavior.long_distance_mode = true;
+                    c.behavior.supervisor_width = Some(1024);
+                }),
+                512,
+                1536 * 864,
+            ),
         ] {
-            assert_eq!(supervisor_pixels_for(&cam, default_width), want, "{what}");
+            assert_eq!(
+                supervisor_pixels_for(
+                    &cam,
+                    &router("mock", default_width, std::slice::from_ref(&cam)),
+                    default_width
+                ),
+                want,
+                "{what}"
+            );
         }
     }
 }
