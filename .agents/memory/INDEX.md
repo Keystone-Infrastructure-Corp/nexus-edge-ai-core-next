@@ -10,3 +10,4 @@ Cross-repo and agent-behaviour notes live in `nexus-home/.agents/memory/INDEX.md
 - [defender-holds-test-binary-udp](defender-holds-test-binary-udp.md): Defender can hold UDP from fresh test binaries on a Mac
 - [edge-e2e-shared-sidecar](edge-e2e-shared-sidecar.md): concurrent ui e2e runs share one sidecar file; give each its own TMPDIR
 - [recording-delivery-fixture-clock](recording-delivery-fixture-clock.md): a fixed-date recording-delivery test that also writes at the real clock expires after 7 days
+- [talkdown-ice-on-a-core](talkdown-ice-on-a-core.md): see why live talk-down ICE fails on a core; `cargo test talkdown` skips the `talk_down_live_*` tests
