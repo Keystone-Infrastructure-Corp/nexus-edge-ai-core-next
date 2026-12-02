@@ -128,8 +128,9 @@ jobs:
 
       # checkout only writes inside the workspace; move it beside the repo so
       # `../nexus-home` resolves as it does locally.
-      # Sparse: the plugin and its catalog, the shared skills, hooks and helpers, and the
-      # factory routing and dependency manifest; reference/ and .agents/memory/ stay private.
+      # Sparse: the plugin and its catalog, the shared skills, hooks and helpers, the
+      # factory routing and dependency manifest, and ci/ for the canonical ci/REVIEW.md;
+      # reference/ and .agents/memory/ stay private.
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: ${{ github.repository_owner }}/nexus-home
@@ -142,6 +143,7 @@ jobs:
             .agents/skills
             hooks
             bin
+            ci
             factory
       - run: mv .nexus-home ../nexus-home
 
@@ -162,6 +164,7 @@ jobs:
                    .agents/skills/implement-loop-core/SKILL.md bin/nx-il hooks; do
             [ -e "$tooling_root/$f" ] || missing="$missing $f"
           done
+          [ -f "$tooling_root/ci/REVIEW.md" ] || missing="$missing ci/REVIEW.md"
           if [ -n "$missing" ]; then
             echo "::error::nexus-home $got lacks:$missing"
             exit 1
