@@ -9,8 +9,10 @@
 //! ```
 //!
 //! The SFU is the offerer. [`TalkdownReceiver::answer`] takes its offer and
-//! returns the answer with every gathered candidate baked in, because the
-//! answer travels back in one RPC response (no trickle).
+//! returns the answer as soon as it is set, with no candidates: the SFU is
+//! ICE-lite and learns our addresses from the checks, and it holds its replies
+//! until it has the answer, so waiting for gathering lets the checks expire
+//! (BUG-353).
 //!
 //! Gated behind `gstreamer-webrtc`, like [`crate::webrtc`], whose ICE server
 //! handling it shares.
@@ -44,8 +46,8 @@ pub struct TalkdownReceiver {
 
 impl TalkdownReceiver {
     /// Answer the SFU's `offer_sdp` with a receive-only audio leg. Returns the
-    /// answer SDP once ICE gathering completes, and the channel the decoded
-    /// frames arrive on once media flows. Fails if that takes over `timeout`.
+    /// answer SDP without waiting for ICE gathering, and the channel the decoded
+    /// frames arrive on once media flows. Fails if answering takes over `timeout`.
     /// Errors never contain the SDP: it carries ICE credentials.
     pub async fn answer(
         offer_sdp: &str,
@@ -115,7 +117,11 @@ async fn negotiate(
         .await?
         .and_then(|s| s.get::<gst_webrtc::WebRTCSessionDescription>("answer").ok())
         .ok_or_else(|| WebRtcError::Sdp("create-answer: no answer".into()))?;
-    local_sdp_when_gathered(webrtc, &answer).await
+    promised(webrtc, "set-local-description", &answer).await?;
+    answer
+        .sdp()
+        .as_text()
+        .map_err(|e| WebRtcError::Sdp(format!("as_text: {e}")))
 }
 
 /// Adopt `desc` as the local description and return it once ICE gathering
@@ -328,10 +334,6 @@ mod tests {
                 .await
                 .unwrap();
         assert!(answer.contains("a=recvonly"), "{answer}");
-        assert!(
-            answer.contains("a=candidate:"),
-            "candidates baked in: {answer}"
-        );
         sender.set_answer(&answer).await.unwrap();
 
         // Opus starts with a few quiet frames; the tone (about -6 dBFS) follows.
@@ -353,6 +355,33 @@ mod tests {
         })
         .await;
         assert!(closed.is_ok(), "dropping the leg closes its frame channel");
+    }
+
+    /// The ICE-lite SFU holds its check replies until it has the answer, and
+    /// libnice abandons a check after about 2 s (BUG-353): the answer must not
+    /// wait for gathering, which a silent STUN server stretches to seconds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn talkdown_receiver_answers_before_ice_gathering_completes() {
+        let missing = missing_elements();
+        if !missing.is_empty() {
+            eprintln!("SKIPPED: GStreamer elements missing: {missing:?}");
+            return;
+        }
+        let (_sender, offer) = ToneSender::offer().await.unwrap();
+        // TEST-NET-1 (RFC 5737): never answers.
+        let silent_stun = IceServerCfg {
+            urls: vec!["stun:192.0.2.1:3478".into()],
+            username: None,
+            credential: None,
+        };
+        let started = Instant::now();
+        let (_leg, answer, _frames) =
+            TalkdownReceiver::answer(&offer, &[silent_stun], Duration::from_secs(5))
+                .await
+                .unwrap();
+        let took = started.elapsed();
+        assert!(took < Duration::from_millis(500), "answered after {took:?}");
+        assert!(answer.contains("a=recvonly"), "{answer}");
     }
 
     #[tokio::test]

@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::sip::{SipCall, TalkdownError};
 
-/// How long the edge has to answer the SFU's offer, ICE gathering included.
+/// How long the edge has to answer the SFU's offer.
 const NEGOTIATE_TIMEOUT: Duration = Duration::from_secs(5);
 /// No audio for this long ends the session: the browser went away, or the
 /// connection never came up.
