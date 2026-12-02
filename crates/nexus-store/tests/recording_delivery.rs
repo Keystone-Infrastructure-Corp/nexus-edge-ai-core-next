@@ -508,6 +508,10 @@ async fn recording_delivery_counts_a_transfer_after_a_pre_transfer_failure_as_re
 /// after a recorded failure is a retry.
 #[tokio::test]
 async fn recording_delivery_counts_every_retry_attempt_and_failure() {
+    // `mark_alert_clip_ready` writes at the real clock and prunes buckets a
+    // week older, so the fixed `at` date would expire: use two days ago.
+    let day = (Utc::now() - Duration::days(2)).date_naive();
+    let at = |h, m, s| day.and_hms_opt(h, m, s).unwrap().and_utc();
     let (store, _dir) = fresh_store().await;
     cold_backend(&store).await;
     let id = closed_clip(&store, 1, at(10, 0, 0), 1_000, true).await;
@@ -1251,6 +1255,9 @@ async fn recording_delivery_windows_align_to_minute_and_hour_boundaries() {
 /// into the ordinary totals.
 #[tokio::test]
 async fn recording_delivery_totals_two_cameras_and_keeps_alert_separate() {
+    // Two days ago, as in `recording_delivery_counts_every_retry_attempt_and_failure`.
+    let day = (Utc::now() - Duration::days(2)).date_naive();
+    let at = |h, m, s| day.and_hms_opt(h, m, s).unwrap().and_utc();
     let (store, _dir) = fresh_store().await;
     cold_backend(&store).await;
     let one = closed_clip(&store, 1, at(10, 0, 0), 1_000, true).await;
