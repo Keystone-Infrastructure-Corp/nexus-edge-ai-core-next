@@ -268,10 +268,23 @@ if [ -f "$C" ]; then
     bad "nexus-home checkout lacks ref: \${{ env.NEXUS_HOME_SHA }} with a full 40-hex job pin (got '$pin')"
   fi
   sparse="$(awk '/sparse-checkout: \|$/ { f = 1; next } f { if ($0 !~ /^            [^ ]/) exit; sub(/^ +/, ""); print }' <<<"$nh" | sort | tr '\n' ' ')"
-  if [ "$sparse" = ".agents/skills .claude-plugin bin factory hooks " ] && ! grep -q 'sparse-checkout-cone-mode' <<<"$nh"; then
-    ok "nexus-home sparse checkout adds factory/ and keeps reference/ and .agents/memory/ out"
+  if [ "$sparse" = ".agents/skills .claude-plugin bin ci factory hooks " ] && ! grep -q 'sparse-checkout-cone-mode' <<<"$nh"; then
+    ok "nexus-home sparse checkout adds factory/ and ci/ and keeps reference/ and .agents/memory/ out"
   else
-    bad "nexus-home sparse checkout is '$sparse', want .agents/skills .claude-plugin bin factory hooks in cone mode"
+    bad "nexus-home sparse checkout is '$sparse', want .agents/skills .claude-plugin bin ci factory hooks in cone mode"
+  fi
+  # Those paths, applied in cone mode as actions/checkout does, materialize the canonical
+  # review file and no private path.
+  G="$TMP/sparse"; git init -q "$G"
+  mkdir -p "$G"/{ci,reference,.agents/memory,.agents/skills/s}
+  touch "$G/ci/REVIEW.md" "$G/reference/x" "$G/.agents/memory/x" "$G/.agents/skills/s/SKILL.md"
+  git -C "$G" add -A && git -C "$G" -c user.name=t -c user.email=t@t commit -qm s
+  read -ra sp <<<"$sparse"
+  if git -C "$G" sparse-checkout set --cone "${sp[@]}" >/dev/null 2>&1 && [ -f "$G/ci/REVIEW.md" ] &&
+     [ ! -e "$G/reference" ] && [ ! -e "$G/.agents/memory" ]; then
+    ok "cone-mode sparse checkout brings ci/REVIEW.md and leaves reference/ and .agents/memory/ out"
+  else
+    bad "cone-mode sparse checkout of '$sparse' lacks ci/REVIEW.md or brings a private path"
   fi
   plugins="$(awk '/^ *plugins: \|$/ { f = 1; next } f { if ($0 !~ /^            [^ ]/) exit; sub(/^ +/, ""); print }' "$C" | sort | tr '\n' ' ')"
   if [ "$plugins" = "nexus@nexus-home ponytail@nexus-home superpowers@nexus-home " ]; then
@@ -287,18 +300,19 @@ if [ -f "$C" ]; then
     bad "the tooling check must sit between the nexus-home move and the claude-code-action step (lines '$m' '$k' '$a')"
   fi
 
-  # The check fails a source at another commit, without its factory policy, catalog or
-  # core, or carrying private paths, and an extension that needs a newer core. On success
-  # it exports the physical source path as NEXUS_HOME.
+  # The check fails a source at another commit, without its factory policy, catalog,
+  # core or canonical review file, or carrying private paths, and an extension that needs
+  # a newer core. On success it exports the physical source path as NEXUS_HOME.
   if script "$C" "Check the Nexus tooling source" NEXUS_HOME_SHA; then
     H="$TMP/ws/nexus-home"; W="$TMP/ws/repo"
     for c in "complete|pass" "wrong revision|fail" "no factory routing|fail" "no dependency manifest|fail" \
-             "no Claude catalog|fail" "no implement-loop core|fail" "private reference/|fail" \
+             "no Claude catalog|fail" "no implement-loop core|fail" "no canonical review|fail" \
+             "canonical review is a directory|fail" "private reference/|fail" \
              "private .agents/memory/|fail" "extension needs a newer core|fail" "no extension config|pass"; do
       IFS='|' read -r name want <<<"$c"
-      rm -rf "$TMP/ws"; mkdir -p "$W/.agents" "$H"/{.claude-plugin,factory,hooks,bin,.agents/skills/implement-loop-core}
+      rm -rf "$TMP/ws"; mkdir -p "$W/.agents" "$H"/{.claude-plugin,factory,hooks,bin,ci,.agents/skills/implement-loop-core}
       touch "$H/.claude-plugin/marketplace.json" "$H/factory/routing.md" "$H/factory/dependencies.json" \
-        "$H/hooks/hooks.json" "$H/.agents/skills/implement-loop-core/SKILL.md"
+        "$H/hooks/hooks.json" "$H/ci/REVIEW.md" "$H/.agents/skills/implement-loop-core/SKILL.md"
       # Stand-in for nx-il check-core: logs its call and passes when requires-core <= 3.
       printf '#!/usr/bin/env bash\necho "$*" >>"%s"\n[ "$(sed -n "s/^requires-core: *//p" "$3")" -le 3 ]\n' "$TMP/nxil.log" >"$H/bin/nx-il"
       chmod +x "$H/bin/nx-il"
@@ -311,6 +325,8 @@ if [ -f "$C" ]; then
         "no dependency manifest") rm "$H/factory/dependencies.json" ;;
         "no Claude catalog") rm "$H/.claude-plugin/marketplace.json" ;;
         "no implement-loop core") rm "$H/.agents/skills/implement-loop-core/SKILL.md" ;;
+        "no canonical review") rm "$H/ci/REVIEW.md" ;;
+        "canonical review is a directory") rm "$H/ci/REVIEW.md"; mkdir "$H/ci/REVIEW.md" ;;
         "private reference/") mkdir "$H/reference" ;;
         "private .agents/memory/") mkdir "$H/.agents/memory" ;;
         "extension needs a newer core") echo 'requires-core: 9' >"$W/.agents/implement-loop.config" ;;
