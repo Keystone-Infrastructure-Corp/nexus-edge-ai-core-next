@@ -45,6 +45,7 @@ import {
 } from "@/lib/decodeCapacity";
 import { CameraEditor } from "@/components/cameras/camera-editor";
 import { DiscoverySheet } from "@/components/cameras/discovery-sheet";
+import { useCanWriteCameras } from "@/lib/auth";
 
 const EMPTY_CAMERA: CameraConfig = {
   // 0 is the sentinel for "no server-assigned id yet". The
@@ -93,6 +94,7 @@ export function CamerasPage() {
   const [editorOpen, setEditorOpen] = useState(false);
   const [editing, setEditing] = useState<CameraConfig | null>(null);
   const [discoveryOpen, setDiscoveryOpen] = useState(false);
+  const canWrite = useCanWriteCameras();
 
   const cameras = camerasQuery.data ?? [];
 
@@ -213,14 +215,18 @@ export function CamerasPage() {
         <div className="flex flex-wrap items-center gap-2">
           <FleetManagedBadge category="text_prompts" />
           <FleetManagedBadge category="detector_config" />
-          <Button variant="outline" onClick={() => setDiscoveryOpen(true)}>
-            <Radar className="mr-2 h-4 w-4" />
-            Discover
-          </Button>
-          <Button onClick={openNew}>
-            <Plus className="mr-2 h-4 w-4" />
-            Add camera
-          </Button>
+          {canWrite ? (
+            <>
+              <Button variant="outline" onClick={() => setDiscoveryOpen(true)}>
+                <Radar className="mr-2 h-4 w-4" />
+                Discover
+              </Button>
+              <Button onClick={openNew}>
+                <Plus className="mr-2 h-4 w-4" />
+                Add camera
+              </Button>
+            </>
+          ) : null}
         </div>
       </header>
 
@@ -303,6 +309,7 @@ function CameraRow({
   onEdit: () => void;
 }) {
   const qc = useQueryClient();
+  const canWrite = useCanWriteCameras();
   const delMutation = useMutation({
     mutationFn: (id: number) => deleteCamera(id),
     onSuccess: () =>
@@ -358,20 +365,22 @@ function CameraRow({
           <Button size="sm" variant="ghost" onClick={onEdit}>
             <Pencil className="h-4 w-4" />
           </Button>
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => {
-              if (
-                confirm(`Delete camera ${id}? This cannot be undone.`)
-              ) {
-                delMutation.mutate(camera.id);
-              }
-            }}
-            disabled={delMutation.isPending}
-          >
-            <Trash2 className="h-4 w-4" />
-          </Button>
+          {canWrite ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => {
+                if (
+                  confirm(`Delete camera ${id}? This cannot be undone.`)
+                ) {
+                  delMutation.mutate(camera.id);
+                }
+              }}
+              disabled={delMutation.isPending}
+            >
+              <Trash2 className="h-4 w-4" />
+            </Button>
+          ) : null}
         </div>
       </td>
     </tr>

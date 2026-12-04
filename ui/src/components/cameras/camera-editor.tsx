@@ -57,7 +57,7 @@ import {
   decodeSummaryText,
   decodeVerdictPresentation,
 } from "@/lib/decodeCapacity";
-import { useSession } from "@/lib/auth";
+import { useCanWriteCameras, useSession } from "@/lib/auth";
 import { detectorInputFor, supervisorDimsFor } from "@/lib/supervisor-frame";
 import {
   deriveZoneApplication,
@@ -468,6 +468,7 @@ export function CameraEditor({
   onSaved: (created: boolean) => void;
 }) {
   const qc = useQueryClient();
+  const canWrite = useCanWriteCameras();
   const [draft, setDraft] = useState<CameraConfig>(camera);
   // The full-config write base: the camera as last saved here, or as opened.
   // A save sends every field the draft has not changed from it as saved by
@@ -939,9 +940,11 @@ export function CameraEditor({
           <Button variant="outline" onClick={onClose}>
             Cancel
           </Button>
-          <Button onClick={onSubmit} disabled={saving || checking}>
-            {saving || checking ? "Saving…" : "Save"}
-          </Button>
+          {canWrite ? (
+            <Button onClick={onSubmit} disabled={saving || checking}>
+              {saving || checking ? "Saving…" : "Save"}
+            </Button>
+          ) : null}
         </>
       }
     >
@@ -1922,6 +1925,7 @@ function buildPromptSuggestions(
 
 function CameraVisualPromptsEditor({ cameraId }: { cameraId: string }) {
   const qc = useQueryClient();
+  const canWrite = useCanWriteCameras();
   const attachmentsQuery = useQuery({
     queryKey: ["cameras", cameraId, "visual-prompts"],
     queryFn: () => listCameraVisualPrompts(cameraId),
@@ -1969,14 +1973,16 @@ function CameraVisualPromptsEditor({ cameraId }: { cameraId: string }) {
                   <span className="font-mono">{a.visual_prompt_id}</span> ·{" "}
                   <span className="text-muted-foreground">{a.label}</span>
                 </span>
-                <button
-                  type="button"
-                  onClick={() => detachMutation.mutate(a.visual_prompt_id)}
-                  className="rounded-sm p-1 hover:bg-muted"
-                  aria-label="Detach"
-                >
-                  <X className="h-3 w-3" />
-                </button>
+                {canWrite ? (
+                  <button
+                    type="button"
+                    onClick={() => detachMutation.mutate(a.visual_prompt_id)}
+                    className="rounded-sm p-1 hover:bg-muted"
+                    aria-label="Detach"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                ) : null}
               </li>
             ))}
           </ul>
@@ -1999,13 +2005,15 @@ function CameraVisualPromptsEditor({ cameraId }: { cameraId: string }) {
                   <span className="font-mono">{vp.id}</span> ·{" "}
                   <span className="text-muted-foreground">{vp.name}</span>
                 </span>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => attachMutation.mutate(vp.id)}
-                >
-                  Attach
-                </Button>
+                {canWrite ? (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => attachMutation.mutate(vp.id)}
+                  >
+                    Attach
+                  </Button>
+                ) : null}
               </li>
             ))}
           </ul>
