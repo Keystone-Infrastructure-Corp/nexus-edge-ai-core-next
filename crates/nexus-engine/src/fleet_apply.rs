@@ -103,7 +103,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::api::{ApiError, ApiState};
-use crate::auth::require_role::SessionContext;
+use crate::auth::require_role::AdminContext;
 
 /// Inbound body for `POST /v1/admin/fleet/{category}`.
 #[derive(Debug, Deserialize)]
@@ -231,9 +231,11 @@ pub async fn post_admin_fleet_apply(
     Path(category): Path<String>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: Option<SessionContext>,
+    // Admin, not operator: the categories include rules, admin-only since BUG-333.
+    admin: AdminContext,
     Json(req): Json<FleetApplyReq>,
 ) -> Result<Response, ApiError> {
+    let session = Some(admin.0);
     let library = s
         .talkdown
         .library()

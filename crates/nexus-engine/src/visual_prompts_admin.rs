@@ -442,8 +442,9 @@ pub async fn attach_camera_visual_prompt(
     Path((camera_id, visual_prompt_id)): Path<(CameraId, VisualPromptId)>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
-    session: Option<crate::auth::require_role::SessionContext>,
+    operator: crate::auth::require_role::OperatorContext,
 ) -> Result<StatusCode, ApiError> {
+    let session = Some(operator.0);
     match s
         .store
         .attach_camera_visual_prompt(camera_id, visual_prompt_id)
@@ -478,8 +479,9 @@ pub async fn detach_camera_visual_prompt(
     Path((camera_id, visual_prompt_id)): Path<(CameraId, VisualPromptId)>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
-    session: Option<crate::auth::require_role::SessionContext>,
+    operator: crate::auth::require_role::OperatorContext,
 ) -> Result<StatusCode, ApiError> {
+    let session = Some(operator.0);
     match s
         .store
         .detach_camera_visual_prompt(camera_id, visual_prompt_id)

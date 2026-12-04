@@ -7255,6 +7255,134 @@ mod tests {
         }
     }
 
+    /// The same owner rule for the other routes that change a camera's
+    /// configuration: attaching or detaching a visual prompt needs an
+    /// operator, and a fleet apply, whose categories include the admin-only
+    /// rules (BUG-333), needs an admin. A viewer gets 403 and an unknown role
+    /// 401, with nothing written; the cloud tunnel's no-role bearer and an
+    /// admin pass all three.
+    #[tokio::test]
+    async fn visual_prompt_attach_and_fleet_apply_refuse_a_viewer() {
+        const SECRET: &[u8] = b"camera-config-role-secret";
+        fn req(method: Method, uri: &str, token: &str, body: &serde_json::Value) -> Request<Body> {
+            let mut r = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            r.extensions_mut().insert(ConnectInfo(remote_peer()));
+            r
+        }
+        let (app, store, _dir) = build_test_router(Some(SECRET)).await;
+        store
+            .upsert_camera(&fleet_test_camera(1, "front"))
+            .await
+            .unwrap();
+        let embedding = [0.1f32, 0.2, 0.3];
+        let mut ids = Vec::new();
+        for name in ["attached", "spare"] {
+            let id = store
+                .create_visual_prompt(&nexus_store::NewVisualPrompt {
+                    name,
+                    description: None,
+                    image_path: "/tmp/vp.jpg",
+                    image_sha256: name,
+                    embedding: &embedding,
+                    encoder_model_id: "test",
+                })
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+        let (attached, spare) = (ids[0], ids[1]);
+        store
+            .attach_camera_visual_prompt(1, attached)
+            .await
+            .unwrap();
+        let attach = format!("/api/v1/admin/cameras/1/visual-prompts/{spare}");
+        let detach = format!("/api/v1/admin/cameras/1/visual-prompts/{attached}");
+        let fleet_uri = "/api/v1/admin/fleet/rules";
+        // A payload the admin apply below accepts, so a refusal is the gate.
+        let fleet = serde_json::json!({ "effective": [{
+            "id": "fleet-1",
+            "name": "Fleet rule",
+            "when": "object.label == 'person'",
+            "severity": "low",
+            "enabled": true,
+        }] });
+        let empty = serde_json::Value::Null;
+
+        let refused = [
+            (Method::POST, attach.as_str(), &empty),
+            (Method::DELETE, detach.as_str(), &empty),
+            (Method::POST, fleet_uri, &fleet),
+        ];
+        for (who, want) in [
+            ("viewer", StatusCode::FORBIDDEN),
+            ("superuser", StatusCode::UNAUTHORIZED),
+        ] {
+            let token = sign_role_jwt(SECRET, who);
+            for (m, uri, body) in &refused {
+                let res = app
+                    .clone()
+                    .oneshot(req(m.clone(), uri, &token, body))
+                    .await
+                    .unwrap();
+                assert_eq!(res.status(), want, "{who} {m} {uri}");
+            }
+        }
+        let operator = sign_role_jwt(SECRET, "operator");
+        let res = app
+            .clone()
+            .oneshot(req(Method::POST, fleet_uri, &operator, &fleet))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "operator fleet apply");
+        assert_eq!(
+            store.list_camera_visual_prompt_ids(1).await.unwrap(),
+            vec![attached],
+            "a refused request changed the camera's visual prompts"
+        );
+        assert!(
+            store.list_rules().await.unwrap().is_empty(),
+            "a refused fleet apply wrote rules"
+        );
+
+        for (who, token, fleet_too) in [
+            ("operator", operator, false),
+            ("admin", sign_role_jwt(SECRET, "admin"), true),
+            ("no-role", sign_admin_jwt(SECRET), true),
+        ] {
+            let mut steps = vec![
+                (
+                    Method::POST,
+                    attach.as_str(),
+                    &empty,
+                    StatusCode::NO_CONTENT,
+                ),
+                (
+                    Method::DELETE,
+                    attach.as_str(),
+                    &empty,
+                    StatusCode::NO_CONTENT,
+                ),
+            ];
+            if fleet_too {
+                steps.push((Method::POST, fleet_uri, &fleet, StatusCode::OK));
+            }
+            for (m, uri, body, want) in steps {
+                let res = app
+                    .clone()
+                    .oneshot(req(m.clone(), uri, &token, body))
+                    .await
+                    .unwrap();
+                assert_eq!(res.status(), want, "{who} {m} {uri}");
+            }
+        }
+    }
+
     // ===============================================================
     // Phase 7.6 · Step 7.6.3 — ONVIF device-control admin routes
     // ===============================================================
