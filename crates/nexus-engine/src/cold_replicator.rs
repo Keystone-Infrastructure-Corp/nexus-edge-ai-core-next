@@ -376,6 +376,24 @@ pub async fn run_cold_replicator(
 /// [`BATCH_SIZE`] pending clips. Single-shot: returns to the
 /// `select!` after one batch so other triggers (shutdown, bus) get
 /// a chance.
+/// Reserved registry handle the cloud tunnel installs (see `cloud_tunnel.rs`).
+pub(crate) const CLOUD_HANDLE: &str = "cloud";
+/// Backend kind the cloud tunnel installs under [`CLOUD_HANDLE`].
+pub(crate) const CLOUD_KIND: &str = "azure_blob";
+
+/// True for `storage_backends` rows `build_backend` cannot build at boot by
+/// design: the implicit hot `local` backend and the tunnel-installed cloud
+/// backend. Not worth a WARN.
+pub(crate) fn expected_unbuildable_at_boot(handle: &str, kind: &str) -> bool {
+    kind == "local" || (handle == CLOUD_HANDLE && kind == CLOUD_KIND)
+}
+
+/// True when a handle missing from the registry is normal: the cloud tunnel
+/// installs [`CLOUD_HANDLE`] shortly after boot.
+pub(crate) fn missing_backend_is_expected(handle: &str) -> bool {
+    handle == CLOUD_HANDLE
+}
+
 async fn tick(
     cfg: &ColdReplicatorConfig,
     store: &Arc<Store>,
@@ -405,10 +423,17 @@ async fn tick(
     let Some(backend) = registry.get(handle) else {
         // Configured-but-unhydrated. Logged so the operator
         // notices, but the next backends-changed event will fix it.
-        warn!(
-            handle,
-            "cold replicator: configured backend not in registry; skipping tick"
-        );
+        if missing_backend_is_expected(handle) {
+            debug!(
+                handle,
+                "cold replicator: backend not installed yet; skipping tick"
+            );
+        } else {
+            warn!(
+                handle,
+                "cold replicator: configured backend not in registry; skipping tick"
+            );
+        }
         return;
     };
 
@@ -1301,6 +1326,16 @@ enum UploadError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boot_warn_decisions() {
+        assert!(expected_unbuildable_at_boot("local", "local"));
+        assert!(expected_unbuildable_at_boot(CLOUD_HANDLE, CLOUD_KIND));
+        assert!(!expected_unbuildable_at_boot("nas", "lan"));
+        assert!(!expected_unbuildable_at_boot("nas", "azure_blob"));
+        assert!(missing_backend_is_expected(CLOUD_HANDLE));
+        assert!(!missing_backend_is_expected("nas"));
+    }
     use async_trait::async_trait;
     use chrono::Duration as ChronoDuration;
     use nexus_bus::BroadcastBus;
