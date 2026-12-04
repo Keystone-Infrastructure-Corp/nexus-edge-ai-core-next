@@ -1465,9 +1465,10 @@ async fn reprobe_apply(
     State(s): State<ApiState>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: Option<crate::auth::require_role::SessionContext>,
+    operator: crate::auth::require_role::OperatorContext,
     Json(req): Json<ReprobeRequest>,
 ) -> Result<Json<Vec<crate::camera_reprobe::ReprobeProposal>>, ApiError> {
+    let session = Some(operator.0);
     let ids = req.camera_ids.unwrap_or_default();
     let probed = run_reprobe(&s, Some(&ids)).await?;
     // One read for the whole batch. Re-reading inside the loop made this
@@ -7076,7 +7077,8 @@ mod tests {
     /// an operator session. A viewer bearer gets 403 at every local route and
     /// `/v1/admin` mirror, and a bearer with a role the engine does not know
     /// gets 401, with nothing written; operator, admin and a no-role bearer
-    /// (the cloud tunnel's passthrough) write through both.
+    /// (the cloud tunnel's passthrough) write through both. The reprobe apply,
+    /// which rewrites a camera's analysis URL, is held to the same rule.
     #[tokio::test]
     async fn camera_writes_require_operator_role() {
         use axum::body::to_bytes;
@@ -7117,6 +7119,7 @@ mod tests {
             "recording_policy": { "mode": "shadow" },
             "expected_recording_policy_revision": seeded["recording_policy_revision"],
         });
+        let reprobe = serde_json::json!({ "camera_ids": [id] });
         let refused = [
             (Method::POST, "/api/v1/cameras".to_string(), &camera),
             (Method::POST, "/api/v1/admin/cameras".to_string(), &camera),
@@ -7142,6 +7145,11 @@ mod tests {
                 Method::DELETE,
                 format!("/api/v1/admin/cameras/{id}"),
                 &empty,
+            ),
+            (
+                Method::POST,
+                "/api/v1/admin/cameras/reprobe/apply".to_string(),
+                &reprobe,
             ),
         ];
         let before = serde_json::to_value(store.list_cameras().await.unwrap()).unwrap();
@@ -7169,6 +7177,26 @@ mod tests {
             ("admin", sign_role_jwt(SECRET, "admin")),
             ("no-role", legacy.clone()),
         ] {
+            // The seeded camera has no ONVIF endpoint, so nothing is probed
+            // or written; only the role gate is under test here.
+            let res = app
+                .clone()
+                .oneshot(req(
+                    Method::POST,
+                    "/api/v1/admin/cameras/reprobe/apply",
+                    &token,
+                    &reprobe,
+                ))
+                .await
+                .unwrap();
+            assert!(
+                !matches!(
+                    res.status(),
+                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+                ),
+                "{who} POST reprobe/apply: {}",
+                res.status()
+            );
             for prefix in ["/api/v1", "/api/v1/admin"] {
                 let res = app
                     .clone()
