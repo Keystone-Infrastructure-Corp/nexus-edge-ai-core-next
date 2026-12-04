@@ -343,7 +343,7 @@ impl Responder {
             } else {
                 // A manual session lasts at most 10 minutes, so the hour covers it.
                 // One a restart cut short has no end; it ended no earlier than now.
-                let ended = p.ended_at.as_deref().and_then(sqlite_time);
+                let ended = ended_at(p);
                 d.sessions
                     .restore_manual_end(p.speaker_id, ended.unwrap_or(booted));
             }

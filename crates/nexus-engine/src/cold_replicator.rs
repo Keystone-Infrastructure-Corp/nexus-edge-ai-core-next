@@ -371,11 +371,6 @@ pub async fn run_cold_replicator(
     }
 }
 
-/// One drain attempt. Reads the active cold backend off
-/// `storage_cold_replica` and the `Registry`, then uploads up to
-/// [`BATCH_SIZE`] pending clips. Single-shot: returns to the
-/// `select!` after one batch so other triggers (shutdown, bus) get
-/// a chance.
 /// Reserved registry handle the cloud tunnel installs (see `cloud_tunnel.rs`).
 pub(crate) const CLOUD_HANDLE: &str = "cloud";
 /// Backend kind the cloud tunnel installs under [`CLOUD_HANDLE`].
@@ -390,10 +385,18 @@ pub(crate) fn expected_unbuildable_at_boot(handle: &str, kind: &str) -> bool {
 
 /// True when a handle missing from the registry is normal: the cloud tunnel
 /// installs [`CLOUD_HANDLE`] shortly after boot.
+// shortcut: a core bound to "cloud" whose tunnel never installs it is quiet
+// here at info level (install failures WARN in cloud_tunnel.rs); upgrade to
+// warn-after-first-tick if stalled uploads go unnoticed.
 pub(crate) fn missing_backend_is_expected(handle: &str) -> bool {
     handle == CLOUD_HANDLE
 }
 
+/// One drain attempt. Reads the active cold backend off
+/// `storage_cold_replica` and the `Registry`, then uploads up to
+/// [`BATCH_SIZE`] pending clips. Single-shot: returns to the
+/// `select!` after one batch so other triggers (shutdown, bus) get
+/// a chance.
 async fn tick(
     cfg: &ColdReplicatorConfig,
     store: &Arc<Store>,

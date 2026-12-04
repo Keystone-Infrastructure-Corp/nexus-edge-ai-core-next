@@ -470,7 +470,7 @@ record_install_state() {
     [[ -d "$config_dir" && -n "$curv" ]] || return 0
     [[ -d "$releases_dir/$prev" && "$prev" != "$curv" ]] || prev=""
     # No `$` or `%` in the code: systemd-run may expand them in its argv.
-    if run_on_host_mounts "$config_dir" python3 -c '
+    if run_on_host_mounts "$config_dir" python3 -I -c '
 import json, os, sys
 path, cur, prev = sys.argv[1:4]
 state, st = {}, None
