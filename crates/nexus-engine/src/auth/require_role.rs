@@ -21,9 +21,9 @@
 //!
 //! The [`AdminContext`] newtype wrapper lets a handler declare
 //! its admin requirement in its signature instead of via a
-//! `.require()` call. Operator + viewer handlers use
-//! `ctx.require(Role::Operator)` / `Role::Viewer` directly
-//! against [`SessionContext`].
+//! `.require()` call; [`OperatorContext`] does the same for
+//! operator-or-above. Other handlers call `ctx.require(..)`
+//! directly against [`SessionContext`].
 //!
 //! ## Backwards-compatibility bridge
 //!
@@ -151,13 +151,15 @@ impl SessionContext {
 /// is still available via `.0` for audit-log writes.
 //
 // AdminContext is consumed by `auth::users_admin` (Step 2.8).
-// Operator + viewer handlers call `ctx.require(Role::Operator)`
-// / `Role::Viewer` against `SessionContext` directly — if those
-// patterns prove repetitive enough to warrant their own newtype
-// extractors, re-introduce `OperatorContext` / `ViewerContext`
-// here in the same shape as `AdminContext`.
+// Other operator + viewer handlers call `ctx.require(Role::Operator)`
+// / `Role::Viewer` against `SessionContext` directly.
 #[derive(Debug, Clone)]
 pub struct AdminContext(pub SessionContext);
+
+/// As [`AdminContext`], for `Role::Operator` or above: the camera writes
+/// (BUG-355 follow-up), which a viewer session may not make.
+#[derive(Debug, Clone)]
+pub struct OperatorContext(pub SessionContext);
 
 // ---------------------------------------------------------------------------
 // Rejection type.
@@ -359,10 +361,10 @@ where
 }
 
 // M6 Phase 4 Step 4.1 — `Option<SessionContext>` for handlers that
-// live OUTSIDE the admin gate (e.g. `/api/v1/cameras/{id}`
-// PUT/DELETE). These routes are not yet
-// behind `admin_auth_layer`, so a request may legitimately arrive
-// without a bearer. The audit-hooks Step 4.1 then records the
+// can run without a session: a route outside the admin gate. The
+// camera writes take `OperatorContext` instead, so a bearer this
+// collapses to `None` cannot pass them. Such a request may legitimately
+// arrive without a bearer. The audit-hooks Step 4.1 then records the
 // mutation with actor `system:unknown` rather than 401'ing — the
 // route's existing auth posture is preserved while still surfacing
 // the attempt in the audit log. Any auth *failure* (bad/expired
@@ -445,6 +447,7 @@ macro_rules! impl_role_extractor {
 }
 
 impl_role_extractor!(AdminContext, Role::Admin);
+impl_role_extractor!(OperatorContext, Role::Operator);
 
 // ---------------------------------------------------------------------------
 // FromRef bridge for `ApiState`.

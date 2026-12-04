@@ -33,17 +33,26 @@ export async function loginAsAdmin(page: Page): Promise<void> {
     );
   }
 
+  await loginAs(page, "admin", sidecar.adminOtp);
+}
+
+/** Mint a session for `username` and plant it as `loginAsAdmin` does. */
+export async function loginAs(
+  page: Page,
+  username: string,
+  password: string,
+): Promise<void> {
   // Hit /api/v1/auth/login directly to get a token pair, then plant the
   // session in localStorage in the page context. This avoids depending on
   // the visual login form for non-auth specs.
-  const res = await fetch(`${sidecar.baseUrl}/api/v1/auth/login`, {
+  const res = await fetch(`${readSidecar().baseUrl}/api/v1/auth/login`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ username: "admin", password: sidecar.adminOtp }),
+    body: JSON.stringify({ username, password }),
   });
   if (!res.ok) {
     throw new Error(
-      `admin login failed: HTTP ${res.status} ${await res.text()}`,
+      `${username} login failed: HTTP ${res.status} ${await res.text()}`,
     );
   }
   const tokens = (await res.json()) as {

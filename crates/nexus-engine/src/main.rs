@@ -1200,6 +1200,14 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
             for row in rows {
                 match nexus_storage::build_backend(&row.handle, &row.kind, &row.config_json) {
                     Ok(b) => backends.push(b),
+                    Err(_)
+                        if cold_replicator::expected_unbuildable_at_boot(
+                            &row.handle,
+                            &row.kind,
+                        ) =>
+                    {
+                        debug!(handle = %row.handle, kind = %row.kind, "cold replicator: skipping expected-unbuildable backend");
+                    }
                     Err(e) => warn!(
                         handle = %row.handle,
                         kind = %row.kind,

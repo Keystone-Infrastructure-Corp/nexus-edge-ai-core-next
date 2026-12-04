@@ -1177,7 +1177,13 @@ CIDR sweep, with per-row **Verify** that issues an RTSP `OPTIONS` /
 **C. Add via the API (no engine restart, scriptable):**
 
 ```bash
+# Camera writes need an admin login (the password you set in the setup wizard).
+TOKEN=$(curl -fsS -X POST -H 'Content-Type: application/json' \
+    http://localhost:8089/api/v1/auth/login \
+    -d '{"username":"admin","password":"YOUR_ADMIN_PASSWORD"}' \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')
 curl -fsS -X PUT -H 'Content-Type: application/json' \
+    -H "Authorization: Bearer $TOKEN" \
     http://localhost:8089/api/v1/cameras/1 \
     -d '{
       "id": 1,
@@ -1324,6 +1330,11 @@ sudo /opt/nexus/current/scripts/install.sh --rollback
 This re-points `/opt/nexus/current` at the previous release dir
 (no download needed) and restarts the engine. If you've upgraded
 twice since the version you want, run `--rollback` twice.
+
+After a cloud update (below) the applier rewrites
+`/etc/nexus/install-state.json` once the new release passes its
+health check, so `--rollback` lands on the release the cloud update
+replaced, the only older one it keeps on disk.
 
 #### Cloud-orchestrated OTA (Phase 9)
 
@@ -1753,7 +1764,13 @@ sudo cat /var/lib/nexus/state/bootstrap-password.txt
 # follow the setup wizard to set a real password.
 
 # ---- §6.4 Add a camera (API) -------------------------------------
+# Camera writes need an admin login (the password you set in the setup wizard).
+TOKEN=$(curl -fsS -X POST -H 'Content-Type: application/json' \
+    http://localhost:8089/api/v1/auth/login \
+    -d '{"username":"admin","password":"YOUR_ADMIN_PASSWORD"}' \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')
 curl -fsS -X PUT -H 'Content-Type: application/json' \
+    -H "Authorization: Bearer $TOKEN" \
     http://localhost:8089/api/v1/cameras/1 \
     -d '{
       "id": 1,
@@ -1836,7 +1853,13 @@ jq '.recommended_profile, .accelerators' /var/lib/nexus/device-manifest.json
 #         and an NPU entry with provider "openvino" device "NPU".
 
 # ---- §6.4 Add a camera -------------------------------------------
+# Camera writes need an admin login (the password you set in the setup wizard).
+TOKEN=$(curl -fsS -X POST -H 'Content-Type: application/json' \
+    http://localhost:8089/api/v1/auth/login \
+    -d '{"username":"admin","password":"YOUR_ADMIN_PASSWORD"}' \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')
 curl -fsS -X PUT -H 'Content-Type: application/json' \
+    -H "Authorization: Bearer $TOKEN" \
     http://localhost:8089/api/v1/cameras/1 \
     -d '{
       "id": 1,

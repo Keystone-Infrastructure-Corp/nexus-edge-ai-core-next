@@ -423,8 +423,11 @@ async fn install_cloud_blob_backend(
             issuer: (*issuer).clone(),
         })
             as Arc<dyn crate::cloud_alert_sink::SnapshotUploader>);
-    let backend: Arc<dyn nexus_storage::ColdBackend> =
-        Arc::new(AzureBlobBackend::new("cloud", issuer, azure_http));
+    let backend: Arc<dyn nexus_storage::ColdBackend> = Arc::new(AzureBlobBackend::new(
+        crate::cold_replicator::CLOUD_HANDLE,
+        issuer,
+        azure_http,
+    ));
 
     // Persist a `storage_backends` row so the admin UI surfaces
     // the cloud backend. `build_any_backend` refuses to (re)build
@@ -432,7 +435,11 @@ async fn install_cloud_blob_backend(
     // the live impl); `rebuild_registry` skips it with a warn.
     let config_json = format!(r#"{{"gateway_url":"{gateway_url}"}}"#);
     if let Err(e) = store
-        .upsert_storage_backend("cloud", "azure_blob", &config_json)
+        .upsert_storage_backend(
+            crate::cold_replicator::CLOUD_HANDLE,
+            crate::cold_replicator::CLOUD_KIND,
+            &config_json,
+        )
         .await
     {
         warn!(

@@ -94,7 +94,7 @@ use crate::api::{ApiError, ApiState};
 use crate::auth::admin_audit::{audit_admin_action, audit_admin_action_in_tx};
 use crate::auth::require_role::SessionContext;
 use crate::talkdown::health::SpeakerStatus;
-use crate::talkdown::responder::{finish_play, started_at};
+use crate::talkdown::responder::{ended_at, finish_play, started_at};
 use crate::talkdown::session::{Audio, Origin, StartError, StartRequest};
 use crate::talkdown::tts;
 
@@ -1457,7 +1457,7 @@ fn play_json(p: &TalkdownPlay) -> serde_json::Value {
         "audio_uid": p.audio_uid,
         "mode": p.mode,
         "started_at": started_at(p),
-        "ended_at": p.ended_at,
+        "ended_at": ended_at(p),
         "result": p.result,
         "reason": p.reason,
         // An estimate (ADR-095): whether the rule fired again soon after.
@@ -1604,4 +1604,49 @@ pub(crate) async fn talkdown_status(
         "stats": { "24h": stats(now - Duration::hours(24)), "7d": stats(now - Duration::days(7)) },
         "outcomes_estimated": true,
     })))
+}
+
+#[cfg(test)]
+mod play_json_tests {
+    use super::*;
+    use nexus_store::{NewPlay, PlayFilter, Store};
+
+    #[tokio::test]
+    async fn finished_play_ended_at_is_rfc3339_utc_like_started_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&nexus_config::StoreConfig {
+            url: format!("sqlite://{}?mode=rwc", dir.path().join("n.db").display()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let id = store
+            .insert_talkdown_play(&NewPlay {
+                session_id: "s".into(),
+                origin: "manual".into(),
+                rule_id: None,
+                step: None,
+                event_id: None,
+                camera_id: None,
+                speaker_id: 1,
+                audio_uid: None,
+                mode: "clip".into(),
+            })
+            .await
+            .unwrap();
+        store
+            .finish_talkdown_play(id, "played", None)
+            .await
+            .unwrap();
+        let plays = store
+            .list_talkdown_plays(&PlayFilter::default())
+            .await
+            .unwrap();
+        let j = play_json(&plays[0]);
+        for k in ["started_at", "ended_at"] {
+            let s = j[k].as_str().unwrap();
+            assert!(s.ends_with('Z'), "{k} = {s}");
+            DateTime::parse_from_rfc3339(s).unwrap_or_else(|e| panic!("{k} = {s}: {e}"));
+        }
+    }
 }

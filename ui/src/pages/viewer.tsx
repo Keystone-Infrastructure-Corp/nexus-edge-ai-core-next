@@ -41,6 +41,7 @@ import {
   CardContent,
 } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useCanWriteCameras } from "@/lib/auth";
 import { ageMs, formatAgo } from "@/lib/format";
 import { useQueryClient } from "@tanstack/react-query";
 
@@ -216,6 +217,7 @@ function FullscreenViewer({
   const [clearing, setClearing] = useState(false);
   const [clearError, setClearError] = useState<string | null>(null);
   const queryClient = useQueryClient();
+  const canWrite = useCanWriteCameras();
 
   useEffect(() => {
     const t = setInterval(() => setBust(Date.now()), POLL_MS);
@@ -297,21 +299,23 @@ function FullscreenViewer({
           </p>
         </div>
         <div className="flex items-center gap-2">
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={onClearAnchors}
-            disabled={clearing || anchors.length === 0}
-            title={
-              anchors.length === 0
-                ? "No anchors to clear"
-                : "Wipe persisted static-object anchors for this camera"
-            }
-          >
-            <Eraser className="mr-2 h-4 w-4" />
-            {clearing ? "Clearing…" : "Clear anchors"}
-          </Button>
+          {canWrite ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={onClearAnchors}
+              disabled={clearing || anchors.length === 0}
+              title={
+                anchors.length === 0
+                  ? "No anchors to clear"
+                  : "Wipe persisted static-object anchors for this camera"
+              }
+            >
+              <Eraser className="mr-2 h-4 w-4" />
+              {clearing ? "Clearing…" : "Clear anchors"}
+            </Button>
+          ) : null}
           <button
             type="button"
             className="rounded-md p-2 hover:bg-muted"

@@ -158,3 +158,10 @@ export function useIsAdmin() {
   const s = useSession();
   return s?.user.role === "admin";
 }
+
+// The engine refuses camera writes from a viewer session (OperatorContext).
+// eslint-disable-next-line react-refresh/only-export-components
+export function useCanWriteCameras() {
+  const role = useSession()?.user.role;
+  return role === "admin" || role === "operator";
+}
