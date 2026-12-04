@@ -934,7 +934,11 @@ export function CameraEditor({
       open
       onClose={onClose}
       title={isNew ? "New camera" : `Edit ${draft.name || `cam-${draft.id}`}`}
-      description="Changes apply on save. Some changes (model kind) require an engine restart."
+      description={
+        canWrite
+          ? "Changes apply on save. Some changes (model kind) require an engine restart."
+          : "Read only: your role cannot change cameras."
+      }
       footer={
         <>
           <Button variant="outline" onClick={onClose}>

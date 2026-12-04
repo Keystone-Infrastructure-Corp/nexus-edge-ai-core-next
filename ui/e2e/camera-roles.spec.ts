@@ -78,7 +78,7 @@ async function openLiveView(page: Page): Promise<void> {
 }
 
 const deleteButton = (page: Page) =>
-  page.locator("tbody tr", { hasText: CAMERA }).locator("button:has(svg.lucide-trash2)");
+  page.locator("tbody tr", { hasText: CAMERA }).getByRole("button", { name: "Delete camera" });
 
 test.describe("camera write controls by role", () => {
   test.beforeAll(async () => {

@@ -7189,14 +7189,7 @@ mod tests {
                 ))
                 .await
                 .unwrap();
-            assert!(
-                !matches!(
-                    res.status(),
-                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
-                ),
-                "{who} POST reprobe/apply: {}",
-                res.status()
-            );
+            assert_eq!(res.status(), StatusCode::OK, "{who} POST reprobe/apply");
             for prefix in ["/api/v1", "/api/v1/admin"] {
                 let res = app
                     .clone()

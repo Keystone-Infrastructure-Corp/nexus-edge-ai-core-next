@@ -21,9 +21,9 @@
 //!
 //! The [`AdminContext`] newtype wrapper lets a handler declare
 //! its admin requirement in its signature instead of via a
-//! `.require()` call. Operator + viewer handlers use
-//! `ctx.require(Role::Operator)` / `Role::Viewer` directly
-//! against [`SessionContext`].
+//! `.require()` call; [`OperatorContext`] does the same for
+//! operator-or-above. Other handlers call `ctx.require(..)`
+//! directly against [`SessionContext`].
 //!
 //! ## Backwards-compatibility bridge
 //!

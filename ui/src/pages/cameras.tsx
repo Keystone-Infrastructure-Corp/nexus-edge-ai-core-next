@@ -377,6 +377,7 @@ function CameraRow({
                 }
               }}
               disabled={delMutation.isPending}
+              aria-label="Delete camera"
             >
               <Trash2 className="h-4 w-4" />
             </Button>
