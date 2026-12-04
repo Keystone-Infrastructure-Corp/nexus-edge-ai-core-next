@@ -359,10 +359,10 @@ where
 }
 
 // M6 Phase 4 Step 4.1 — `Option<SessionContext>` for handlers that
-// live OUTSIDE the admin gate (e.g. `/api/v1/cameras/{id}`
-// PUT/DELETE). These routes are not yet
-// behind `admin_auth_layer`, so a request may legitimately arrive
-// without a bearer. The audit-hooks Step 4.1 then records the
+// can run without a session: a route outside the admin gate, or a
+// gated one reached through the gate's loopback fallback (the camera
+// writes, gated since BUG-355, still take it for that reason). Such a
+// request may legitimately arrive without a bearer. The audit-hooks Step 4.1 then records the
 // mutation with actor `system:unknown` rather than 401'ing — the
 // route's existing auth posture is preserved while still surfacing
 // the attempt in the audit log. Any auth *failure* (bad/expired
