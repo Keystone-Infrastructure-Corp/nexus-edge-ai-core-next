@@ -3592,10 +3592,20 @@ async fn get_static_anchors(
     State(s): State<ApiState>,
     Path(id): Path<CameraId>,
 ) -> Result<Json<StaticAnchorsResponse>, ApiError> {
+    // The file name comes from a stored camera's own id, never the request
+    // path; an unknown id answers empty without touching the filesystem.
+    // shortcut: full camera list walk (tens of rows), add a store get-by-id if hot.
+    let (cameras, _unreadable) = s.store.list_readable_cameras().await?;
+    let Some(known_id) = cameras.iter().find(|c| c.id == id).map(|c| c.id) else {
+        return Ok(Json(StaticAnchorsResponse {
+            camera_id: id,
+            anchors: Vec::new(),
+        }));
+    };
     let path = s
         .state_dir
         .join("static_objects")
-        .join(format!("cam-{id}.json"));
+        .join(format!("cam-{known_id}.json"));
     let anchors = match std::fs::read(&path) {
         Ok(bytes) => match serde_json::from_slice::<StaticAnchorsFile>(&bytes) {
             Ok(doc) => doc.anchors,
@@ -6810,6 +6820,56 @@ mod tests {
             &EncodingKey::from_secret(secret),
         )
         .unwrap()
+    }
+
+    /// `GET /static-anchors` for `id`, after writing `static_objects/cam-<file_id>.json`
+    /// (one anchor) when `file_id` is `Some`, with camera 7 seeded.
+    async fn static_anchors_body(file_id: Option<i64>, id: i64) -> serde_json::Value {
+        let (app, store, dir) = build_test_router(None).await;
+        seed_onvif_camera(&store, 7, None).await;
+        if let Some(f) = file_id {
+            let d = dir.path().join("static_objects");
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(
+                d.join(format!("cam-{f}.json")),
+                r#"{"version":1,"anchors":[{"label":"car","center_x":1.0,"center_y":2.0}]}"#,
+            )
+            .unwrap();
+        }
+        let mut r = Request::builder()
+            .uri(format!("/api/v1/cameras/{id}/static-anchors"))
+            .body(Body::empty())
+            .unwrap();
+        r.extensions_mut().insert(ConnectInfo(loopback_peer()));
+        let res = app.oneshot(r).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn static_anchors_known_camera_returns_its_file() {
+        let v = static_anchors_body(Some(7), 7).await;
+        assert_eq!(v["camera_id"], 7);
+        assert_eq!(v["anchors"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn static_anchors_known_camera_without_file_is_empty() {
+        let v = static_anchors_body(None, 7).await;
+        assert_eq!(v["camera_id"], 7);
+        assert!(v["anchors"].as_array().unwrap().is_empty());
+    }
+
+    /// An id no camera owns never reaches the filesystem, even when a
+    /// file for it exists.
+    #[tokio::test]
+    async fn static_anchors_unknown_camera_ignores_stray_file() {
+        let v = static_anchors_body(Some(99), 99).await;
+        assert_eq!(v["camera_id"], 99);
+        assert!(v["anchors"].as_array().unwrap().is_empty());
     }
 
     fn remote_peer() -> SocketAddr {
