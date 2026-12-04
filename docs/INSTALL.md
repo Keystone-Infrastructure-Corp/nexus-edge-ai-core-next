@@ -1325,6 +1325,11 @@ This re-points `/opt/nexus/current` at the previous release dir
 (no download needed) and restarts the engine. If you've upgraded
 twice since the version you want, run `--rollback` twice.
 
+After a cloud update (below) the applier rewrites
+`/etc/nexus/install-state.json` once the new release passes its
+health check, so `--rollback` lands on the release the cloud update
+replaced, the only older one it keeps on disk.
+
 #### Cloud-orchestrated OTA (Phase 9)
 
 Everything above is the **manual** path. When the box is enrolled
