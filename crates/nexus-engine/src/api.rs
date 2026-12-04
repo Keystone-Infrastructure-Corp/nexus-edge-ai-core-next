@@ -956,7 +956,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/v1/rules/{id}", put(upsert_rule).delete(delete_rule))
         .route("/v1/rules/{id}/delivery", put(put_rule_delivery))
         // Camera writes: one can blind a zone or stop recording, so like a
-        // rule write it needs an admin login. The reads stay on `api`.
+        // rule write it needs a login, here operator or above (the handlers
+        // take `OperatorContext`). The reads stay on `api`.
         .route("/v1/cameras", axum::routing::post(create_camera))
         .route("/v1/cameras/{id}", put(upsert_camera).delete(delete_camera))
         .route(
@@ -1739,9 +1740,10 @@ async fn upsert_camera(
     Query(q): Query<UpsertCameraQuery>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: Option<crate::auth::require_role::SessionContext>,
+    operator: crate::auth::require_role::OperatorContext,
     Json(write): Json<CameraWrite>,
 ) -> Result<Response, ApiError> {
+    let session = Some(operator.0);
     let CameraWrite {
         expected_recording_policy_revision: expected,
         camera: mut cam,
@@ -1830,9 +1832,10 @@ async fn put_camera_recording_policy(
     Path(id): Path<CameraId>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: Option<crate::auth::require_role::SessionContext>,
+    operator: crate::auth::require_role::OperatorContext,
     Json(write): Json<RecordingPolicyWrite>,
 ) -> Result<Response, ApiError> {
+    let session = Some(operator.0);
     let saving = s.frame_stats.zone_application().saves().write().await;
     let (cameras, unreadable) = s.store.list_readable_cameras().await?;
     if unreadable.contains(&id) {
@@ -1961,9 +1964,10 @@ async fn create_camera(
     State(s): State<ApiState>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: Option<crate::auth::require_role::SessionContext>,
+    operator: crate::auth::require_role::OperatorContext,
     Json(mut cam): Json<CameraConfig>,
 ) -> Result<Json<CameraConfig>, ApiError> {
+    let session = Some(operator.0);
     // Force the id to zero so a careless body field can't trick
     // us into update-via-create — the store helper binds NULL
     // regardless, but zeroing here keeps the placeholder JSON
@@ -2076,8 +2080,9 @@ async fn delete_camera(
     Path(id): Path<CameraId>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: Option<crate::auth::require_role::SessionContext>,
+    operator: crate::auth::require_role::OperatorContext,
 ) -> Result<StatusCode, ApiError> {
+    let session = Some(operator.0);
     let before = s
         .store
         .list_readable_cameras()
@@ -3636,6 +3641,7 @@ async fn get_static_anchors(
 async fn delete_static_anchors(
     State(s): State<ApiState>,
     Path(id): Path<CameraId>,
+    _operator: crate::auth::require_role::OperatorContext,
 ) -> Result<StatusCode, ApiError> {
     let seq = s.static_clear.request_clear(id);
     tracing::info!(
@@ -7063,6 +7069,161 @@ mod tests {
             r.extensions_mut().insert(ConnectInfo(remote_peer()));
             let res = app.clone().oneshot(r).await.unwrap();
             assert_eq!(res.status(), StatusCode::OK, "GET {uri}");
+        }
+    }
+
+    /// Owner decision 2026-12-04 (BUG-355 follow-up): a camera write needs
+    /// an operator session. A viewer bearer gets 403 at every local route and
+    /// `/v1/admin` mirror, and a bearer with a role the engine does not know
+    /// gets 401, with nothing written; operator, admin and a no-role bearer
+    /// (the cloud tunnel's passthrough) write through both.
+    #[tokio::test]
+    async fn camera_writes_require_operator_role() {
+        use axum::body::to_bytes;
+        const SECRET: &[u8] = b"camera-write-role-secret";
+        fn req(method: Method, uri: &str, token: &str, body: &serde_json::Value) -> Request<Body> {
+            let mut r = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            r.extensions_mut().insert(ConnectInfo(remote_peer()));
+            r
+        }
+        async fn json_of(res: axum::response::Response) -> serde_json::Value {
+            serde_json::from_slice(&to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap()
+        }
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let cfg = nexus_config::Config::load(repo_root.join(crate::DEFAULT_CONFIG))
+            .expect("load the engine's default config");
+        let camera = serde_json::to_value(&cfg.cameras[0]).unwrap();
+        let empty = serde_json::Value::Null;
+        let (app, store, _dir) = build_test_router(Some(SECRET)).await;
+        let legacy = sign_admin_jwt(SECRET);
+
+        // A real camera for the refused writes to aim at, so a write that
+        // slipped through would succeed rather than 404.
+        let res = app
+            .clone()
+            .oneshot(req(Method::POST, "/api/v1/cameras", &legacy, &camera))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "seed camera");
+        let seeded = json_of(res).await;
+        let id = seeded["id"].as_i64().expect("seeded camera has an id");
+        let policy = serde_json::json!({
+            "recording_policy": { "mode": "shadow" },
+            "expected_recording_policy_revision": seeded["recording_policy_revision"],
+        });
+        let refused = [
+            (Method::POST, "/api/v1/cameras".to_string(), &camera),
+            (Method::POST, "/api/v1/admin/cameras".to_string(), &camera),
+            (Method::PUT, format!("/api/v1/cameras/{id}"), &seeded),
+            (Method::PUT, format!("/api/v1/admin/cameras/{id}"), &seeded),
+            (
+                Method::PUT,
+                format!("/api/v1/cameras/{id}/recording-policy"),
+                &policy,
+            ),
+            (
+                Method::PUT,
+                format!("/api/v1/admin/cameras/{id}/recording-policy"),
+                &policy,
+            ),
+            (
+                Method::DELETE,
+                format!("/api/v1/cameras/{id}/static-anchors"),
+                &empty,
+            ),
+            (Method::DELETE, format!("/api/v1/cameras/{id}"), &empty),
+            (
+                Method::DELETE,
+                format!("/api/v1/admin/cameras/{id}"),
+                &empty,
+            ),
+        ];
+        let before = serde_json::to_value(store.list_cameras().await.unwrap()).unwrap();
+        for (who, want) in [
+            ("viewer", StatusCode::FORBIDDEN),
+            ("superuser", StatusCode::UNAUTHORIZED),
+        ] {
+            let token = sign_role_jwt(SECRET, who);
+            for (m, uri, body) in &refused {
+                let res = app
+                    .clone()
+                    .oneshot(req(m.clone(), uri, &token, body))
+                    .await
+                    .unwrap();
+                assert_eq!(res.status(), want, "{who} {m} {uri}");
+            }
+        }
+        let after = serde_json::to_value(store.list_cameras().await.unwrap()).unwrap();
+        assert_eq!(after, before, "a refused write changed the cameras");
+
+        // Operator, admin and no-role bearers: create, edit, change the
+        // recording policy, clear the anchors (local route only), delete.
+        for (who, token) in [
+            ("operator", sign_role_jwt(SECRET, "operator")),
+            ("admin", sign_role_jwt(SECRET, "admin")),
+            ("no-role", legacy.clone()),
+        ] {
+            for prefix in ["/api/v1", "/api/v1/admin"] {
+                let res = app
+                    .clone()
+                    .oneshot(req(
+                        Method::POST,
+                        &format!("{prefix}/cameras"),
+                        &token,
+                        &camera,
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(res.status(), StatusCode::OK, "{who} POST {prefix}/cameras");
+                let created = json_of(res).await;
+                let id = created["id"].as_i64().expect("created camera has an id");
+                let policy = serde_json::json!({
+                    "recording_policy": { "mode": "shadow" },
+                    "expected_recording_policy_revision": created["recording_policy_revision"],
+                });
+                let mut steps = vec![
+                    (
+                        Method::PUT,
+                        format!("{prefix}/cameras/{id}"),
+                        &created,
+                        StatusCode::OK,
+                    ),
+                    (
+                        Method::PUT,
+                        format!("{prefix}/cameras/{id}/recording-policy"),
+                        &policy,
+                        StatusCode::OK,
+                    ),
+                ];
+                if prefix == "/api/v1" {
+                    steps.push((
+                        Method::DELETE,
+                        format!("{prefix}/cameras/{id}/static-anchors"),
+                        &empty,
+                        StatusCode::NO_CONTENT,
+                    ));
+                }
+                steps.push((
+                    Method::DELETE,
+                    format!("{prefix}/cameras/{id}"),
+                    &empty,
+                    StatusCode::NO_CONTENT,
+                ));
+                for (m, uri, body, want) in steps {
+                    let res = app
+                        .clone()
+                        .oneshot(req(m.clone(), &uri, &token, body))
+                        .await
+                        .unwrap();
+                    assert_eq!(res.status(), want, "{who} {m} {uri}");
+                }
+            }
         }
     }
 
