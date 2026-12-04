@@ -238,6 +238,11 @@ pub fn started_at(p: &TalkdownPlay) -> Option<DateTime<Utc>> {
     sqlite_time(&p.started_at)
 }
 
+/// A play's `ended_at`, in the same form as [`started_at`].
+pub fn ended_at(p: &TalkdownPlay) -> Option<DateTime<Utc>> {
+    p.ended_at.as_deref().and_then(sqlite_time)
+}
+
 fn sqlite_time(s: &str) -> Option<DateTime<Utc>> {
     NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
         .ok()
