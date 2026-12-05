@@ -1,5 +1,6 @@
 // Delivery page — global settings + schedule editor + sink health.
 
+import { useIsAdmin } from "@/lib/auth";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Activity,
@@ -175,6 +176,7 @@ function DeliveryEditor({
   settings: DeliverySettings;
   onSaved: () => void;
 }) {
+  const isAdmin = useIsAdmin();
   const [enabled, setEnabled] = useState(settings.enabled);
   const [tz, setTz] = useState(settings.timezone);
   const [scheduleOn, setScheduleOn] = useState(settings.schedule !== null);
@@ -280,12 +282,13 @@ function DeliveryEditor({
           <p className="text-xs text-muted-foreground">
             Last saved {settings.updated_at.replace("T", " ").slice(0, 19)}
           </p>
-          <Button
-            disabled={!dirty || saveMutation.isPending}
-            onClick={() => saveMutation.mutate()}
-          >
-            {saveMutation.isPending ? "Saving…" : "Save"}
-          </Button>
+          {isAdmin ? (
+            <Button
+              disabled={!dirty || saveMutation.isPending}
+              onClick={() => saveMutation.mutate()}
+            >
+              {saveMutation.isPending ? "Saving…" : "Save"}
+            </Button>          ) : null}
         </div>
       </CardContent>
     </Card>
