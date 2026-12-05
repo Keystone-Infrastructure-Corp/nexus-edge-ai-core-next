@@ -429,6 +429,55 @@ async fn record(
     }
 }
 
+/// The camera's static-object filter, only built when the camera opted
+/// into `parking_lot_mode`. We always pass the persistence path (under
+/// `state_dir`) so a toggle from off → on picks up any registry that may
+/// already exist on disk.
+///
+/// Off, the file is removed: the previous generation's filter runs until
+/// the reconciler has stopped it, and may save anchors after the mode was
+/// turned off; this generation starts only once that one has ended.
+fn static_filter_for(
+    cfg: &CameraConfig,
+    static_object_cfg: StaticObjectConfig,
+    anchor_classes: Vec<String>,
+    state_dir: &Path,
+) -> Option<StaticObjectFilter> {
+    let path = state_dir
+        .join("static_objects")
+        .join(format!("cam-{}.json", cfg.id));
+    if !cfg.behavior.parking_lot_mode {
+        if let Err(e) = std::fs::remove_file(&path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                warn!(camera_id = cfg.id, path = %path.display(), "static-anchors file removal failed: {e}");
+            }
+        }
+        return None;
+    }
+    let filter = StaticObjectFilter::with_anchor_classes(
+        static_object_cfg,
+        cfg.id,
+        Some(path),
+        anchor_classes,
+    );
+    // SPEC-077: an explicit v2 policy confines suppression to
+    // observed stillness in the parking zones. One the filter
+    // rejects suppresses nothing rather than the whole view.
+    match &cfg.behavior.parking_policy_v2 {
+        None => Some(filter),
+        Some(policy) => match filter.with_parking_policy(policy, &cfg.zones) {
+            Ok(filter) => Some(filter),
+            Err(e) => {
+                error!(
+                    camera_id = cfg.id,
+                    "parking_policy_v2 not applied, nothing is suppressed: {e}"
+                );
+                None
+            }
+        },
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_camera(
     cfg: CameraConfig,
@@ -559,10 +608,7 @@ async fn run_camera(
         // promote to anchors (captured before the annotator config moves).
         let anchor_classes = annotator_cfg.static_anchor_classes.clone();
         let mut annotator = TrackAnnotator::new(annotator_cfg);
-        // Static-object filter is only built when the camera opted in.
-        // We always pass the persistence path (under state_dir) so a
-        // toggle from off → on picks up any registry that may already
-        // exist on disk. Apply per-camera `anchor_ttl_secs` override on
+        // Apply per-camera `anchor_ttl_secs` override on
         // top of the engine-wide `tracker.static_object` snapshot — the
         // override is the only field a camera can tune today, but the
         // pattern scales to additional knobs (dwell_frames, etc.) by
@@ -571,32 +617,8 @@ async fn run_camera(
         if let Some(ttl) = cfg.behavior.anchor_ttl_secs {
             effective_static_cfg.anchor_ttl_secs = ttl;
         }
-        let mut static_filter = if cfg.behavior.parking_lot_mode {
-            let path = state_dir
-                .join("static_objects")
-                .join(format!("cam-{}.json", cfg.id));
-            let filter = StaticObjectFilter::with_anchor_classes(
-                effective_static_cfg,
-                cfg.id,
-                Some(path),
-                anchor_classes,
-            );
-            // SPEC-077: an explicit v2 policy confines suppression to
-            // observed stillness in the parking zones. One the filter
-            // rejects suppresses nothing rather than the whole view.
-            match &cfg.behavior.parking_policy_v2 {
-                None => Some(filter),
-                Some(policy) => match filter.with_parking_policy(policy, &cfg.zones) {
-                    Ok(filter) => Some(filter),
-                    Err(e) => {
-                        error!(camera_id = cfg.id, "parking_policy_v2 not applied, nothing is suppressed: {e}");
-                        None
-                    }
-                },
-            }
-        } else {
-            None
-        };
+        let mut static_filter =
+            static_filter_for(&cfg, effective_static_cfg, anchor_classes, &state_dir);
         // Snapshot the current operator-clear sequence so the first
         // frame after spawn doesn't trigger a spurious wipe just
         // because some other camera bumped its counter previously.
@@ -1704,6 +1726,39 @@ mod tests {
         assert_eq!(view.len(), 2);
         assert!(std::ptr::eq(view[0], &tracked[0]), "track 1 was copied");
         assert!(std::ptr::eq(view[1], &tracked[2]), "track 3 was copied");
+    }
+
+    /// A pipeline that starts with `parking_lot_mode` off builds no static
+    /// filter and removes its camera's anchor file, so one the previous
+    /// generation's filter saved after the mode was turned off does not
+    /// outlive the restart that drops it. On, the file stays to be loaded;
+    /// another camera's file is never touched; a missing one is fine.
+    #[test]
+    fn parking_lot_mode_off_removes_the_cameras_anchor_file() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let anchors = dir.path().join("static_objects");
+        std::fs::create_dir_all(&anchors).unwrap();
+        let (own, other) = (anchors.join("cam-7.json"), anchors.join("cam-8.json"));
+        for (file, id) in [(&own, 7), (&other, 8)] {
+            let doc = serde_json::json!({"version": 1, "camera_id": id, "anchors": []});
+            std::fs::write(file, doc.to_string()).unwrap();
+        }
+        let cam = |on: bool| -> CameraConfig {
+            serde_json::from_value(serde_json::json!({
+                "id": 7, "name": "c", "url": "rtsp://cam.invalid/s", "parking_lot_mode": on,
+            }))
+            .expect("camera")
+        };
+        let build = |on: bool| {
+            static_filter_for(&cam(on), StaticObjectConfig::default(), vec![], dir.path())
+        };
+
+        assert!(build(true).is_some());
+        assert!(own.exists(), "on: the anchor file stays");
+        assert!(build(false).is_none());
+        assert!(!own.exists(), "off: the anchor file is removed");
+        assert!(other.exists(), "another camera's file is untouched");
+        assert!(build(false).is_none(), "an absent file is fine");
     }
 
     #[test]
