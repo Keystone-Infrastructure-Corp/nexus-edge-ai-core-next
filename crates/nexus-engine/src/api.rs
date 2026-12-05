@@ -1811,13 +1811,6 @@ async fn upsert_camera(
         saving,
     )
     .await?;
-    // No parking filter runs once the mode is off, so nothing else would
-    // ever clear its anchors.
-    if before.as_ref().is_some_and(|b| b.behavior.parking_lot_mode)
-        && !cam.behavior.parking_lot_mode
-    {
-        remove_static_anchors_file(&s, id);
-    }
     Ok(Json(cam).into_response())
 }
 
@@ -6980,38 +6973,6 @@ mod tests {
             assert_eq!(res.status(), StatusCode::NO_CONTENT);
             assert!(!file.exists());
         }
-    }
-
-    /// Turning parking mode off drops the stale anchors file.
-    #[tokio::test]
-    async fn static_anchors_removed_when_parking_mode_turned_off() {
-        let (app, store, dir) = build_test_router(None).await;
-        seed_onvif_camera(&store, 7, None).await;
-        let mut cam = store.list_cameras().await.unwrap()[0].clone();
-        cam.behavior.parking_lot_mode = true;
-        store.upsert_camera(&cam).await.unwrap();
-        let d = dir.path().join("static_objects");
-        std::fs::create_dir_all(&d).unwrap();
-        let file = d.join("cam-7.json");
-        std::fs::write(&file, r#"{"version":1,"anchors":[]}"#).unwrap();
-        let put = |c: &nexus_config::CameraConfig| {
-            let mut r = Request::builder()
-                .method(Method::PUT)
-                .uri("/api/v1/cameras/7")
-                .header("content-type", "application/json")
-                .body(Body::from(serde_json::to_vec(c).unwrap()))
-                .unwrap();
-            r.extensions_mut().insert(ConnectInfo(loopback_peer()));
-            r
-        };
-        // Still on: the file stays.
-        let res = app.clone().oneshot(put(&cam)).await.unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
-        assert!(file.exists());
-        cam.behavior.parking_lot_mode = false;
-        let res = app.clone().oneshot(put(&cam)).await.unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
-        assert!(!file.exists());
     }
 
     fn remote_peer() -> SocketAddr {
