@@ -141,7 +141,8 @@ export function RulesPage() {
             <Button onClick={openNew}>
               <Plus className="mr-2 h-4 w-4" />
               New rule
-            </Button>          ) : null}
+            </Button>
+          ) : null}
         </div>
       </header>
 
@@ -295,6 +296,7 @@ function RuleEditor({
   onClose: () => void;
   onSaved: () => void;
 }) {
+  const isAdmin = useIsAdmin();
   const [draft, setDraft] = useState<RuleConfig>(rule);
   const [validation, setValidation] = useState<{
     ok: boolean | null;
@@ -437,9 +439,11 @@ function RuleEditor({
           <Button variant="outline" onClick={onClose}>
             Cancel
           </Button>
-          <Button onClick={onSubmit} disabled={saveMutation.isPending}>
-            {saveMutation.isPending ? "Saving…" : "Save"}
-          </Button>
+          {isAdmin ? (
+            <Button onClick={onSubmit} disabled={saveMutation.isPending}>
+              {saveMutation.isPending ? "Saving…" : "Save"}
+            </Button>
+          ) : null}
         </>
       }
     >
@@ -882,6 +886,7 @@ function SeverityChip({ severity }: { severity: RuleSeverity | string }) {
 // ---------------------------------------------------------------------------
 
 function RuleDeliveryEditor({ ruleId }: { ruleId: string }) {
+  const isAdmin = useIsAdmin();
   const qc = useQueryClient();
   const q = useQuery({
     queryKey: ["rule-delivery", ruleId],
@@ -1018,17 +1023,19 @@ function RuleDeliveryEditor({ ruleId }: { ruleId: string }) {
         <p className="text-sm text-destructive">{saveError}</p>
       ) : null}
 
-      <div className="flex justify-end">
-        <Button
-          type="button"
-          size="sm"
-          variant="outline"
-          disabled={saveMutation.isPending}
-          onClick={onSave}
-        >
-          {saveMutation.isPending ? "Saving…" : "Save delivery policy"}
-        </Button>
-      </div>
+      {isAdmin ? (
+        <div className="flex justify-end">
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={saveMutation.isPending}
+            onClick={onSave}
+          >
+            {saveMutation.isPending ? "Saving…" : "Save delivery policy"}
+          </Button>
+        </div>
+      ) : null}
     </div>
   );
 }

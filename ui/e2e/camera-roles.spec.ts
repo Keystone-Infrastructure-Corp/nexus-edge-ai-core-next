@@ -14,6 +14,7 @@ const CAMERA = "e2e role camera";
 
 let adminToken = "";
 let cameraId = 0;
+let ruleId = "";
 const users = { viewer: "", operator: "" };
 
 async function asAdmin(
@@ -139,11 +140,28 @@ test.describe("camera write controls by role", () => {
     const body = await r.text();
     expect(r.ok, body).toBe(true);
     cameraId = (JSON.parse(body) as { id: number }).id;
+
+    const rr = await asAdmin("POST", "/rules", {
+      id: "",
+      name: "e2e role rule",
+      when: "object.label == 'person'",
+      severity: "warning",
+      camera_filter: null,
+      zones: null,
+      min_track_age_ms: 500,
+      consecutive_frames: 2,
+      cooldown_ms: 30_000,
+      enabled: true,
+    });
+    const rbody = await rr.text();
+    expect(rr.ok, rbody).toBe(true);
+    ruleId = (JSON.parse(rbody) as { id: string }).id;
   });
 
   // cameras.spec.ts expects a fresh engine's empty camera list.
   test.afterAll(async () => {
     if (cameraId) await asAdmin("DELETE", `/cameras/${cameraId}`);
+    if (ruleId) await asAdmin("DELETE", `/rules/${ruleId}`);
   });
 
   test.describe("viewer", () => {
@@ -301,6 +319,28 @@ test.describe("camera write controls by role", () => {
         await expect(page.getByText("Loading")).toHaveCount(0);
         await expect(page.getByRole("button", { name: button })).toHaveCount(0);
       }
+    });
+  }
+
+  for (const role of ["viewer", "operator"] as const) {
+    test(`a ${role} cannot change the cold backend`, async ({ page }) => {
+      await loginAs(page, users[role], PASSWORD);
+      await page.goto("/storage");
+      await expect(page.getByText("Loading")).toHaveCount(0);
+      await expect(
+        page
+          .locator("label", { hasText: "Active backend" })
+          .locator("xpath=following-sibling::select"),
+      ).toBeDisabled();
+    });
+
+    test(`a ${role} is offered no Save on a deep-linked rule`, async ({
+      page,
+    }) => {
+      await loginAs(page, users[role], PASSWORD);
+      await page.goto(`/rules/${ruleId}`);
+      await expect(page.getByRole("dialog")).toBeVisible();
+      await expect(page.getByRole("button", { name: /^save/i })).toHaveCount(0);
     });
   }
 

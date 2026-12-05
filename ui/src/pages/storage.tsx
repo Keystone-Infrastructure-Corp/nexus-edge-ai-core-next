@@ -81,7 +81,8 @@ export function StoragePage() {
           <Button onClick={() => setAdding(true)}>
             <Plus className="mr-2 h-4 w-4" />
             Add backend
-          </Button>        ) : null}
+          </Button>
+        ) : null}
       </header>
 
       {storageQuery.isLoading ? (
@@ -328,7 +329,7 @@ function ColdReplicaCard({ data }: { data: StorageResponse }) {
                 const v = e.target.value;
                 activateMutation.mutate(v === "" ? null : v);
               }}
-              disabled={activateMutation.isPending}
+              disabled={activateMutation.isPending || !isAdmin}
             >
               <option value="">(disabled)</option>
               {remoteBackends.map((b) => (
@@ -367,7 +368,8 @@ function ColdReplicaCard({ data }: { data: StorageResponse }) {
                 >
                   <Zap className="mr-1 h-3 w-3" />
                   Apply
-                </Button>              ) : null}
+                </Button>
+              ) : null}
             </div>
             <p className="text-xs text-muted-foreground">
               0 = unlimited. Current:{" "}

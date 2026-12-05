@@ -152,7 +152,8 @@ export function SinksCard() {
             <Button size="sm" onClick={() => setCreating(true)}>
               <Plus className="mr-1 h-4 w-4" />
               Add email sink
-            </Button>          ) : null}
+            </Button>
+          ) : null}
         </div>
 
         {sinksQuery.isLoading ? (
