@@ -787,8 +787,9 @@ pub async fn post_admin_restart_sshd(
     axum::extract::State(s): axum::extract::State<crate::api::ApiState>,
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
-    session: Option<crate::auth::require_role::SessionContext>,
+    admin: crate::auth::require_role::AdminContext,
 ) -> Result<axum::Json<RestartSshdResponse>, crate::api::ApiError> {
+    let session = Some(admin.0);
     let enabled = s.remote_access.is_enabled();
     let result = if enabled {
         crate::ssh_ca::restart_sshd().await.map_err(|e| {

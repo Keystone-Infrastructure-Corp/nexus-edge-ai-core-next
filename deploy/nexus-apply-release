@@ -411,6 +411,8 @@ do_reflip() {
     [[ -d "$release_path" ]] || die "rollback target not on disk: $release_path"
     restore_systemd_unit
     flip_and_restart
+    # No prune follows a rollback, so record the release now current here.
+    record_install_state "$version"
 }
 
 # ---- prune (post-health; best-effort, never fails the caller) ---------------

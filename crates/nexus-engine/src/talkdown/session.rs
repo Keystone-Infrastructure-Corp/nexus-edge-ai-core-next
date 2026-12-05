@@ -228,6 +228,14 @@ impl TalkdownSessions {
             .map(|c| (c.camera_id, c.id))
     }
 
+    /// The live session's volume and boost, if one holds the speaker.
+    pub fn levels_of(&self, speaker_id: SpeakerId) -> Option<(u8, bool)> {
+        self.active
+            .lock()
+            .get(&speaker_id)
+            .map(|c| (c.session_volume, c.boost))
+    }
+
     /// Who started the speaker's session, if one holds it.
     pub fn origin_of(&self, speaker_id: SpeakerId) -> Option<Origin> {
         self.active
@@ -527,7 +535,7 @@ impl TalkdownSessions {
         Ok((id, sdp_answer, task))
     }
 
-    fn claim(
+    pub(crate) fn claim(
         &self,
         speaker_id: SpeakerId,
         camera_id: Option<CameraId>,
@@ -576,7 +584,7 @@ impl TalkdownSessions {
 
 /// Why a claim was refused.
 #[derive(Debug)]
-enum Refused {
+pub(crate) enum Refused {
     Busy,
     /// A rule play holds the speaker and has been cancelled for this
     /// manual claim; it frees the speaker once it has hung up.
@@ -604,7 +612,7 @@ fn hang_up(call: SipCall, session: Session, e: StartError) -> StartError {
 }
 
 /// A claimed speaker. Dropping it releases the speaker.
-struct Session {
+pub(crate) struct Session {
     active: Active,
     /// Where a manual session records its end, for the rule hold-off.
     manual_ends: Option<ManualEnds>,

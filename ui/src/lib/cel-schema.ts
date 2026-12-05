@@ -202,7 +202,7 @@ export const ATTRIBUTE_KEYS: Record<AttributeKeyCatalog, readonly AttributeKey[]
     {
       name: "motion.parked_vehicle",
       type: "string",
-      doc: "Only stamped on `vehicle.*` labels. 'yes' once movement EMA stays below threshold for N frames.",
+      doc: "Only stamped on `vehicle.*` labels. 'yes' once movement EMA stays below threshold for N frames while the vehicle is inside one of the camera's parking zones; never 'yes' on a camera with no parking zone.",
       enumValues: ["yes", "no"],
     },
     {

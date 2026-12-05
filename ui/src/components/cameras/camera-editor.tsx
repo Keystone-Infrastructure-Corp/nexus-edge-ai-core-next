@@ -1955,7 +1955,7 @@ function CameraVisualPromptsEditor({ cameraId }: { cameraId: string }) {
   });
 
   const attached = attachmentsQuery.data ?? [];
-  const attachedIds = new Set(attached.map((a) => a.visual_prompt_id));
+  const attachedIds = new Set(attached.map((a) => a.id));
   const available = (promptsQuery.data ?? []).filter(
     (vp) => !attachedIds.has(vp.id),
   );
@@ -1970,17 +1970,17 @@ function CameraVisualPromptsEditor({ cameraId }: { cameraId: string }) {
           <ul className="space-y-1">
             {attached.map((a) => (
               <li
-                key={a.visual_prompt_id}
+                key={a.id}
                 className="flex items-center justify-between rounded-md border border-border bg-muted/20 px-2 py-1 text-xs"
               >
                 <span>
-                  <span className="font-mono">{a.visual_prompt_id}</span> ·{" "}
-                  <span className="text-muted-foreground">{a.label}</span>
+                  <span className="font-mono">{a.id}</span> ·{" "}
+                  <span className="text-muted-foreground">{a.name}</span>
                 </span>
                 {canWrite ? (
                   <button
                     type="button"
-                    onClick={() => detachMutation.mutate(a.visual_prompt_id)}
+                    onClick={() => detachMutation.mutate(a.id)}
                     className="rounded-sm p-1 hover:bg-muted"
                     aria-label="Detach"
                   >
@@ -2011,6 +2011,7 @@ function CameraVisualPromptsEditor({ cameraId }: { cameraId: string }) {
                 </span>
                 {canWrite ? (
                   <Button
+                    type="button"
                     size="sm"
                     variant="outline"
                     onClick={() => attachMutation.mutate(vp.id)}

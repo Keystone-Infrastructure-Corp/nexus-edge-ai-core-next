@@ -252,9 +252,10 @@ pub async fn post_visual_prompt(
     State(s): State<ApiState>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
-    session: Option<crate::auth::require_role::SessionContext>,
+    operator: crate::auth::require_role::OperatorContext,
     mut multipart: Multipart,
 ) -> Result<(StatusCode, Json<VisualPrompt>), ApiError> {
+    let session = Some(operator.0);
     let mut fields = UploadFields::default();
     while let Some(field) = multipart
         .next_field()
@@ -364,8 +365,9 @@ pub async fn delete_visual_prompt(
     Path(id): Path<VisualPromptId>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
-    session: Option<crate::auth::require_role::SessionContext>,
+    operator: crate::auth::require_role::OperatorContext,
 ) -> Result<StatusCode, ApiError> {
+    let session = Some(operator.0);
     // Capture before-state for audit, then attempt the delete.
     let before = s
         .store

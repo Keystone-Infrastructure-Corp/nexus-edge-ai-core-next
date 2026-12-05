@@ -156,8 +156,9 @@ impl SessionContext {
 #[derive(Debug, Clone)]
 pub struct AdminContext(pub SessionContext);
 
-/// As [`AdminContext`], for `Role::Operator` or above: the camera writes
-/// (BUG-355 follow-up), which a viewer session may not make.
+/// As [`AdminContext`], for `Role::Operator` or above: the camera and device
+/// writes (BUG-355 follow-up, 0.1.238 field test), which a viewer session may
+/// not make.
 #[derive(Debug, Clone)]
 pub struct OperatorContext(pub SessionContext);
 

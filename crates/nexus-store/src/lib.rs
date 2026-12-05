@@ -744,14 +744,46 @@ impl Store {
         )
         .fetch_optional(&mut **tx)
         .await?;
-        let next: u64 = match row {
-            Some(r) => {
+        let max_live: u64 = row
+            .map(|r| {
                 let id: String = r.get(0);
-                let suffix = id.strip_prefix("rule-").unwrap_or("");
-                suffix.parse::<u64>().unwrap_or(0).saturating_add(1).max(1)
-            }
-            None => 1,
-        };
+                id.strip_prefix("rule-").unwrap_or("").parse().unwrap_or(0)
+            })
+            .unwrap_or(0);
+        // High-water mark: a deleted rule's id must never be reused
+        // (`events.rule_id` has no FK). First use seeds from live rules and events.
+        let hwm: u64 = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT value FROM engine_runtime_settings WHERE key = 'rule_id_hwm'",
+        )
+        .fetch_optional(&mut **tx)
+        .await?
+        .flatten()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+        // History: old alert events keep the id of a rule that may be gone
+        // (or was written with an explicit id, which never raises the mark).
+        let max_event: u64 = sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT MAX(CAST(SUBSTR(rule_id, 6) AS INTEGER)) FROM events \
+             WHERE rule_id GLOB 'rule-[0-9]*'",
+        )
+        .fetch_one(&mut **tx)
+        .await?
+        .map_or(0, |n| n.max(0) as u64);
+        // Audit: a rule deleted before it ever alerted leaves no event row.
+        let max_audit: u64 = sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT MAX(CAST(SUBSTR(resource_id, 6) AS INTEGER)) FROM audit_log \
+             WHERE resource_kind = 'rule' AND resource_id GLOB 'rule-[0-9]*'",
+        )
+        .fetch_one(&mut **tx)
+        .await?
+        .map_or(0, |n| n.max(0) as u64);
+        let next = hwm
+            .max(max_live)
+            .max(max_event)
+            .max(max_audit)
+            .saturating_add(1);
+        self.write_runtime_setting_tx(tx, "rule_id_hwm", Some(&next.to_string()))
+            .await?;
         Ok(format!("rule-{next}"))
     }
 

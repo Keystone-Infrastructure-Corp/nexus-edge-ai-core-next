@@ -61,4 +61,17 @@ rm -rf "$NEXUS_CONFIG_DIR"
 prune B
 [[ ! -e "$NEXUS_CONFIG_DIR" ]] || fail "prune created $NEXUS_CONFIG_DIR"
 
+# 4. A cloud rollback (reflip) is never followed by a prune: the file must name
+#    the release now current, with no rollback target. systemd-run/systemctl are
+#    stubbed so no real service is touched.
+fixture
+mkdir -p "$work/bin"
+printf '#!/bin/sh\nexit 0\n' > "$work/bin/systemd-run"
+cp "$work/bin/systemd-run" "$work/bin/systemctl"
+chmod +x "$work/bin/systemd-run" "$work/bin/systemctl"
+PATH="$work/bin:$PATH" bash "$applier" reflip B >"$work/log" 2>&1 || fail "reflip B exited non-zero: $(cat "$work/log")"
+[[ "$(key current_version)" == "B" ]] || fail "reflip current_version: want B, got $(key current_version)"
+[[ -z "$(rollback_target)" ]] || fail "reflip left a rollback target: $(rollback_target)"
+[[ "$(key channel)" == "beta" ]] || fail "reflip dropped channel"
+
 echo "apply-release-install-state: ok"

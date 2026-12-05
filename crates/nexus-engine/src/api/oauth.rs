@@ -60,6 +60,7 @@ pub(super) struct OAuthStartResp {
 pub(super) async fn start_oauth(
     State(s): State<ApiState>,
     Path(provider_str): Path<String>,
+    _admin: crate::auth::require_role::AdminContext,
     Json(req): Json<OAuthStartReq>,
 ) -> Result<Json<OAuthStartResp>, ApiError> {
     // 1. Provider validation. Anything other than the two known
