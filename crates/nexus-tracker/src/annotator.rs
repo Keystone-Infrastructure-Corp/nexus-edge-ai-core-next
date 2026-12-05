@@ -7,7 +7,8 @@
 //!
 //! * `motion.speed_class`   — `stationary | walking | running | vehicle_speed`
 //! * `motion.direction`     — 8-way compass (`n / ne / e / se / s / sw / w / nw`) or `none`
-//! * `motion.parked_vehicle`— `yes | no` (only on `vehicle.*` labels)
+//! * `motion.parked_vehicle`— `yes | no` (only on `vehicle.*` labels; `yes`
+//!   only inside one of the camera's `parking` zones)
 //! * `motion.dwell_seconds` — integer seconds since the track was first seen
 //! * `motion.zone_state`    — `outside | entering | inside | exiting`
 //! * `motion.zone_ids`      — `Vec<String>` of inclusion/dwell zone IDs
@@ -237,13 +238,26 @@ impl TrackAnnotator {
                 .insert("motion.direction".into(), json!(direction));
 
             // ---- parked_vehicle (vehicle.* only) ----
+            // Only inside one of the camera's parking zones, by the static
+            // filter's center-in-polygon test: a car stopped at a red light
+            // is not parked (owner decision 2026-12-05).
             if is_vehicle {
                 if state.movement_ema <= self.cfg.parked_ema_threshold_px as f64 {
                     state.parked_frames_accum = state.parked_frames_accum.saturating_add(1);
                 } else {
                     state.parked_frames_accum = 0;
                 }
-                let parked = state.parked_frames_accum >= parked_min_frames;
+                let in_parking = zones
+                    .iter()
+                    .filter(|z| z.kind == ZoneKind::Parking)
+                    .any(|z| {
+                        point_in_normalized_polygon(
+                            center.0 / frame_w.max(1.0),
+                            center.1 / frame_h.max(1.0),
+                            &z.polygon,
+                        )
+                    });
+                let parked = in_parking && state.parked_frames_accum >= parked_min_frames;
                 o.attributes.insert(
                     "motion.parked_vehicle".into(),
                     json!(if parked { "yes" } else { "no" }),
@@ -676,6 +690,17 @@ mod tests {
         }
     }
 
+    /// One parking zone over the whole frame, so only stillness decides.
+    fn parking_everywhere() -> Vec<ZoneConfig> {
+        vec![ZoneConfig {
+            id: "lot".into(),
+            name: "lot".into(),
+            polygon: vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+            kind: ZoneKind::Parking,
+            min_bbox_area_px_override: None,
+        }]
+    }
+
     #[test]
     fn parked_vehicle_flips_yes_after_min_frames() {
         let cfg = AnnotatorConfig {
@@ -683,9 +708,10 @@ mod tests {
             ..Default::default()
         };
         let mut a = TrackAnnotator::new(cfg);
+        let lot = parking_everywhere();
         for i in 0..5 {
             let mut o = vec![obj(1, "vehicle.car", 100.0, 100.0)];
-            a.annotate(&frame_at_ms(i * 1000, 1920, 1080), &[], &[], &mut o);
+            a.annotate(&frame_at_ms(i * 1000, 1920, 1080), &lot, &[], &mut o);
             // i=0,1 → accum 1,2 (still "no"); i=2 → accum 3 (>=3 → "yes").
             let expected = if i >= 2 { "yes" } else { "no" };
             assert_eq!(
@@ -695,15 +721,71 @@ mod tests {
         }
     }
 
+    /// A vehicle standing still is parked only inside one of the camera's
+    /// parking zones: not at a red light outside them, and never on a camera
+    /// without one, even inside its other zones (owner decision 2026-12-05).
+    #[test]
+    fn a_still_vehicle_is_parked_only_inside_a_parking_zone() {
+        let zone = |id: &str, kind, polygon: &[(f32, f32)]| ZoneConfig {
+            id: id.into(),
+            name: id.into(),
+            polygon: polygon.to_vec(),
+            kind,
+            min_bbox_area_px_override: None,
+        };
+        // The car stands at (100, 100) px of 1920x1080: the left half.
+        let left = [(0.0, 0.0), (0.5, 0.0), (0.5, 1.0), (0.0, 1.0)];
+        let right = [(0.5, 0.0), (1.0, 0.0), (1.0, 1.0), (0.5, 1.0)];
+        let cases = [
+            ("no zones", vec![], "no"),
+            (
+                "inside a dwell and an inclusion zone",
+                vec![
+                    zone("d", ZoneKind::Dwell, &left),
+                    zone("i", ZoneKind::Inclusion, &left),
+                ],
+                "no",
+            ),
+            (
+                "a parking zone elsewhere",
+                vec![zone("p", ZoneKind::Parking, &right)],
+                "no",
+            ),
+            (
+                "inside a parking zone",
+                vec![
+                    zone("i", ZoneKind::Inclusion, &right),
+                    zone("p", ZoneKind::Parking, &left),
+                ],
+                "yes",
+            ),
+        ];
+        for (case, zones, want) in cases {
+            let mut a = TrackAnnotator::new(AnnotatorConfig {
+                parked_min_frames_to_flag: Some(3),
+                ..Default::default()
+            });
+            let flags: Vec<_> = (0..5)
+                .map(|i| {
+                    let mut o = vec![obj(1, "vehicle.car", 100.0, 100.0)];
+                    a.annotate(&frame_at_ms(i * 1000, 1920, 1080), &zones, &[], &mut o);
+                    o[0].attributes["motion.parked_vehicle"].clone()
+                })
+                .collect();
+            assert_eq!(flags[4], want, "{case}: {flags:?}");
+        }
+    }
+
     #[test]
     fn parked_default_is_one_second_at_the_measured_rate() {
         // #335: at ~2 inferences/s the default flags after ~1 s (2 frames),
         // not after 30 frames (15 s).
         let mut a = TrackAnnotator::new(AnnotatorConfig::default());
+        let lot = parking_everywhere();
         let flags: Vec<_> = (0..4)
             .map(|i| {
                 let mut o = vec![obj(1, "vehicle.car", 100.0, 100.0)];
-                a.annotate(&frame_at_ms(i * 500, 1920, 1080), &[], &[], &mut o);
+                a.annotate(&frame_at_ms(i * 500, 1920, 1080), &lot, &[], &mut o);
                 o[0].attributes["motion.parked_vehicle"].clone()
             })
             .collect();
@@ -720,13 +802,14 @@ mod tests {
                 parked_min_secs: 5.0,
                 ..Default::default()
             });
+            let lot = parking_everywhere();
             let flipped_at = (0..40i64).find(|&i| {
                 let mut f = frame_at_ms(i * 500, 1920, 1080);
                 if i >= 3 {
                     f.captured_at += chrono::Duration::milliseconds(step_ms);
                 }
                 let mut o = vec![obj(1, "vehicle.car", 100.0, 100.0)];
-                a.annotate(&f, &[], &[], &mut o);
+                a.annotate(&f, &lot, &[], &mut o);
                 o[0].attributes["motion.parked_vehicle"] == "yes"
             });
             assert_eq!(flipped_at, Some(9), "{step_ms} ms step");
