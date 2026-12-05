@@ -257,8 +257,11 @@ struct Slot {
     /// Bumped by `begin_session` and `clear`. A writer holding an older
     /// epoch has been superseded and its frames are dropped.
     epoch: u64,
-    /// When `begin_session` or `clear` last ran: a restart has not had
-    /// time to decode, so [`roster_online`] grants it the offline window.
+    /// When `begin_session` or `clear` last ran after a session that
+    /// decoded a frame: a restart has not had time to decode, so
+    /// [`roster_online`] grants it the offline window. A restart of a
+    /// session that never decoded keeps the stamp, so a crash loop still
+    /// goes offline 90 s after its first frameless start.
     session_start: Option<Instant>,
 }
 
@@ -312,13 +315,19 @@ impl FrameStatsRegistry {
     /// Its write loses on the epoch rather than on timing, instead of
     /// bringing a stopped camera back as a running one.
     pub fn begin_session(&self, camera_id: CameraId) -> u64 {
+        self.begin_session_at(camera_id, Instant::now())
+    }
+
+    fn begin_session_at(&self, camera_id: CameraId, now: Instant) -> u64 {
         let slot = match self.slot(camera_id) {
             Some(slot) => slot,
             None => self.inner.write().entry(camera_id).or_default().clone(),
         };
         let mut g = slot.lock();
         g.epoch += 1;
-        g.session_start = Some(Instant::now());
+        if g.entry.is_some() || g.session_start.is_none() {
+            g.session_start = Some(now);
+        }
         g.epoch
     }
 
@@ -480,11 +489,16 @@ impl FrameStatsRegistry {
     /// starts from a clean slate. Retires the session's epoch, so a
     /// writer still draining cannot repopulate it.
     pub fn clear(&self, camera_id: CameraId) {
+        self.clear_at(camera_id, Instant::now());
+    }
+
+    fn clear_at(&self, camera_id: CameraId, now: Instant) {
         if let Some(slot) = self.slot(camera_id) {
             let mut g = slot.lock();
-            g.entry = None;
+            if g.entry.take().is_some() || g.session_start.is_none() {
+                g.session_start = Some(now);
+            }
             g.epoch += 1;
-            g.session_start = Some(Instant::now());
         }
     }
 
@@ -1604,6 +1618,53 @@ mod tests {
     fn camera_never_seen_is_offline() {
         let reg = FrameStatsRegistry::new();
         assert!(reg.snapshot(99).is_none());
+    }
+
+    /// ft238 — a pipeline that dies before decoding is restarted by the
+    /// reconciler every 30 s. Those restarts must not renew the offline
+    /// window, or the roster says `None` forever and the cloud never hears
+    /// the camera went offline.
+    #[test]
+    fn a_crash_looping_camera_goes_offline_90s_after_its_first_frameless_start() {
+        let reg = FrameStatsRegistry::new();
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        reg.begin_session_at(1, t0);
+        for secs in [30, 60, 90] {
+            reg.clear_at(1, at(secs));
+            reg.begin_session_at(1, at(secs));
+        }
+        assert_eq!(reg.roster_online_all(at(90)).get(&1), Some(&None));
+        assert_eq!(
+            reg.roster_online_all(at(91)).get(&1),
+            Some(&Some(false)),
+            "restarts without a frame renewed the offline window"
+        );
+    }
+
+    /// A restart after the camera decoded (a settings save, an engine update)
+    /// gets a fresh window; frameless restarts after it do not extend it.
+    #[test]
+    fn a_restart_after_a_decoded_frame_gets_a_fresh_offline_window() {
+        let reg = FrameStatsRegistry::new();
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let epoch = reg.begin_session_at(1, t0);
+        reg.observe_frame(1, epoch, Utc::now(), 960, 540);
+        reg.clear_at(1, at(30));
+        reg.begin_session_at(1, at(30));
+        reg.clear_at(1, at(60));
+        reg.begin_session_at(1, at(60));
+        assert_eq!(
+            reg.roster_online_all(at(120)).get(&1),
+            Some(&None),
+            "the restart after a decoded frame did not get a fresh window"
+        );
+        assert_eq!(
+            reg.roster_online_all(at(121)).get(&1),
+            Some(&Some(false)),
+            "a frameless restart renewed the window"
+        );
     }
 
     /// Every camera's decode-rate tap writes this registry on every frame,
