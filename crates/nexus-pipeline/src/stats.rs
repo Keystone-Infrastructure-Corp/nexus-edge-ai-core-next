@@ -146,6 +146,31 @@ impl CameraFrameStats {
     }
 }
 
+/// The cloud roster's `online` for a camera whose last frame was at
+/// `last_frame` and whose current session began at `session_start`.
+/// `Some(true)` exactly when [`CameraFrameStats::is_online`] is; `None`
+/// while a session with no frame is younger than
+/// [`CAMERA_OFFLINE_AFTER_MS`], so a planned restart (engine update, a
+/// camera's settings save) is not reported as the camera going dark;
+/// `Some(false)` after that.
+pub fn roster_online(
+    last_frame: Option<Instant>,
+    session_start: Instant,
+    now: Instant,
+) -> Option<bool> {
+    let fresh = |t: Instant| {
+        i64::try_from(now.saturating_duration_since(t).as_millis()).unwrap_or(i64::MAX)
+            <= CAMERA_OFFLINE_AFTER_MS
+    };
+    if last_frame.is_some_and(fresh) {
+        Some(true)
+    } else if fresh(session_start) {
+        None
+    } else {
+        Some(false)
+    }
+}
+
 /// Internal mutable record. Tracks the monotonic `Instant` of every
 /// frame observed in the current [`FPS_WINDOW`] (wall-clock is unsafe
 /// for fps math — operators can drift system time).
@@ -232,6 +257,9 @@ struct Slot {
     /// Bumped by `begin_session` and `clear`. A writer holding an older
     /// epoch has been superseded and its frames are dropped.
     epoch: u64,
+    /// When `begin_session` or `clear` last ran: a restart has not had
+    /// time to decode, so [`roster_online`] grants it the offline window.
+    session_start: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -290,6 +318,7 @@ impl FrameStatsRegistry {
         };
         let mut g = slot.lock();
         g.epoch += 1;
+        g.session_start = Some(Instant::now());
         g.epoch
     }
 
@@ -455,6 +484,7 @@ impl FrameStatsRegistry {
             let mut g = slot.lock();
             g.entry = None;
             g.epoch += 1;
+            g.session_start = Some(Instant::now());
         }
     }
 
@@ -478,6 +508,24 @@ impl FrameStatsRegistry {
         slots
             .into_iter()
             .filter_map(|(id, slot)| Some((id, slot.lock().entry.as_ref()?.snapshot(now))))
+            .collect()
+    }
+
+    /// [`roster_online`] at `now` for every camera that has had a session.
+    pub fn roster_online_all(&self, now: Instant) -> HashMap<CameraId, Option<bool>> {
+        let slots: Vec<(CameraId, Arc<Mutex<Slot>>)> = self
+            .inner
+            .read()
+            .iter()
+            .map(|(id, slot)| (*id, slot.clone()))
+            .collect();
+        slots
+            .into_iter()
+            .filter_map(|(id, slot)| {
+                let g = slot.lock();
+                let last_frame = g.entry.as_ref().and_then(|e| e.last_frame_mono);
+                Some((id, roster_online(last_frame, g.session_start?, now)))
+            })
             .collect()
     }
 }
