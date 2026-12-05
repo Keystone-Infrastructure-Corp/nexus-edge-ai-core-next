@@ -160,24 +160,42 @@ async fn build_envelope(
 
 /// Every camera's roster `online` at one instant ([`roster_online`]).
 #[derive(Debug, Default, PartialEq)]
-struct Liveness {
-    /// Cameras that have had a frame-source session.
-    known: HashMap<CameraId, Option<bool>>,
-    /// Any other camera's: none has begun since boot, so this publisher's
-    /// start stands in for its session start.
-    unseen: Option<bool>,
-}
+struct Liveness(HashMap<CameraId, Option<bool>>);
 
 impl Liveness {
-    fn read(frame_stats: &FrameStatsRegistry, started: Instant, now_mono: Instant) -> Self {
-        Self {
-            known: frame_stats.roster_online_all(now_mono),
-            unseen: roster_online(None, started, now_mono),
+    /// A camera with no frame-source session yet has its window start when
+    /// this publisher first saw it in the config (`first_seen`, boot for
+    /// the cameras configured then), so one added late is not offline at once.
+    fn read(
+        frame_stats: &FrameStatsRegistry,
+        first_seen: &HashMap<CameraId, Instant>,
+        now_mono: Instant,
+    ) -> Self {
+        let mut online = frame_stats.roster_online_all(now_mono);
+        for (id, seen) in first_seen {
+            online
+                .entry(*id)
+                .or_insert_with(|| roster_online(None, *seen, now_mono));
         }
+        Self(online)
     }
 
+    /// `None` for a camera not in `first_seen` either: it was just added.
     fn of(&self, id: CameraId) -> Option<bool> {
-        self.known.get(&id).copied().unwrap_or(self.unseen)
+        self.0.get(&id).copied().flatten()
+    }
+}
+
+/// Record `now` as when this publisher first saw each camera it has not
+/// seen before.
+async fn note_cameras(store: &Store, first_seen: &mut HashMap<CameraId, Instant>, now: Instant) {
+    match store.list_cameras().await {
+        Ok(cams) => {
+            for c in cams {
+                first_seen.entry(c.id).or_insert(now);
+            }
+        }
+        Err(e) => warn!(error = %e, "roster publisher: camera list failed"),
     }
 }
 
@@ -283,6 +301,8 @@ async fn run(
         }
     };
     info!("roster publisher: subscribed to config.changed");
+    let mut first_seen = HashMap::new();
+    note_cameras(&store, &mut first_seen, started).await;
 
     // The cloud derives `camera.offline` only from rosters (BUG-315), so a
     // liveness flip since the last sent roster, or a reconnect that may
@@ -313,7 +333,9 @@ async fn run(
                             .is_none_or(|k| k == "camera");
                         if is_camera_event {
                             dirty.store(true, Ordering::Relaxed);
-                            if let Some((revision, online)) = try_publish(&store, &outbox, &revision_counter, &default_model_kind, Liveness::read(&frame_stats, started, now_mono())).await {
+                            let now = now_mono();
+                            note_cameras(&store, &mut first_seen, now).await;
+                            if let Some((revision, online)) = try_publish(&store, &outbox, &revision_counter, &default_model_kind, Liveness::read(&frame_stats, &first_seen, now)).await {
                                 dirty.store(false, Ordering::Relaxed);
                                 sent_online = online;
                                 last_sent = Some((revision, tokio::time::Instant::now()));
@@ -331,7 +353,7 @@ async fn run(
             }
             _ = ticker.tick() => {
                 let connects = outbox.connects();
-                if connects != seen_connects || Liveness::read(&frame_stats, started, now_mono()) != sent_online {
+                if connects != seen_connects || Liveness::read(&frame_stats, &first_seen, now_mono()) != sent_online {
                     seen_connects = connects;
                     dirty.store(true, Ordering::Relaxed);
                 }
@@ -346,7 +368,7 @@ async fn run(
                     }
                 }
                 if dirty.load(Ordering::Relaxed) {
-                    if let Some((revision, online)) = try_publish(&store, &outbox, &revision_counter, &default_model_kind, Liveness::read(&frame_stats, started, now_mono())).await {
+                    if let Some((revision, online)) = try_publish(&store, &outbox, &revision_counter, &default_model_kind, Liveness::read(&frame_stats, &first_seen, now_mono())).await {
                         dirty.store(false, Ordering::Relaxed);
                         sent_online = online;
                         last_sent = Some((revision, tokio::time::Instant::now()));
@@ -620,11 +642,12 @@ mod tests {
         let frame_stats = FrameStatsRegistry::new();
         frame_stats.observe_frame(1, frame_stats.begin_session(1), Utc::now(), 960, 540);
 
+        let now = Instant::now();
         let env = build_envelope(
             &store,
             1,
             "yolo",
-            &Liveness::read(&frame_stats, Instant::now(), Instant::now()),
+            &Liveness::read(&frame_stats, &HashMap::from([(1, now), (2, now)]), now),
         )
         .await
         .expect("build envelope");
@@ -943,6 +966,124 @@ mod tests {
             "never came back"
         );
         assert!(quiet(&mut rx).await, "offline is sent once, not every tick");
+
+        task.abort();
+    }
+
+    /// A camera added after the engine has been up longer than the offline
+    /// window has no pipeline session yet. Its window runs from when the
+    /// publisher first saw it, not from boot, so it is not offline at once.
+    #[tokio::test]
+    async fn a_camera_added_long_after_boot_is_unknown_until_its_own_window_passes() {
+        use nexus_bus::BroadcastBus;
+        use nexus_config::{
+            CameraBehavior, CameraConfig, CameraDetector, CameraIngest, CameraOnvif,
+            CameraTalkDown, StoreConfig,
+        };
+        use nexus_pipeline::stats::CAMERA_OFFLINE_AFTER_MS;
+        use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+        use tokio::time::timeout;
+
+        async fn next_online(
+            rx: &mut UnboundedReceiver<Envelope>,
+            outbox: &TunnelOutbox,
+            step: &str,
+        ) -> Vec<Option<bool>> {
+            let env = timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap_or_else(|_| panic!("no camera_roster within 2 s: {step}"))
+                .expect("capture open");
+            let EnvelopeBody::CameraRoster(p) = env.body else {
+                panic!("expected a camera_roster body");
+            };
+            outbox.record_roster_ack(p.roster_revision);
+            p.cameras.iter().map(|c| c.online).collect()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            Store::open(&StoreConfig {
+                url: format!(
+                    "sqlite://{}?mode=rwc",
+                    dir.path().join("nexus.db").display()
+                ),
+                ..StoreConfig::default()
+            })
+            .await
+            .unwrap(),
+        );
+        let outbox = Arc::new(TunnelOutbox::new());
+        let (tx, mut rx) = unbounded_channel();
+        outbox.set_handle(Some(Arc::new(Capture(tx))));
+        let skew_ms = Arc::new(AtomicU64::new(0));
+        let clock = {
+            let skew_ms = skew_ms.clone();
+            move || Instant::now() + Duration::from_millis(skew_ms.load(Ordering::Relaxed))
+        };
+        let bus: Arc<dyn Bus> = Arc::new(BroadcastBus::new(16));
+        let task = tokio::spawn(run(
+            store.clone(),
+            bus.clone(),
+            outbox.clone(),
+            "yolo".into(),
+            Arc::new(FrameStatsRegistry::new()),
+            Duration::from_millis(20),
+            clock,
+        ));
+        assert_eq!(
+            next_online(&mut rx, &outbox, "startup roster").await,
+            Vec::<Option<bool>>::new(),
+            "no cameras yet"
+        );
+
+        // The engine has been up past the window when the camera is added.
+        let window_ms = CAMERA_OFFLINE_AFTER_MS as u64;
+        skew_ms.store(window_ms + 1_000, Ordering::Relaxed);
+        store
+            .upsert_camera(&CameraConfig {
+                id: 1,
+                name: "added".into(),
+                ingest: CameraIngest {
+                    url: Url::parse("rtsp://127.0.0.1/stream").unwrap(),
+                    analysis_url: None,
+                    enabled: true,
+                    max_fps: 0,
+                    codec: None,
+                },
+                detector: CameraDetector {
+                    prompts: vec![],
+                    visual_prompts: vec![],
+                    model_override: None,
+                },
+                behavior: CameraBehavior::default(),
+                onvif: CameraOnvif::default(),
+                talk_down: CameraTalkDown::default(),
+                zones: vec![],
+            })
+            .await
+            .unwrap();
+        bus.publish(
+            topic::CONFIG_CHANGED,
+            &serde_json::json!({ "kind": "camera", "action": "upsert", "camera_id": 1 }),
+        )
+        .await
+        .unwrap();
+        // Skip any roster that went out before the camera was in the store.
+        let added = loop {
+            let online = next_online(&mut rx, &outbox, "camera added").await;
+            if !online.is_empty() {
+                break online;
+            }
+        };
+        assert_eq!(added, [None], "just added, not offline");
+
+        // Its pipeline never decodes within its own window.
+        skew_ms.store(2 * window_ms + 2_000, Ordering::Relaxed);
+        assert_eq!(
+            next_online(&mut rx, &outbox, "never started").await,
+            [Some(false)],
+            "its own window has passed"
+        );
 
         task.abort();
     }

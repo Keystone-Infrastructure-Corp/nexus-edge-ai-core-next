@@ -158,10 +158,7 @@ pub fn roster_online(
     session_start: Instant,
     now: Instant,
 ) -> Option<bool> {
-    let fresh = |t: Instant| {
-        i64::try_from(now.saturating_duration_since(t).as_millis()).unwrap_or(i64::MAX)
-            <= CAMERA_OFFLINE_AFTER_MS
-    };
+    let fresh = |t: Instant| within_offline_window(t, now);
     if last_frame.is_some_and(fresh) {
         Some(true)
     } else if fresh(session_start) {
@@ -169,6 +166,12 @@ pub fn roster_online(
     } else {
         Some(false)
     }
+}
+
+/// Whether `t` is no more than [`CAMERA_OFFLINE_AFTER_MS`] before `now`.
+fn within_offline_window(t: Instant, now: Instant) -> bool {
+    i64::try_from(now.saturating_duration_since(t).as_millis()).unwrap_or(i64::MAX)
+        <= CAMERA_OFFLINE_AFTER_MS
 }
 
 /// Internal mutable record. Tracks the monotonic `Instant` of every
@@ -261,8 +264,13 @@ struct Slot {
     /// decoded a frame: a restart has not had time to decode, so
     /// [`roster_online`] grants it the offline window. A restart of a
     /// session that never decoded keeps the stamp, so a crash loop still
-    /// goes offline 90 s after its first frameless start.
+    /// goes offline 90 s after its first frameless start — unless the
+    /// camera sat stopped longer than the window (see `last_touch`).
     session_start: Option<Instant>,
+    /// When `begin_session` or `clear` last ran. The reconciler restarts a
+    /// crash loop every 30 s, so a start further than the offline window
+    /// from it follows a stop (a disable), and gets a fresh window.
+    last_touch: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -325,9 +333,11 @@ impl FrameStatsRegistry {
         };
         let mut g = slot.lock();
         g.epoch += 1;
-        if g.entry.is_some() || g.session_start.is_none() {
+        let stopped = g.last_touch.is_none_or(|t| !within_offline_window(t, now));
+        if g.entry.is_some() || stopped {
             g.session_start = Some(now);
         }
+        g.last_touch = Some(now);
         g.epoch
     }
 
@@ -498,6 +508,7 @@ impl FrameStatsRegistry {
             if g.entry.take().is_some() || g.session_start.is_none() {
                 g.session_start = Some(now);
             }
+            g.last_touch = Some(now);
             g.epoch += 1;
         }
     }
@@ -1664,6 +1675,35 @@ mod tests {
             reg.roster_online_all(at(121)).get(&1),
             Some(&Some(false)),
             "a frameless restart renewed the window"
+        );
+    }
+
+    /// A camera disabled for longer than the offline window and then
+    /// re-enabled is starting, not dark: it gets a fresh window whether or
+    /// not its last session decoded.
+    #[test]
+    fn a_camera_re_enabled_after_a_long_stop_gets_a_fresh_offline_window() {
+        let reg = FrameStatsRegistry::new();
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let decoded = reg.begin_session_at(1, t0);
+        reg.observe_frame(1, decoded, Utc::now(), 960, 540);
+        reg.begin_session_at(2, t0);
+        for id in [1, 2] {
+            reg.clear_at(id, at(10));
+            reg.begin_session_at(id, at(600));
+        }
+        let online = reg.roster_online_all(at(690));
+        assert_eq!(
+            [online.get(&1), online.get(&2)],
+            [Some(&None), Some(&None)],
+            "the re-enabled camera was judged against its old session"
+        );
+        let online = reg.roster_online_all(at(691));
+        assert_eq!(
+            [online.get(&1), online.get(&2)],
+            [Some(&Some(false)), Some(&Some(false))],
+            "the fresh window never ended"
         );
     }
 
