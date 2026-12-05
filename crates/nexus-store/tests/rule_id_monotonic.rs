@@ -40,3 +40,40 @@ async fn deleted_rule_id_is_not_reused() {
     store.delete_rule(&"rule-2".to_string()).await.unwrap();
     assert_eq!(next_id(&store).await, "rule-3");
 }
+
+#[tokio::test]
+async fn history_only_rule_id_raises_the_mark() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = StoreConfig {
+        url: format!("sqlite:{}?mode=rwc", dir.path().join("nexus.db").display()),
+        seed_from_config: false,
+        duckdb_attach: false,
+        duckdb_path: PathBuf::from("/tmp/unused.duckdb"),
+    };
+    let store = Store::open(&cfg).await.unwrap();
+    // Upgraded box: no hwm row, one live rule, old events carry higher ids.
+    store.upsert_rule(&rule("rule-1")).await.unwrap();
+    sqlx::query(
+        "INSERT INTO cameras (id, name, url, config_json) VALUES (1, 'c', 'rtsp://x/s', '{}')",
+    )
+    .execute(store.pool())
+    .await
+    .unwrap();
+    for (n, rid) in ["rule-5", "rule-abc", "rule-10", "rule-9"]
+        .iter()
+        .enumerate()
+    {
+        sqlx::query(
+            "INSERT INTO events (event_id, camera_id, rule_id, label, severity, frame_id, \
+             captured_at, trace_id, payload_json) \
+             VALUES (?, 1, ?, 'person', 'high', 1, '2024-01-01T00:00:00Z', 't', '{}')",
+        )
+        .bind(format!("evt-{n}"))
+        .bind(rid)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    }
+    // Numeric max (10), not lexical ('rule-9'), and 'rule-abc' ignored.
+    assert_eq!(next_id(&store).await, "rule-11");
+}

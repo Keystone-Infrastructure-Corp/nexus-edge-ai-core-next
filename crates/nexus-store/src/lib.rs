@@ -751,7 +751,7 @@ impl Store {
             })
             .unwrap_or(0);
         // High-water mark: a deleted rule's id must never be reused
-        // (`events.rule_id` has no FK). First use seeds from the live max.
+        // (`events.rule_id` has no FK). First use seeds from live rules and events.
         let hwm: u64 = sqlx::query_scalar::<_, Option<String>>(
             "SELECT value FROM engine_runtime_settings WHERE key = 'rule_id_hwm'",
         )
@@ -760,15 +760,18 @@ impl Store {
         .flatten()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
-        let next = hwm.max(max_live).saturating_add(1);
-        sqlx::query(
-            "INSERT INTO engine_runtime_settings (key, value) VALUES ('rule_id_hwm', ?) \
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value, \
-               updated_at = CURRENT_TIMESTAMP",
+        // History: old alert events keep the id of a rule that may be gone
+        // (or was written with an explicit id, which never raises the mark).
+        let max_event: u64 = sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT MAX(CAST(SUBSTR(rule_id, 6) AS INTEGER)) FROM events \
+             WHERE rule_id GLOB 'rule-[0-9]*'",
         )
-        .bind(next.to_string())
-        .execute(&mut **tx)
-        .await?;
+        .fetch_one(&mut **tx)
+        .await?
+        .map_or(0, |n| n.max(0) as u64);
+        let next = hwm.max(max_live).max(max_event).saturating_add(1);
+        self.write_runtime_setting_tx(tx, "rule_id_hwm", Some(&next.to_string()))
+            .await?;
         Ok(format!("rule-{next}"))
     }
 
