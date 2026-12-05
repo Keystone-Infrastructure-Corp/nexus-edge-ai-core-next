@@ -744,14 +744,31 @@ impl Store {
         )
         .fetch_optional(&mut **tx)
         .await?;
-        let next: u64 = match row {
-            Some(r) => {
+        let max_live: u64 = row
+            .map(|r| {
                 let id: String = r.get(0);
-                let suffix = id.strip_prefix("rule-").unwrap_or("");
-                suffix.parse::<u64>().unwrap_or(0).saturating_add(1).max(1)
-            }
-            None => 1,
-        };
+                id.strip_prefix("rule-").unwrap_or("").parse().unwrap_or(0)
+            })
+            .unwrap_or(0);
+        // High-water mark: a deleted rule's id must never be reused
+        // (`events.rule_id` has no FK). First use seeds from the live max.
+        let hwm: u64 = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT value FROM engine_runtime_settings WHERE key = 'rule_id_hwm'",
+        )
+        .fetch_optional(&mut **tx)
+        .await?
+        .flatten()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+        let next = hwm.max(max_live).saturating_add(1);
+        sqlx::query(
+            "INSERT INTO engine_runtime_settings (key, value) VALUES ('rule_id_hwm', ?) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, \
+               updated_at = CURRENT_TIMESTAMP",
+        )
+        .bind(next.to_string())
+        .execute(&mut **tx)
+        .await?;
         Ok(format!("rule-{next}"))
     }
 

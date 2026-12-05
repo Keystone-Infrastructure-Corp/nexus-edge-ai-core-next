@@ -1,0 +1,41 @@
+//! A deleted rule's auto-id is never handed out again, so old alert events
+//! (`events.rule_id`, no foreign key) cannot attach to a new rule.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::path::PathBuf;
+
+use nexus_config::{RuleConfig, StoreConfig};
+use nexus_store::Store;
+
+fn rule(id: &str) -> RuleConfig {
+    serde_json::from_value(serde_json::json!({
+        "id": id, "name": id, "when": "true", "severity": "info",
+    }))
+    .expect("rule json")
+}
+
+async fn next_id(store: &Store) -> String {
+    let mut tx = store.pool().begin().await.unwrap();
+    let id = store.next_rule_id_tx(&mut tx).await.unwrap();
+    tx.commit().await.unwrap();
+    id
+}
+
+#[tokio::test]
+async fn deleted_rule_id_is_not_reused() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = StoreConfig {
+        url: format!("sqlite:{}?mode=rwc", dir.path().join("nexus.db").display()),
+        seed_from_config: false,
+        duckdb_attach: false,
+        duckdb_path: PathBuf::from("/tmp/unused.duckdb"),
+    };
+    let store = Store::open(&cfg).await.unwrap();
+    store.upsert_rule(&rule("rule-1")).await.unwrap();
+    store.upsert_rule(&rule("rule-2")).await.unwrap();
+    assert_eq!(next_id(&store).await, "rule-3");
+    store.delete_rule(&"rule-2".to_string()).await.unwrap();
+    assert_eq!(next_id(&store).await, "rule-3");
+    // Allocation consumed rule-3 even though nothing was inserted.
+    assert_eq!(next_id(&store).await, "rule-4");
+}
