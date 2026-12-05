@@ -3692,8 +3692,14 @@ async fn delete_static_anchors(
 ) -> Result<StatusCode, ApiError> {
     // Also remove the file here: the supervisor only clears it while a
     // parking filter runs. Same stored-id rule as `get_static_anchors`.
-    let (cameras, _unreadable) = s.store.list_readable_cameras().await?;
-    if let Some(known_id) = cameras.iter().find(|c| c.id == id).map(|c| c.id) {
+    // Unreadable rows are still stored cameras: their file must go too.
+    let (cameras, unreadable) = s.store.list_readable_cameras().await?;
+    let stored = cameras
+        .iter()
+        .map(|c| c.id)
+        .chain(unreadable.iter().copied())
+        .find(|k| *k == id);
+    if let Some(known_id) = stored {
         remove_static_anchors_file(&s, known_id);
     }
     let seq = s.static_clear.request_clear(id);
@@ -6973,6 +6979,34 @@ mod tests {
             assert_eq!(res.status(), StatusCode::NO_CONTENT);
             assert!(!file.exists());
         }
+    }
+
+    /// A camera row this build cannot deserialize still gets its anchor
+    /// file removed by a clear.
+    #[tokio::test]
+    async fn static_anchors_delete_removes_file_of_unreadable_camera() {
+        let (app, store, dir) = build_test_router(None).await;
+        seed_onvif_camera(&store, 7, None).await;
+        sqlx::query(
+            "UPDATE cameras SET config_json = json_set(config_json, '$.codec', 'av1') WHERE id = ?",
+        )
+        .bind(7)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let d = dir.path().join("static_objects");
+        std::fs::create_dir_all(&d).unwrap();
+        let file = d.join("cam-7.json");
+        std::fs::write(&file, r#"{"version":1,"anchors":[]}"#).unwrap();
+        let mut r = Request::builder()
+            .method(Method::DELETE)
+            .uri("/api/v1/cameras/7/static-anchors")
+            .body(Body::empty())
+            .unwrap();
+        r.extensions_mut().insert(ConnectInfo(loopback_peer()));
+        let res = app.oneshot(r).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        assert!(!file.exists());
     }
 
     fn remote_peer() -> SocketAddr {
