@@ -92,7 +92,7 @@ use uuid::Uuid;
 
 use crate::api::{ApiError, ApiState};
 use crate::auth::admin_audit::{audit_admin_action, audit_admin_action_in_tx};
-use crate::auth::require_role::SessionContext;
+use crate::auth::require_role::{OperatorContext, SessionContext};
 use crate::talkdown::health::SpeakerStatus;
 use crate::talkdown::responder::{ended_at, finish_play, started_at};
 use crate::talkdown::session::{Audio, Origin, StartError, StartRequest};
@@ -268,7 +268,7 @@ struct StopInput {
 /// Who asked, for the audit rows.
 struct Caller<'a> {
     s: &'a ApiState,
-    session: Option<SessionContext>,
+    session: SessionContext,
     headers: HeaderMap,
     peer: SocketAddr,
 }
@@ -291,7 +291,7 @@ impl Caller<'_> {
             audit_admin_action_in_tx(
                 &self.s.store,
                 &mut tx,
-                self.session.as_ref(),
+                Some(&self.session),
                 &self.headers,
                 self.peer.ip(),
                 action,
@@ -307,7 +307,7 @@ impl Caller<'_> {
         if res.is_err() {
             audit_admin_action(
                 &self.s.store,
-                self.session.as_ref(),
+                Some(&self.session),
                 &self.headers,
                 self.peer.ip(),
                 action,
@@ -340,7 +340,7 @@ impl Caller<'_> {
         };
         audit_admin_action(
             &self.s.store,
-            self.session.as_ref(),
+            Some(&self.session),
             &self.headers,
             self.peer.ip(),
             action,
@@ -511,7 +511,7 @@ pub(crate) async fn create_speaker(
     State(s): State<ApiState>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: Option<SessionContext>,
+    OperatorContext(session): OperatorContext,
     Json(mut sp): Json<SpeakerConfig>,
 ) -> Result<Json<SpeakerView>, ApiError> {
     sp.id = 0;
@@ -554,7 +554,7 @@ pub(crate) async fn update_speaker(
     Path(id): Path<SpeakerId>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: Option<SessionContext>,
+    OperatorContext(session): OperatorContext,
     Json(mut sp): Json<SpeakerConfig>,
 ) -> Result<Json<SpeakerView>, ApiError> {
     let before = stored(&s, id).await?;
@@ -604,7 +604,7 @@ pub(crate) async fn delete_speaker(
     Path(id): Path<SpeakerId>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: Option<SessionContext>,
+    OperatorContext(session): OperatorContext,
 ) -> Result<StatusCode, ApiError> {
     let before = view(&s, &stored(&s, id).await?).await?;
     let change: Result<SqliteTx<'_>, StoreError> = async {
@@ -646,7 +646,7 @@ pub(crate) async fn put_speaker_cameras(
     Path(id): Path<SpeakerId>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: Option<SessionContext>,
+    OperatorContext(session): OperatorContext,
     Json(body): Json<CameraIdsInput>,
 ) -> Result<Json<SpeakerView>, ApiError> {
     let sp = stored(&s, id).await?;
@@ -772,7 +772,7 @@ pub(crate) async fn put_talk_down(
     Path(camera_id): Path<CameraId>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: Option<SessionContext>,
+    OperatorContext(session): OperatorContext,
     Json(body): Json<TalkDownInput>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let target = match body.speaker_id {
@@ -830,7 +830,7 @@ pub(crate) async fn start_talk_down(
     Path(camera_id): Path<CameraId>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: Option<SessionContext>,
+    OperatorContext(session): OperatorContext,
     body: Result<Json<StartBody>, JsonRejection>,
 ) -> Result<Json<serde_json::Value>, Refusal> {
     let res = async {
@@ -968,7 +968,7 @@ pub(crate) async fn stop_talk_down(
     Path(camera_id): Path<CameraId>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: Option<SessionContext>,
+    OperatorContext(session): OperatorContext,
     body: Bytes,
 ) -> Result<StatusCode, Refusal> {
     let res = async {
@@ -1033,7 +1033,7 @@ pub(crate) async fn put_speaker_output(
     Path(id): Path<SpeakerId>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: Option<SessionContext>,
+    OperatorContext(session): OperatorContext,
     body: Result<Json<OutputInput>, JsonRejection>,
 ) -> Result<Json<OutputView>, ApiError> {
     let Json(body) = body.map_err(|e| bad_request(e.body_text()))?;
@@ -1124,7 +1124,7 @@ pub(crate) async fn set_talk_down_volume(
     Path(camera_id): Path<CameraId>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: Option<SessionContext>,
+    OperatorContext(session): OperatorContext,
     body: Result<Json<VolumeInput>, JsonRejection>,
 ) -> Result<Json<serde_json::Value>, Refusal> {
     let res = async {
@@ -1175,7 +1175,7 @@ pub(crate) async fn test_speaker(
     Path(id): Path<SpeakerId>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: Option<SessionContext>,
+    OperatorContext(session): OperatorContext,
 ) -> Result<Json<serde_json::Value>, Refusal> {
     let res = async { test_on(&s, &stored(&s, id).await?).await }.await;
     let caller = Caller {
@@ -1288,6 +1288,7 @@ async fn render_preview(s: &ApiState, text: &str, voice: &str) -> Result<Vec<i16
 /// The local console's preview: the rendered WAV.
 pub(crate) async fn tts_preview(
     State(s): State<ApiState>,
+    _operator: OperatorContext,
     body: Result<Json<PreviewInput>, JsonRejection>,
 ) -> Result<Response, Refusal> {
     let Json(input) =
@@ -1304,6 +1305,7 @@ pub(crate) async fn tts_preview(
 /// PUT the WAV to the cloud-minted write SAS, answer its digest and length.
 pub(crate) async fn tts_preview_upload(
     State(s): State<ApiState>,
+    _operator: OperatorContext,
     body: Result<Json<PreviewUploadInput>, JsonRejection>,
 ) -> Result<Json<serde_json::Value>, Refusal> {
     // A parse error can quote the body, and the body holds the SAS.
@@ -1332,7 +1334,7 @@ pub(crate) async fn put_talkdown_arming(
     State(s): State<ApiState>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: Option<SessionContext>,
+    OperatorContext(session): OperatorContext,
     body: Result<Json<ArmingInput>, JsonRejection>,
 ) -> Result<Json<serde_json::Value>, Refusal> {
     let res = async {
@@ -1366,7 +1368,7 @@ pub(crate) async fn put_speaker_arming(
     Path(id): Path<SpeakerId>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: Option<SessionContext>,
+    OperatorContext(session): OperatorContext,
     body: Result<Json<ArmingInput>, JsonRejection>,
 ) -> Result<Json<serde_json::Value>, Refusal> {
     let res = async {
@@ -1400,7 +1402,7 @@ pub(crate) async fn put_talk_down_arming(
     Path(camera_id): Path<CameraId>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: Option<SessionContext>,
+    OperatorContext(session): OperatorContext,
     body: Result<Json<ArmingInput>, JsonRejection>,
 ) -> Result<Json<serde_json::Value>, Refusal> {
     let res = async {

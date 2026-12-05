@@ -1442,6 +1442,7 @@ struct ReprobeRequest {
 /// approved.
 async fn reprobe_cameras(
     State(s): State<ApiState>,
+    _operator: crate::auth::require_role::OperatorContext,
     body: Option<Json<ReprobeRequest>>,
 ) -> Result<Json<Vec<crate::camera_reprobe::ReprobeProposal>>, ApiError> {
     let req = body.map(|Json(b)| b).unwrap_or_default();
@@ -4366,7 +4367,7 @@ async fn put_storage_cold(
     State(s): State<ApiState>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: crate::auth::require_role::SessionContext,
+    crate::auth::require_role::AdminContext(session): crate::auth::require_role::AdminContext,
     Json(req): Json<PutColdReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     // Default throttle: keep whatever's already set so the caller
@@ -4467,7 +4468,7 @@ async fn put_storage_backend(
     Path(handle): Path<String>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: crate::auth::require_role::SessionContext,
+    crate::auth::require_role::AdminContext(session): crate::auth::require_role::AdminContext,
     Json(req): Json<PutBackendReq>,
 ) -> Result<Json<StorageBackendOut>, ApiError> {
     // Validate the URL-path handle BEFORE touching the DB. Same
@@ -4604,7 +4605,7 @@ async fn delete_storage_backend(
     Path(handle): Path<String>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: crate::auth::require_role::SessionContext,
+    crate::auth::require_role::AdminContext(session): crate::auth::require_role::AdminContext,
 ) -> Result<StatusCode, ApiError> {
     // M6 Phase 4 Step 4.1 (tx-merge) — the DELETE and its audit
     // commit together. The pre-checks (local-handle reject,
@@ -4874,7 +4875,7 @@ async fn put_usb_preferred(
     State(s): State<ApiState>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: crate::auth::require_role::SessionContext,
+    crate::auth::require_role::AdminContext(session): crate::auth::require_role::AdminContext,
     Json(req): Json<UsbPreferredReq>,
 ) -> Result<Json<UsbPreferredOut>, ApiError> {
     let normalised = match req.label {
@@ -5011,7 +5012,7 @@ async fn put_admin_delivery(
     State(s): State<ApiState>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: crate::auth::require_role::SessionContext,
+    crate::auth::require_role::AdminContext(session): crate::auth::require_role::AdminContext,
     Json(req): Json<PutAdminDeliveryReq>,
 ) -> Result<Json<nexus_types::DeliverySettings>, ApiError> {
     let timezone = req
@@ -7433,6 +7434,258 @@ mod tests {
                     .unwrap();
                 assert_eq!(res.status(), want, "{who} {m} {uri}");
             }
+        }
+    }
+
+    /// The same owner rule for the other writes behind the admin gate (0.1.238
+    /// field test): a viewer changes nothing, an operator runs the day-to-day
+    /// devices (speakers, talk-down, visual prompts, discovery, reprobe), and
+    /// an admin owns system configuration (storage, USB tier, delivery, OAuth,
+    /// sshd restart). A viewer gets 403 at every route, with nothing written;
+    /// an operator passes the device routes and gets 403 at the rest.
+    #[tokio::test]
+    async fn device_and_system_writes_refuse_a_viewer() {
+        use axum::body::to_bytes;
+        const SECRET: &[u8] = b"device-system-role-secret";
+        fn req(method: Method, uri: &str, token: &str, body: &serde_json::Value) -> Request<Body> {
+            let mut r = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            r.extensions_mut().insert(ConnectInfo(remote_peer()));
+            r
+        }
+        let (mut state, store, _dir, _reg, _bus) = build_test_state(Some(SECRET)).await;
+        boot_inference(&mut state, nexus_config::ModelConfig::default(), &[]);
+        // On, so the sshd restart's refusal is the role gate, not "disabled".
+        state.remote_access = Arc::new(crate::remote_shell::RemoteAccess::new(
+            nexus_config::RemoteAccessConfig::default(),
+            true,
+        ));
+        let app = super::router(state);
+        seed_onvif_camera(&store, 1, None).await;
+        let res = app
+            .clone()
+            .oneshot(req(
+                Method::POST,
+                "/api/v1/admin/speakers",
+                &sign_admin_jwt(SECRET),
+                &serde_json::json!({ "name": "lobby", "host": "192.0.2.10" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "seed speaker");
+        let seeded: serde_json::Value =
+            serde_json::from_slice(&to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap();
+        let sp = seeded["id"].as_i64().expect("seeded speaker has an id");
+
+        // `none` where an accepted body would dial a device or the network:
+        // the handler refuses it, so only the role gate is under test there.
+        let none = serde_json::Value::Null;
+        let arming = serde_json::json!({ "armed": true });
+        let session = uuid::Uuid::now_v7();
+        let operator_routes = [
+            (
+                Method::POST,
+                "/api/v1/admin/speakers".to_string(),
+                serde_json::json!({ "name": "hall", "host": "192.0.2.11" }),
+            ),
+            (
+                Method::PUT,
+                format!("/api/v1/admin/speakers/{sp}"),
+                serde_json::json!({ "name": "lobby", "host": "192.0.2.12" }),
+            ),
+            (
+                Method::PUT,
+                format!("/api/v1/admin/speakers/{sp}/cameras"),
+                serde_json::json!({ "camera_ids": [1] }),
+            ),
+            (
+                Method::PUT,
+                format!("/api/v1/admin/speakers/{sp}/output"),
+                serde_json::json!({ "volume": 70, "boost": false, "auto_max_per_hour": 6 }),
+            ),
+            (
+                Method::PUT,
+                format!("/api/v1/admin/speakers/{sp}/arming"),
+                arming.clone(),
+            ),
+            (
+                Method::POST,
+                "/api/v1/admin/speakers/999/test".to_string(),
+                none.clone(),
+            ),
+            (
+                Method::PUT,
+                "/api/v1/admin/cameras/1/talk-down".to_string(),
+                serde_json::json!({ "speaker_id": sp }),
+            ),
+            (
+                Method::POST,
+                "/api/v1/admin/cameras/999/talk-down".to_string(),
+                serde_json::json!({ "mode": "tone" }),
+            ),
+            (
+                Method::POST,
+                "/api/v1/admin/cameras/1/talk-down/stop".to_string(),
+                none.clone(),
+            ),
+            (
+                Method::POST,
+                "/api/v1/admin/cameras/1/talk-down/volume".to_string(),
+                serde_json::json!({ "volume": 50 }),
+            ),
+            (
+                Method::PUT,
+                "/api/v1/admin/cameras/1/talk-down/arming".to_string(),
+                arming.clone(),
+            ),
+            (
+                Method::PUT,
+                "/api/v1/admin/talkdown/arming".to_string(),
+                arming.clone(),
+            ),
+            (
+                Method::POST,
+                "/api/v1/admin/talkdown/tts/preview".to_string(),
+                serde_json::json!({ "text": "hello", "voice": "x" }),
+            ),
+            (
+                Method::POST,
+                "/api/v1/admin/talkdown/tts/preview-upload".to_string(),
+                none.clone(),
+            ),
+            (
+                Method::DELETE,
+                format!("/api/v1/admin/speakers/{sp}"),
+                none.clone(),
+            ),
+            (
+                Method::POST,
+                "/api/v1/admin/visual-prompts".to_string(),
+                none.clone(),
+            ),
+            (
+                Method::DELETE,
+                "/api/v1/admin/visual-prompts/999".to_string(),
+                none.clone(),
+            ),
+            (
+                Method::POST,
+                "/api/v1/admin/discovery/onvif".to_string(),
+                none.clone(),
+            ),
+            (
+                Method::POST,
+                "/api/v1/admin/discovery/scan".to_string(),
+                none.clone(),
+            ),
+            (
+                Method::POST,
+                format!("/api/v1/admin/discovery/sessions/{session}/probe-rtsp"),
+                none.clone(),
+            ),
+            (
+                Method::POST,
+                format!("/api/v1/admin/discovery/sessions/{session}/onvif-streams"),
+                none.clone(),
+            ),
+            (
+                Method::POST,
+                format!("/api/v1/admin/discovery/sessions/{session}/cancel"),
+                none.clone(),
+            ),
+            (
+                Method::POST,
+                "/api/v1/admin/cameras/reprobe".to_string(),
+                serde_json::json!({ "camera_ids": [] }),
+            ),
+        ];
+        let admin_routes = [
+            (
+                Method::PUT,
+                "/api/v1/admin/storage/cold".to_string(),
+                serde_json::json!({ "handle": null }),
+            ),
+            (
+                Method::PUT,
+                "/api/v1/admin/storage/backends/vault".to_string(),
+                none.clone(),
+            ),
+            (
+                Method::DELETE,
+                "/api/v1/admin/storage/backends/vault".to_string(),
+                none.clone(),
+            ),
+            (
+                Method::PUT,
+                "/api/v1/admin/runtime/usb_preferred".to_string(),
+                serde_json::json!({ "label": null }),
+            ),
+            (
+                Method::PUT,
+                "/api/v1/admin/delivery".to_string(),
+                serde_json::json!({ "enabled": false }),
+            ),
+            (
+                Method::POST,
+                "/api/v1/admin/oauth/gdrive/start".to_string(),
+                none.clone(),
+            ),
+            (
+                Method::POST,
+                "/api/v1/admin/remote-access/restart-sshd".to_string(),
+                none.clone(),
+            ),
+        ];
+
+        let viewer = sign_role_jwt(SECRET, "viewer");
+        let speakers = store.list_speakers().await.unwrap();
+        let mut let_through = Vec::new();
+        for (m, uri, body) in operator_routes.iter().chain(&admin_routes) {
+            let res = app
+                .clone()
+                .oneshot(req(m.clone(), uri, &viewer, body))
+                .await
+                .unwrap();
+            if res.status() != StatusCode::FORBIDDEN {
+                let_through.push(format!("{m} {uri} -> {}", res.status()));
+            }
+        }
+        assert!(
+            let_through.is_empty(),
+            "a viewer got through: {let_through:#?}"
+        );
+        assert_eq!(
+            store.list_speakers().await.unwrap(),
+            speakers,
+            "a refused write changed the speakers"
+        );
+
+        let operator = sign_role_jwt(SECRET, "operator");
+        for (m, uri, body) in &operator_routes {
+            let status = app
+                .clone()
+                .oneshot(req(m.clone(), uri, &operator, body))
+                .await
+                .unwrap()
+                .status();
+            assert!(
+                status != StatusCode::FORBIDDEN && status != StatusCode::UNAUTHORIZED,
+                "operator {m} {uri} -> {status}"
+            );
+        }
+        for (m, uri, body) in &admin_routes {
+            let status = app
+                .clone()
+                .oneshot(req(m.clone(), uri, &operator, body))
+                .await
+                .unwrap()
+                .status();
+            assert_eq!(status, StatusCode::FORBIDDEN, "operator {m} {uri}");
         }
     }
 

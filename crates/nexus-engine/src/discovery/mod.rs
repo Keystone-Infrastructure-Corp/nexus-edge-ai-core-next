@@ -610,6 +610,7 @@ pub(crate) fn mark_finished(inner: &Mutex<SessionInner>, error: Option<String>) 
 /// results.
 pub async fn post_discovery_onvif(
     State(s): State<ApiState>,
+    _operator: crate::auth::require_role::OperatorContext,
 ) -> Result<Json<SessionCreatedResp>, ApiError> {
     // Hard camera-interface enforcement, same as the CIDR scan:
     // when a camera NIC role is assigned, source-bind the probe
@@ -657,6 +658,7 @@ pub async fn post_discovery_onvif(
 /// session id + projected host count.
 pub async fn post_discovery_scan(
     State(s): State<ApiState>,
+    _operator: crate::auth::require_role::OperatorContext,
     Json(req): Json<ScanReq>,
 ) -> Result<Json<SessionCreatedResp>, ApiError> {
     let mut plan = validate_scan_req(&req).map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
@@ -726,6 +728,7 @@ pub async fn get_discovery_session(
 pub async fn post_probe_rtsp(
     State(s): State<ApiState>,
     Path(session_id): Path<Uuid>,
+    _operator: crate::auth::require_role::OperatorContext,
     Json(req): Json<ProbeRtspReq>,
 ) -> Result<Json<ProbeRtspResult>, ApiError> {
     s.store
@@ -773,6 +776,7 @@ fn osd_display_name(osds: &[onvif_deviceio::Osd]) -> Option<String> {
 pub async fn post_probe_onvif(
     State(s): State<ApiState>,
     Path(session_id): Path<Uuid>,
+    _operator: crate::auth::require_role::OperatorContext,
     Json(req): Json<ProbeOnvifReq>,
 ) -> Result<Json<ProbeOnvifResult>, ApiError> {
     s.store
@@ -875,6 +879,7 @@ pub async fn post_probe_onvif(
 pub async fn post_cancel_session(
     State(s): State<ApiState>,
     Path(session_id): Path<Uuid>,
+    _operator: crate::auth::require_role::OperatorContext,
 ) -> Result<Json<CancelSessionResp>, ApiError> {
     s.store
         .write_audit(
