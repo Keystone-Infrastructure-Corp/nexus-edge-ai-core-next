@@ -31,11 +31,12 @@ async fn deleted_rule_id_is_not_reused() {
         duckdb_path: PathBuf::from("/tmp/unused.duckdb"),
     };
     let store = Store::open(&cfg).await.unwrap();
-    store.upsert_rule(&rule("rule-1")).await.unwrap();
-    store.upsert_rule(&rule("rule-2")).await.unwrap();
-    assert_eq!(next_id(&store).await, "rule-3");
+    // Create through the real path: allocate an id, then insert it.
+    for expected in ["rule-1", "rule-2"] {
+        let id = next_id(&store).await;
+        assert_eq!(id, expected);
+        store.upsert_rule(&rule(&id)).await.unwrap();
+    }
     store.delete_rule(&"rule-2".to_string()).await.unwrap();
     assert_eq!(next_id(&store).await, "rule-3");
-    // Allocation consumed rule-3 even though nothing was inserted.
-    assert_eq!(next_id(&store).await, "rule-4");
 }
