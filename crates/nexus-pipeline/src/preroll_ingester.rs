@@ -697,6 +697,50 @@ async fn run_supervisor(
     }
 }
 
+/// Name of the session pipeline's `h264parse` / `h265parse`.
+const NAL_PARSER_NAME: &str = "nalparse";
+
+/// BUG-352: `h264parse` takes an end-of-sequence or end-of-stream NAL
+/// (types 10 and 11) to be its one header byte. When a buffer ends with
+/// more bytes after one, as when a camera appends a metadata trailer to a
+/// slice, the parser finishes a zero-sized frame and `GstBaseParse` reads a
+/// NULL buffer: the whole engine dies with SIGSEGV. Fixed upstream in
+/// GStreamer MR 12581, which no release we ship on carries.
+///
+/// Returns the length to cut `data` to, just after that header byte, when
+/// its last NAL is such a one.
+fn end_nal_cut(data: &[u8]) -> Option<usize> {
+    let header = data.windows(3).rposition(|w| w == [0, 0, 1])? + 3;
+    let is_end = matches!(data.get(header)? & 0x1f, 10 | 11);
+    (is_end && data.len() > header + 1).then_some(header + 1)
+}
+
+/// Applies [`end_nal_cut`] to every buffer entering `h264parse`.
+// shortcut: buffers only, which is all rtph264depay pushes on GStreamer
+// 1.24; add BUFFER_LIST if a depayloader starts pushing lists.
+fn guard_h264_parser(parser: &gst::Element, camera_id: CameraId) {
+    let Some(sink) = parser.static_pad("sink") else {
+        return;
+    };
+    let warned = AtomicBool::new(false);
+    sink.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+        if let Some(gst::PadProbeData::Buffer(buffer)) = &mut info.data {
+            let cut = buffer.map_readable().ok().and_then(|map| end_nal_cut(&map));
+            if let Some(len) = cut {
+                buffer.make_mut().set_size(len);
+                if !warned.swap(true, Ordering::Relaxed) {
+                    warn!(
+                        camera_id,
+                        "preroll ingester: camera sends bytes after an H.264 end-of-sequence \
+                         NAL; cutting them so h264parse does not crash (BUG-352)"
+                    );
+                }
+            }
+        }
+        gst::PadProbeReturn::Ok
+    });
+}
+
 /// Push one tap sample into the pre-roll ring. Returns the sample as the
 /// ring stamped it (the copy to broadcast), when a new epoch began, why,
 /// and, once per episode, the ring's payload bytes when it first had to
@@ -805,7 +849,7 @@ async fn run_session(
         None => format!(
             "rtspsrc name=rtsp location=\"{url_safe}\" latency=500 protocols=tcp \
              ! {rtp_depay} \
-             ! {parse} config-interval=0 \
+             ! {parse} name={NAL_PARSER_NAME} config-interval=0 \
              ! {base_caps},stream-format=byte-stream,alignment=au \
              ! appsink name=tap emit-signals=true sync=false \
                  max-buffers=200 drop=false"
@@ -841,7 +885,7 @@ async fn run_session(
             format!(
                 "rtspsrc name=rtsp location=\"{url_safe}\" latency=500 protocols=tcp \
              ! {rtp_depay} \
-             ! {parse} config-interval=0 \
+             ! {parse} name={NAL_PARSER_NAME} config-interval=0 \
              ! {base_caps},stream-format=byte-stream,alignment=au \
              ! tee name=t \
              t. ! queue max-size-buffers=200 max-size-bytes=0 max-size-time=0 \
@@ -862,6 +906,12 @@ async fn run_session(
         .map_err(|e| IngesterError::Pipeline(format!("parse::launch: {e}")))?
         .downcast::<gst::Pipeline>()
         .map_err(|_| IngesterError::Pipeline("downcast Pipeline".into()))?;
+
+    if codec.base() != "h265" {
+        if let Some(parser) = pipeline.by_name(NAL_PARSER_NAME) {
+            guard_h264_parser(&parser, camera_id);
+        }
+    }
 
     // #359: a pinned codec is never probed, so check it against the SDP.
     // On a mismatch the depayloader cannot link and the session fails
@@ -1646,5 +1696,119 @@ mod tests {
         let next = keyframe(&mut cache, 1_000, &[SPS_ID1, PPS, IDR]);
         let (_, reason, _) = push_tap_sample(&mut ring, next, false, &mut cache);
         assert_eq!(reason, Some("parameter-set change"));
+    }
+
+    /// What a camera with a metadata trailer puts after a slice (the shape
+    /// in GStreamer MR 12581): a reserved NAL, then an end-of-sequence NAL
+    /// with bytes after its header.
+    const TRAILER: &[u8] = &[
+        0, 0, 1, 0xb2, 0x05, 0, 0, 0, 1, 0x4a, 0, 0, 0x46, 0xc5, 0xea, 0x64, 0x11, 0x12, 0x13,
+        0x14, 0, 0, 0, 0,
+    ];
+
+    #[test]
+    fn bytes_after_a_closing_end_nal_are_cut() {
+        let slice = [0, 0, 0, 1, 0x65, 0x88, 0x84];
+        let au = [&slice[..], TRAILER].concat();
+        // Up to and including the `4a` header.
+        assert_eq!(end_nal_cut(&au), Some(slice.len() + 10));
+        assert_eq!(end_nal_cut(&[0, 0, 1, 0x0b, 0, 0, 0, 0]), Some(4));
+    }
+
+    #[test]
+    fn a_well_formed_access_unit_is_left_alone() {
+        // As rtph264depay frames it: AUD, slice, end-of-sequence, end-of-stream.
+        let au = [
+            0, 0, 0, 1, 0x09, 0xf0, 0, 0, 0, 1, 0x65, 0x88, 0x01, 0x84, 0, 0, 0, 1, 0x0a, 0, 0, 0,
+            1, 0x0b,
+        ];
+        assert_eq!(end_nal_cut(&au), None);
+        // An end NAL with bytes after it is harmless when a NAL follows.
+        assert_eq!(
+            end_nal_cut(&[0, 0, 1, 0x0a, 0xff, 0, 0, 1, 0x65, 0x88]),
+            None
+        );
+        assert_eq!(end_nal_cut(&[]), None);
+        assert_eq!(end_nal_cut(&[0, 0, 1]), None);
+    }
+
+    /// BUG-352. Without the guard this test dies with SIGSEGV on GStreamer
+    /// 1.24 (h264parse finishes a zero-sized frame), and on a fixed
+    /// GStreamer the trailer reaches the tap.
+    #[test]
+    fn h264parse_survives_a_slice_with_a_vendor_trailer() {
+        gst_init::ensure().unwrap();
+        if gst::ElementFactory::find("x264enc").is_none() {
+            eprintln!("skipping: x264enc not available");
+            return;
+        }
+        let pull_all = |pipeline: &gst::Pipeline| -> Vec<(Option<gst::ClockTime>, Vec<u8>)> {
+            let sink = pipeline
+                .by_name("out")
+                .unwrap()
+                .downcast::<AppSink>()
+                .unwrap();
+            let mut out = Vec::new();
+            while let Ok(sample) = sink.pull_sample() {
+                let buffer = sample.buffer().unwrap();
+                out.push((buffer.pts(), buffer.map_readable().unwrap().to_vec()));
+            }
+            out
+        };
+
+        let encode = gst::parse::launch(
+            "videotestsrc num-buffers=10 ! video/x-raw,width=320,height=240 \
+             ! x264enc key-int-max=5 \
+             ! video/x-h264,stream-format=byte-stream,alignment=au \
+             ! appsink name=out sync=false",
+        )
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        encode.set_state(gst::State::Playing).unwrap();
+        let aus = pull_all(&encode);
+        crate::teardown::null_pipeline_detached(encode, "test", None);
+        assert_eq!(aus.len(), 10);
+
+        // The ingester's parser stage, fed the way rtph264depay feeds it.
+        let parse = gst::parse::launch(&format!(
+            "appsrc name=src format=time \
+                 caps=video/x-h264,stream-format=byte-stream,alignment=au \
+             ! h264parse name={NAL_PARSER_NAME} config-interval=0 \
+             ! video/x-h264,stream-format=byte-stream,alignment=au \
+             ! appsink name=out sync=false"
+        ))
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        guard_h264_parser(&parse.by_name(NAL_PARSER_NAME).unwrap(), 1);
+        let src = parse
+            .by_name("src")
+            .unwrap()
+            .downcast::<gstreamer_app::AppSrc>()
+            .unwrap();
+        parse.set_state(gst::State::Playing).unwrap();
+        for (i, (_, au)) in aus.iter().enumerate() {
+            let mut buf = gst::Buffer::from_mut_slice([au, TRAILER].concat());
+            buf.get_mut()
+                .unwrap()
+                .set_pts(gst::ClockTime::from_mseconds(33 * i as u64));
+            src.push_buffer(buf).unwrap();
+        }
+        src.end_of_stream().unwrap();
+        let parsed = pull_all(&parse);
+        crate::teardown::null_pipeline_detached(parse, "test", None);
+
+        let leaked = parsed
+            .iter()
+            .any(|(_, au)| au.windows(4).any(|w| w == [0x46, 0xc5, 0xea, 0x64]));
+        assert!(!leaked, "trailer bytes reached the tap");
+        // The cut keeps each buffer's timestamp: every picture comes out, in order.
+        let pts: Vec<_> = parsed.iter().filter_map(|(pts, _)| *pts).collect();
+        assert!(pts.len() >= aus.len(), "pictures lost: {}", pts.len());
+        assert!(
+            pts.windows(2).all(|w| w[0] <= w[1]),
+            "pts out of order: {pts:?}"
+        );
     }
 }
