@@ -2487,9 +2487,12 @@ pub(crate) async fn reload_rules_into_evaluator(s: &ApiState, op: &str, rule_id:
 /// Always returns 200 with a `{ok, error?}` body so the UI can render
 /// the error inline; a 4xx would force the caller to special-case
 /// "valid response" vs "invalid input" vs "transport failure".
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, Default)]
 struct ValidateRuleReq {
     when: String,
+    /// Optional: lets validate warn about steps the core cannot play.
+    #[serde(default)]
+    talk_down: Option<nexus_config::RuleTalkDown>,
 }
 
 #[derive(serde::Serialize)]
@@ -2497,9 +2500,25 @@ struct ValidateRuleResp {
     ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    /// Non-blocking findings; `ok` stays true.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
 }
 
-async fn validate_rule(Json(req): Json<ValidateRuleReq>) -> Json<ValidateRuleResp> {
+async fn validate_rule(
+    State(s): State<ApiState>,
+    Json(req): Json<ValidateRuleReq>,
+) -> Json<ValidateRuleResp> {
+    let mut warnings = Vec::new();
+    for step in req.talk_down.iter().flat_map(|t| &t.steps) {
+        // Same lookup the responder's library uses; a store error is not a warning.
+        if matches!(s.store.get_talkdown_audio(&step.audio_uid).await, Ok(None)) {
+            warnings.push(format!(
+                "talk_down audio {} is not in this core's library; the step will be skipped",
+                step.audio_uid
+            ));
+        }
+    }
     // Build a stub RuleConfig — only `when` is read by the compiler;
     // every other field is filled with a harmless default so we can
     // reuse the exact `CelEngine::compile()` path the loader uses.
@@ -2525,10 +2544,12 @@ async fn validate_rule(Json(req): Json<ValidateRuleReq>) -> Json<ValidateRuleRes
         Ok(()) => Json(ValidateRuleResp {
             ok: true,
             error: None,
+            warnings,
         }),
         Err(msg) => Json(ValidateRuleResp {
             ok: false,
             error: Some(msg),
+            warnings,
         }),
     }
 }
@@ -6104,8 +6125,10 @@ mod tests {
     async fn validate_rule_accepts_well_formed_cel() {
         let req = axum::Json(super::ValidateRuleReq {
             when: "object.label == 'person'".into(),
+            ..Default::default()
         });
-        let resp = super::validate_rule(req).await;
+        let (state, ..) = build_test_state(None).await;
+        let resp = super::validate_rule(axum::extract::State(state), req).await;
         assert!(
             resp.0.ok,
             "well-formed CEL must validate; got {:?}",
@@ -6120,11 +6143,40 @@ mod tests {
         // panic path covered separately below).
         let req = axum::Json(super::ValidateRuleReq {
             when: "(object.label".into(),
+            ..Default::default()
         });
-        let resp = super::validate_rule(req).await;
+        let (state, ..) = build_test_state(None).await;
+        let resp = super::validate_rule(axum::extract::State(state), req).await;
         assert!(!resp.0.ok, "unclosed paren must not validate");
         let err = resp.0.error.expect("error message present on !ok");
         assert!(!err.is_empty(), "compile error message must not be empty");
+    }
+
+    /// A talk-down step naming audio the core does not hold warns, without
+    /// failing validation: the rule still saves and the step is skipped.
+    #[tokio::test]
+    async fn validate_rule_warns_on_talk_down_audio_missing_from_the_library() {
+        let (state, ..) = build_test_state(None).await;
+        let missing = "11111111-2222-4333-8444-555555555555";
+        let req = axum::Json(super::ValidateRuleReq {
+            when: "object.label == 'person'".into(),
+            talk_down: Some(
+                serde_json::from_value(serde_json::json!({ "steps": [{ "audio_uid": missing }] }))
+                    .unwrap(),
+            ),
+        });
+        let resp = super::validate_rule(axum::extract::State(state), req).await;
+        assert!(
+            resp.0.ok,
+            "a missing clip must not block: {:?}",
+            resp.0.error
+        );
+        assert_eq!(resp.0.warnings.len(), 1, "{:?}", resp.0.warnings);
+        assert!(
+            resp.0.warnings[0].contains(missing),
+            "{:?}",
+            resp.0.warnings
+        );
     }
 
     /// cel-interpreter's antlr4rust grammar panics on some
@@ -6136,8 +6188,10 @@ mod tests {
         for input in &["@@@", "object.label ===", "&&&"] {
             let req = axum::Json(super::ValidateRuleReq {
                 when: (*input).to_string(),
+                ..Default::default()
             });
-            let resp = super::validate_rule(req).await;
+            let (state, ..) = build_test_state(None).await;
+            let resp = super::validate_rule(axum::extract::State(state), req).await;
             assert!(
                 !resp.0.ok,
                 "panic-inducing input {input:?} must surface as ok=false",
