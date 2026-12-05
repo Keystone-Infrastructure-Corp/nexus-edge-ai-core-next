@@ -77,3 +77,28 @@ async fn history_only_rule_id_raises_the_mark() {
     // Numeric max (10), not lexical ('rule-9'), and 'rule-abc' ignored.
     assert_eq!(next_id(&store).await, "rule-11");
 }
+
+#[tokio::test]
+async fn audit_only_rule_id_raises_the_mark() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = StoreConfig {
+        url: format!("sqlite:{}?mode=rwc", dir.path().join("nexus.db").display()),
+        seed_from_config: false,
+        duckdb_attach: false,
+        duckdb_path: PathBuf::from("/tmp/unused.duckdb"),
+    };
+    let store = Store::open(&cfg).await.unwrap();
+    // Upgraded box: no hwm row, one live rule, a rule deleted before it ever alerted.
+    store.upsert_rule(&rule("rule-1")).await.unwrap();
+    for rid in ["rule-7", "rule-abc", "rule-3"] {
+        sqlx::query(
+            "INSERT INTO audit_log (actor_kind, actor_label, action, resource_kind, resource_id, outcome) \
+             VALUES ('system', 'system', 'rule.delete', 'rule', ?, 'success')",
+        )
+        .bind(rid)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    }
+    assert_eq!(next_id(&store).await, "rule-8");
+}

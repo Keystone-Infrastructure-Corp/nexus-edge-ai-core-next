@@ -769,7 +769,19 @@ impl Store {
         .fetch_one(&mut **tx)
         .await?
         .map_or(0, |n| n.max(0) as u64);
-        let next = hwm.max(max_live).max(max_event).saturating_add(1);
+        // Audit: a rule deleted before it ever alerted leaves no event row.
+        let max_audit: u64 = sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT MAX(CAST(SUBSTR(resource_id, 6) AS INTEGER)) FROM audit_log \
+             WHERE resource_kind = 'rule' AND resource_id GLOB 'rule-[0-9]*'",
+        )
+        .fetch_one(&mut **tx)
+        .await?
+        .map_or(0, |n| n.max(0) as u64);
+        let next = hwm
+            .max(max_live)
+            .max(max_event)
+            .max(max_audit)
+            .saturating_add(1);
         self.write_runtime_setting_tx(tx, "rule_id_hwm", Some(&next.to_string()))
             .await?;
         Ok(format!("rule-{next}"))
