@@ -1811,7 +1811,28 @@ async fn upsert_camera(
         saving,
     )
     .await?;
+    // No parking filter runs once the mode is off, so nothing else would
+    // ever clear its anchors.
+    if before.as_ref().is_some_and(|b| b.behavior.parking_lot_mode)
+        && !cam.behavior.parking_lot_mode
+    {
+        remove_static_anchors_file(&s, id);
+    }
     Ok(Json(cam).into_response())
+}
+
+/// Delete `<state_dir>/static_objects/cam-<id>.json`; `id` must be a stored
+/// camera's own id, never the request path. A missing file is fine.
+fn remove_static_anchors_file(s: &ApiState, id: CameraId) {
+    let path = s
+        .state_dir
+        .join("static_objects")
+        .join(format!("cam-{id}.json"));
+    if let Err(e) = std::fs::remove_file(&path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(camera_id = id, path = %path.display(), "static-anchors file removal failed: {e}");
+        }
+    }
 }
 
 /// Body of `PUT /cameras/{id}/recording-policy`: the policy alone, with the
@@ -3655,6 +3676,12 @@ async fn delete_static_anchors(
     Path(id): Path<CameraId>,
     _operator: crate::auth::require_role::OperatorContext,
 ) -> Result<StatusCode, ApiError> {
+    // Also remove the file here: the supervisor only clears it while a
+    // parking filter runs. Same stored-id rule as `get_static_anchors`.
+    let (cameras, _unreadable) = s.store.list_readable_cameras().await?;
+    if let Some(known_id) = cameras.iter().find(|c| c.id == id).map(|c| c.id) {
+        remove_static_anchors_file(&s, known_id);
+    }
     let seq = s.static_clear.request_clear(id);
     tracing::info!(
         camera_id = id,
@@ -4698,6 +4725,11 @@ async fn rebuild_registry(s: &ApiState) -> Result<(), ApiError> {
             s.admin_auth.admin_secret(),
         ) {
             Ok(b) => backends.push(b),
+            Err(_)
+                if crate::cold_replicator::expected_unbuildable_at_boot(&row.handle, &row.kind) =>
+            {
+                tracing::debug!(handle = %row.handle, kind = %row.kind, "rebuild_registry: skipping expected-unbuildable backend");
+            }
             Err(e) => {
                 tracing::warn!(
                     handle = %row.handle,
@@ -6871,6 +6903,61 @@ mod tests {
         let v = static_anchors_body(Some(99), 99).await;
         assert_eq!(v["camera_id"], 99);
         assert!(v["anchors"].as_array().unwrap().is_empty());
+    }
+
+    /// The clear works with no parking filter running: the file is gone
+    /// right away, not left for a supervisor that never polls.
+    #[tokio::test]
+    async fn static_anchors_delete_removes_file_without_filter() {
+        let (app, store, dir) = build_test_router(None).await;
+        seed_onvif_camera(&store, 7, None).await;
+        let d = dir.path().join("static_objects");
+        std::fs::create_dir_all(&d).unwrap();
+        let file = d.join("cam-7.json");
+        std::fs::write(&file, r#"{"version":1,"anchors":[]}"#).unwrap();
+        for _ in 0..2 {
+            let mut r = Request::builder()
+                .method(Method::DELETE)
+                .uri("/api/v1/cameras/7/static-anchors")
+                .body(Body::empty())
+                .unwrap();
+            r.extensions_mut().insert(ConnectInfo(loopback_peer()));
+            let res = app.clone().oneshot(r).await.unwrap();
+            assert_eq!(res.status(), StatusCode::NO_CONTENT);
+            assert!(!file.exists());
+        }
+    }
+
+    /// Turning parking mode off drops the stale anchors file.
+    #[tokio::test]
+    async fn static_anchors_removed_when_parking_mode_turned_off() {
+        let (app, store, dir) = build_test_router(None).await;
+        seed_onvif_camera(&store, 7, None).await;
+        let mut cam = store.list_cameras().await.unwrap()[0].clone();
+        cam.behavior.parking_lot_mode = true;
+        store.upsert_camera(&cam).await.unwrap();
+        let d = dir.path().join("static_objects");
+        std::fs::create_dir_all(&d).unwrap();
+        let file = d.join("cam-7.json");
+        std::fs::write(&file, r#"{"version":1,"anchors":[]}"#).unwrap();
+        let put = |c: &nexus_config::CameraConfig| {
+            let mut r = Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/cameras/7")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(c).unwrap()))
+                .unwrap();
+            r.extensions_mut().insert(ConnectInfo(loopback_peer()));
+            r
+        };
+        // Still on: the file stays.
+        let res = app.clone().oneshot(put(&cam)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(file.exists());
+        cam.behavior.parking_lot_mode = false;
+        let res = app.clone().oneshot(put(&cam)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(!file.exists());
     }
 
     fn remote_peer() -> SocketAddr {
