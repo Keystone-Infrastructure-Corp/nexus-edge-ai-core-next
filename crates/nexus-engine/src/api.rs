@@ -15824,6 +15824,24 @@ mod tests {
         );
     }
 
+    /// The cloud console reads the live session's levels off the start answer.
+    #[tokio::test]
+    async fn talk_down_start_answer_carries_the_session_volume_and_boost() {
+        let (port, _rtp, uas) = fake_speaker().await;
+        let (app, _store, _dir, _speaker) =
+            talkdown_app(TalkdownSessions::default(), "127.0.0.1", port).await;
+        let (status, body) = start_talk_down(&app, 1, serde_json::json!({ "mode": "tone" })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let started = speaker_json(&body);
+        assert_eq!(started["session_volume"], 100, "{body}");
+        assert!(started["boost"].is_boolean(), "{body}");
+        tokio::time::timeout(std::time::Duration::from_secs(5), uas)
+            .await
+            .unwrap()
+            .unwrap();
+        wait_idle(&app, std::time::Duration::from_secs(1)).await;
+    }
+
     #[tokio::test]
     async fn talk_down_volume_changes_only_the_session_its_camera_started() {
         let (port, rtp, uas) = fake_speaker().await;
