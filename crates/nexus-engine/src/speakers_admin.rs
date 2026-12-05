@@ -866,6 +866,7 @@ pub(crate) async fn start_talk_down(
             "camera_id": camera_id,
             "mode": audio.mode(),
         });
+        add_levels(&mut started, &s.talkdown, sp.id);
         // Typed speech is audited with what the speaker said (as spoken).
         if let Audio::Tts { text, .. } = &audio {
             started["text"] = tts::validate_text(text, tts::ADHOC_MAX_CHARS)
@@ -956,6 +957,18 @@ pub(crate) async fn start_on(
         }
     });
     Ok((session_id, sdp_answer))
+}
+
+/// The live session's `session_volume` and `boost`, for the cloud console.
+fn add_levels(
+    started: &mut serde_json::Value,
+    sessions: &crate::talkdown::session::TalkdownSessions,
+    speaker_id: SpeakerId,
+) {
+    if let Some((volume, boost)) = sessions.levels_of(speaker_id) {
+        started["session_volume"] = volume.into();
+        started["boost"] = boost.into();
+    }
 }
 
 /// End the session this camera started, on whichever speaker it plays; a
@@ -1612,6 +1625,30 @@ pub(crate) async fn talkdown_status(
 mod play_json_tests {
     use super::*;
     use nexus_store::{NewPlay, PlayFilter, Store};
+
+    #[tokio::test]
+    async fn start_answer_levels_are_the_live_sessions() {
+        let sessions = crate::talkdown::session::TalkdownSessions::default();
+        let output = nexus_store::SpeakerOutput {
+            volume: 50,
+            boost: true,
+            hw_volume: false,
+            auto_max_per_hour: 6,
+        };
+        let _session = sessions
+            .claim(7, Some(1), Origin::Manual, output, 100)
+            .ok()
+            .unwrap();
+        let mut started = serde_json::json!({ "mode": "tone" });
+        add_levels(&mut started, &sessions, 7);
+        assert_eq!(
+            started,
+            serde_json::json!({ "mode": "tone", "session_volume": 100, "boost": true })
+        );
+        let mut ended = serde_json::json!({ "mode": "tone" });
+        add_levels(&mut ended, &sessions, 8);
+        assert_eq!(ended, serde_json::json!({ "mode": "tone" }));
+    }
 
     #[tokio::test]
     async fn finished_play_ended_at_is_rfc3339_utc_like_started_at() {
