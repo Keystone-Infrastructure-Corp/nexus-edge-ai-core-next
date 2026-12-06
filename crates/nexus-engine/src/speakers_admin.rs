@@ -92,7 +92,7 @@ use uuid::Uuid;
 
 use crate::api::{ApiError, ApiState};
 use crate::auth::admin_audit::{audit_admin_action, audit_admin_action_in_tx};
-use crate::auth::require_role::SessionContext;
+use crate::auth::require_role::{OperatorContext, SessionContext};
 use crate::talkdown::health::SpeakerStatus;
 use crate::talkdown::responder::{ended_at, finish_play, started_at};
 use crate::talkdown::session::{Audio, Origin, StartError, StartRequest};
@@ -268,7 +268,7 @@ struct StopInput {
 /// Who asked, for the audit rows.
 struct Caller<'a> {
     s: &'a ApiState,
-    session: Option<SessionContext>,
+    session: SessionContext,
     headers: HeaderMap,
     peer: SocketAddr,
 }
@@ -291,7 +291,7 @@ impl Caller<'_> {
             audit_admin_action_in_tx(
                 &self.s.store,
                 &mut tx,
-                self.session.as_ref(),
+                Some(&self.session),
                 &self.headers,
                 self.peer.ip(),
                 action,
@@ -307,7 +307,7 @@ impl Caller<'_> {
         if res.is_err() {
             audit_admin_action(
                 &self.s.store,
-                self.session.as_ref(),
+                Some(&self.session),
                 &self.headers,
                 self.peer.ip(),
                 action,
@@ -340,7 +340,7 @@ impl Caller<'_> {
         };
         audit_admin_action(
             &self.s.store,
-            self.session.as_ref(),
+            Some(&self.session),
             &self.headers,
             self.peer.ip(),
             action,
@@ -511,7 +511,7 @@ pub(crate) async fn create_speaker(
     State(s): State<ApiState>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: Option<SessionContext>,
+    OperatorContext(session): OperatorContext,
     Json(mut sp): Json<SpeakerConfig>,
 ) -> Result<Json<SpeakerView>, ApiError> {
     sp.id = 0;
@@ -554,7 +554,7 @@ pub(crate) async fn update_speaker(
     Path(id): Path<SpeakerId>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: Option<SessionContext>,
+    OperatorContext(session): OperatorContext,
     Json(mut sp): Json<SpeakerConfig>,
 ) -> Result<Json<SpeakerView>, ApiError> {
     let before = stored(&s, id).await?;
@@ -604,7 +604,7 @@ pub(crate) async fn delete_speaker(
     Path(id): Path<SpeakerId>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: Option<SessionContext>,
+    OperatorContext(session): OperatorContext,
 ) -> Result<StatusCode, ApiError> {
     let before = view(&s, &stored(&s, id).await?).await?;
     let change: Result<SqliteTx<'_>, StoreError> = async {
@@ -646,7 +646,7 @@ pub(crate) async fn put_speaker_cameras(
     Path(id): Path<SpeakerId>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: Option<SessionContext>,
+    OperatorContext(session): OperatorContext,
     Json(body): Json<CameraIdsInput>,
 ) -> Result<Json<SpeakerView>, ApiError> {
     let sp = stored(&s, id).await?;
@@ -772,7 +772,7 @@ pub(crate) async fn put_talk_down(
     Path(camera_id): Path<CameraId>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: Option<SessionContext>,
+    OperatorContext(session): OperatorContext,
     Json(body): Json<TalkDownInput>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let target = match body.speaker_id {
@@ -830,7 +830,7 @@ pub(crate) async fn start_talk_down(
     Path(camera_id): Path<CameraId>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: Option<SessionContext>,
+    OperatorContext(session): OperatorContext,
     body: Result<Json<StartBody>, JsonRejection>,
 ) -> Result<Json<serde_json::Value>, Refusal> {
     let res = async {
@@ -866,6 +866,7 @@ pub(crate) async fn start_talk_down(
             "camera_id": camera_id,
             "mode": audio.mode(),
         });
+        add_levels(&mut started, &s.talkdown, sp.id);
         // Typed speech is audited with what the speaker said (as spoken).
         if let Audio::Tts { text, .. } = &audio {
             started["text"] = tts::validate_text(text, tts::ADHOC_MAX_CHARS)
@@ -958,6 +959,18 @@ pub(crate) async fn start_on(
     Ok((session_id, sdp_answer))
 }
 
+/// The live session's `session_volume` and `boost`, for the cloud console.
+fn add_levels(
+    started: &mut serde_json::Value,
+    sessions: &crate::talkdown::session::TalkdownSessions,
+    speaker_id: SpeakerId,
+) {
+    if let Some((volume, boost)) = sessions.levels_of(speaker_id) {
+        started["session_volume"] = volume.into();
+        started["boost"] = boost.into();
+    }
+}
+
 /// End the session this camera started, on whichever speaker it plays; a
 /// session another camera started on a shared speaker is not this camera's
 /// to end. A body naming a `session_id` ends only that session, so a late
@@ -968,7 +981,7 @@ pub(crate) async fn stop_talk_down(
     Path(camera_id): Path<CameraId>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: Option<SessionContext>,
+    OperatorContext(session): OperatorContext,
     body: Bytes,
 ) -> Result<StatusCode, Refusal> {
     let res = async {
@@ -1033,7 +1046,7 @@ pub(crate) async fn put_speaker_output(
     Path(id): Path<SpeakerId>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: Option<SessionContext>,
+    OperatorContext(session): OperatorContext,
     body: Result<Json<OutputInput>, JsonRejection>,
 ) -> Result<Json<OutputView>, ApiError> {
     let Json(body) = body.map_err(|e| bad_request(e.body_text()))?;
@@ -1124,7 +1137,7 @@ pub(crate) async fn set_talk_down_volume(
     Path(camera_id): Path<CameraId>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: Option<SessionContext>,
+    OperatorContext(session): OperatorContext,
     body: Result<Json<VolumeInput>, JsonRejection>,
 ) -> Result<Json<serde_json::Value>, Refusal> {
     let res = async {
@@ -1175,7 +1188,7 @@ pub(crate) async fn test_speaker(
     Path(id): Path<SpeakerId>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: Option<SessionContext>,
+    OperatorContext(session): OperatorContext,
 ) -> Result<Json<serde_json::Value>, Refusal> {
     let res = async { test_on(&s, &stored(&s, id).await?).await }.await;
     let caller = Caller {
@@ -1288,6 +1301,7 @@ async fn render_preview(s: &ApiState, text: &str, voice: &str) -> Result<Vec<i16
 /// The local console's preview: the rendered WAV.
 pub(crate) async fn tts_preview(
     State(s): State<ApiState>,
+    _operator: OperatorContext,
     body: Result<Json<PreviewInput>, JsonRejection>,
 ) -> Result<Response, Refusal> {
     let Json(input) =
@@ -1304,6 +1318,7 @@ pub(crate) async fn tts_preview(
 /// PUT the WAV to the cloud-minted write SAS, answer its digest and length.
 pub(crate) async fn tts_preview_upload(
     State(s): State<ApiState>,
+    _operator: OperatorContext,
     body: Result<Json<PreviewUploadInput>, JsonRejection>,
 ) -> Result<Json<serde_json::Value>, Refusal> {
     // A parse error can quote the body, and the body holds the SAS.
@@ -1332,7 +1347,7 @@ pub(crate) async fn put_talkdown_arming(
     State(s): State<ApiState>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: Option<SessionContext>,
+    OperatorContext(session): OperatorContext,
     body: Result<Json<ArmingInput>, JsonRejection>,
 ) -> Result<Json<serde_json::Value>, Refusal> {
     let res = async {
@@ -1366,7 +1381,7 @@ pub(crate) async fn put_speaker_arming(
     Path(id): Path<SpeakerId>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: Option<SessionContext>,
+    OperatorContext(session): OperatorContext,
     body: Result<Json<ArmingInput>, JsonRejection>,
 ) -> Result<Json<serde_json::Value>, Refusal> {
     let res = async {
@@ -1400,7 +1415,7 @@ pub(crate) async fn put_talk_down_arming(
     Path(camera_id): Path<CameraId>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: Option<SessionContext>,
+    OperatorContext(session): OperatorContext,
     body: Result<Json<ArmingInput>, JsonRejection>,
 ) -> Result<Json<serde_json::Value>, Refusal> {
     let res = async {
@@ -1610,6 +1625,30 @@ pub(crate) async fn talkdown_status(
 mod play_json_tests {
     use super::*;
     use nexus_store::{NewPlay, PlayFilter, Store};
+
+    #[tokio::test]
+    async fn start_answer_levels_are_the_live_sessions() {
+        let sessions = crate::talkdown::session::TalkdownSessions::default();
+        let output = nexus_store::SpeakerOutput {
+            volume: 50,
+            boost: true,
+            hw_volume: false,
+            auto_max_per_hour: 6,
+        };
+        let _session = sessions
+            .claim(7, Some(1), Origin::Manual, output, 100)
+            .ok()
+            .unwrap();
+        let mut started = serde_json::json!({ "mode": "tone" });
+        add_levels(&mut started, &sessions, 7);
+        assert_eq!(
+            started,
+            serde_json::json!({ "mode": "tone", "session_volume": 100, "boost": true })
+        );
+        let mut ended = serde_json::json!({ "mode": "tone" });
+        add_levels(&mut ended, &sessions, 8);
+        assert_eq!(ended, serde_json::json!({ "mode": "tone" }));
+    }
 
     #[tokio::test]
     async fn finished_play_ended_at_is_rfc3339_utc_like_started_at() {

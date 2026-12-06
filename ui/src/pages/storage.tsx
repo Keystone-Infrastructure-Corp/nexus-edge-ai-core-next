@@ -1,5 +1,6 @@
 // Storage page — hot tier + cold backends + USB.
 
+import { useIsAdmin } from "@/lib/auth";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -43,6 +44,7 @@ import { Sheet, SheetSection } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
 
 export function StoragePage() {
+  const isAdmin = useIsAdmin();
   const qc = useQueryClient();
   const storageQuery = useQuery({
     queryKey: ["storage", "view"],
@@ -75,10 +77,12 @@ export function StoragePage() {
             OneDrive).
           </p>
         </div>
-        <Button onClick={() => setAdding(true)}>
-          <Plus className="mr-2 h-4 w-4" />
-          Add backend
-        </Button>
+        {isAdmin ? (
+          <Button onClick={() => setAdding(true)}>
+            <Plus className="mr-2 h-4 w-4" />
+            Add backend
+          </Button>
+        ) : null}
       </header>
 
       {storageQuery.isLoading ? (
@@ -250,6 +254,7 @@ function WatermarkBadge({
 // ---------------------------------------------------------------------------
 
 function ColdReplicaCard({ data }: { data: StorageResponse }) {
+  const isAdmin = useIsAdmin();
   const qc = useQueryClient();
   const [throttleEdit, setThrottleEdit] = useState<string>("");
   const [error, setError] = useState<string | null>(null);
@@ -324,7 +329,7 @@ function ColdReplicaCard({ data }: { data: StorageResponse }) {
                 const v = e.target.value;
                 activateMutation.mutate(v === "" ? null : v);
               }}
-              disabled={activateMutation.isPending}
+              disabled={activateMutation.isPending || !isAdmin}
             >
               <option value="">(disabled)</option>
               {remoteBackends.map((b) => (
@@ -347,22 +352,24 @@ function ColdReplicaCard({ data }: { data: StorageResponse }) {
                 onChange={(e) => setThrottleEdit(e.target.value)}
                 disabled={!cold}
               />
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => {
-                  const n = Number.parseInt(throttleEdit, 10);
-                  if (!Number.isNaN(n) && n >= 0) {
-                    throttleMutation.mutate(n);
+              {isAdmin ? (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    const n = Number.parseInt(throttleEdit, 10);
+                    if (!Number.isNaN(n) && n >= 0) {
+                      throttleMutation.mutate(n);
+                    }
+                  }}
+                  disabled={
+                    !cold || throttleMutation.isPending || throttleEdit === ""
                   }
-                }}
-                disabled={
-                  !cold || throttleMutation.isPending || throttleEdit === ""
-                }
-              >
-                <Zap className="mr-1 h-3 w-3" />
-                Apply
-              </Button>
+                >
+                  <Zap className="mr-1 h-3 w-3" />
+                  Apply
+                </Button>
+              ) : null}
             </div>
             <p className="text-xs text-muted-foreground">
               0 = unlimited. Current:{" "}
@@ -481,6 +488,7 @@ function BackendRow({
   isActiveCold: boolean;
   onEdit: () => void;
 }) {
+  const isAdmin = useIsAdmin();
   const qc = useQueryClient();
   const [error, setError] = useState<string | null>(null);
   const delMutation = useMutation({
@@ -510,29 +518,31 @@ function BackendRow({
         {backend.updated_at.replace("T", " ").slice(0, 19)}
       </td>
       <td className="px-2 py-2 text-right">
-        <div className="flex justify-end gap-1">
-          <Button size="sm" variant="ghost" onClick={onEdit}>
-            <Pencil className="h-4 w-4" />
-          </Button>
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => {
-              if (isActiveCold) {
-                setError(
-                  "Active cold replica. Switch to another backend first.",
-                );
-                return;
-              }
-              if (confirm(`Delete backend "${backend.handle}"?`)) {
-                delMutation.mutate(backend.handle);
-              }
-            }}
-            disabled={delMutation.isPending || isActiveCold}
-          >
-            <Trash2 className="h-4 w-4" />
-          </Button>
-        </div>
+        {isAdmin ? (
+          <div className="flex justify-end gap-1">
+            <Button size="sm" variant="ghost" onClick={onEdit}>
+              <Pencil className="h-4 w-4" />
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => {
+                if (isActiveCold) {
+                  setError(
+                    "Active cold replica. Switch to another backend first.",
+                  );
+                  return;
+                }
+                if (confirm(`Delete backend "${backend.handle}"?`)) {
+                  delMutation.mutate(backend.handle);
+                }
+              }}
+              disabled={delMutation.isPending || isActiveCold}
+            >
+              <Trash2 className="h-4 w-4" />
+            </Button>
+          </div>
+        ) : null}
       </td>
     </tr>
   );
@@ -557,6 +567,7 @@ function formatConfigPreview(
 // ---------------------------------------------------------------------------
 
 function UsbCard({ data }: { data: StorageResponse }) {
+  const isAdmin = useIsAdmin();
   const qc = useQueryClient();
   const [error, setError] = useState<string | null>(null);
   const mutation = useMutation({
@@ -604,7 +615,7 @@ function UsbCard({ data }: { data: StorageResponse }) {
             onChange={(e) =>
               mutation.mutate(e.target.value === "" ? null : e.target.value)
             }
-            disabled={mutation.isPending}
+            disabled={mutation.isPending || !isAdmin}
           >
             <option value="">(none — record to clips_dir root)</option>
             {u.attached.map((v: UsbAttached) => (

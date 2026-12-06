@@ -295,8 +295,12 @@ export interface VisualPromptSummary {
 export type VisualPrompt = VisualPromptSummary;
 
 export interface CameraVisualPromptAttachment {
-  visual_prompt_id: string;
-  label: string;
+  id: string;
+  name: string;
+  description?: string | null;
+  embedding_dim?: number;
+  encoder_model_id?: string;
+  image_path?: string;
 }
 
 // ---------------------------------------------------------------------------

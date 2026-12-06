@@ -1442,6 +1442,7 @@ struct ReprobeRequest {
 /// approved.
 async fn reprobe_cameras(
     State(s): State<ApiState>,
+    _operator: crate::auth::require_role::OperatorContext,
     body: Option<Json<ReprobeRequest>>,
 ) -> Result<Json<Vec<crate::camera_reprobe::ReprobeProposal>>, ApiError> {
     let req = body.map(|Json(b)| b).unwrap_or_default();
@@ -1811,6 +1812,20 @@ async fn upsert_camera(
     )
     .await?;
     Ok(Json(cam).into_response())
+}
+
+/// Delete `<state_dir>/static_objects/cam-<id>.json`; `id` must be a stored
+/// camera's own id, never the request path. A missing file is fine.
+fn remove_static_anchors_file(s: &ApiState, id: CameraId) {
+    let path = s
+        .state_dir
+        .join("static_objects")
+        .join(format!("cam-{id}.json"));
+    if let Err(e) = std::fs::remove_file(&path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(camera_id = id, path = %path.display(), "static-anchors file removal failed: {e}");
+        }
+    }
 }
 
 /// Body of `PUT /cameras/{id}/recording-policy`: the policy alone, with the
@@ -2465,9 +2480,12 @@ pub(crate) async fn reload_rules_into_evaluator(s: &ApiState, op: &str, rule_id:
 /// Always returns 200 with a `{ok, error?}` body so the UI can render
 /// the error inline; a 4xx would force the caller to special-case
 /// "valid response" vs "invalid input" vs "transport failure".
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, Default)]
 struct ValidateRuleReq {
     when: String,
+    /// Optional: lets validate warn about steps the core cannot play.
+    #[serde(default)]
+    talk_down: Option<nexus_config::RuleTalkDown>,
 }
 
 #[derive(serde::Serialize)]
@@ -2475,9 +2493,25 @@ struct ValidateRuleResp {
     ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    /// Non-blocking findings; `ok` stays true.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
 }
 
-async fn validate_rule(Json(req): Json<ValidateRuleReq>) -> Json<ValidateRuleResp> {
+async fn validate_rule(
+    State(s): State<ApiState>,
+    Json(req): Json<ValidateRuleReq>,
+) -> Json<ValidateRuleResp> {
+    let mut warnings = Vec::new();
+    for step in req.talk_down.iter().flat_map(|t| &t.steps) {
+        // Same lookup the responder's library uses; a store error is not a warning.
+        if matches!(s.store.get_talkdown_audio(&step.audio_uid).await, Ok(None)) {
+            warnings.push(format!(
+                "talk_down audio {} is not in this core's library; the step will be skipped",
+                step.audio_uid
+            ));
+        }
+    }
     // Build a stub RuleConfig — only `when` is read by the compiler;
     // every other field is filled with a harmless default so we can
     // reuse the exact `CelEngine::compile()` path the loader uses.
@@ -2503,10 +2537,12 @@ async fn validate_rule(Json(req): Json<ValidateRuleReq>) -> Json<ValidateRuleRes
         Ok(()) => Json(ValidateRuleResp {
             ok: true,
             error: None,
+            warnings,
         }),
         Err(msg) => Json(ValidateRuleResp {
             ok: false,
             error: Some(msg),
+            warnings,
         }),
     }
 }
@@ -3654,6 +3690,18 @@ async fn delete_static_anchors(
     Path(id): Path<CameraId>,
     _operator: crate::auth::require_role::OperatorContext,
 ) -> Result<StatusCode, ApiError> {
+    // Also remove the file here: the supervisor only clears it while a
+    // parking filter runs. Same stored-id rule as `get_static_anchors`.
+    // Unreadable rows are still stored cameras: their file must go too.
+    let (cameras, unreadable) = s.store.list_readable_cameras().await?;
+    let stored = cameras
+        .iter()
+        .map(|c| c.id)
+        .chain(unreadable.iter().copied())
+        .find(|k| *k == id);
+    if let Some(known_id) = stored {
+        remove_static_anchors_file(&s, known_id);
+    }
     let seq = s.static_clear.request_clear(id);
     tracing::info!(
         camera_id = id,
@@ -4366,7 +4414,7 @@ async fn put_storage_cold(
     State(s): State<ApiState>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: crate::auth::require_role::SessionContext,
+    crate::auth::require_role::AdminContext(session): crate::auth::require_role::AdminContext,
     Json(req): Json<PutColdReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     // Default throttle: keep whatever's already set so the caller
@@ -4467,7 +4515,7 @@ async fn put_storage_backend(
     Path(handle): Path<String>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: crate::auth::require_role::SessionContext,
+    crate::auth::require_role::AdminContext(session): crate::auth::require_role::AdminContext,
     Json(req): Json<PutBackendReq>,
 ) -> Result<Json<StorageBackendOut>, ApiError> {
     // Validate the URL-path handle BEFORE touching the DB. Same
@@ -4604,7 +4652,7 @@ async fn delete_storage_backend(
     Path(handle): Path<String>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: crate::auth::require_role::SessionContext,
+    crate::auth::require_role::AdminContext(session): crate::auth::require_role::AdminContext,
 ) -> Result<StatusCode, ApiError> {
     // M6 Phase 4 Step 4.1 (tx-merge) — the DELETE and its audit
     // commit together. The pre-checks (local-handle reject,
@@ -4697,6 +4745,11 @@ async fn rebuild_registry(s: &ApiState) -> Result<(), ApiError> {
             s.admin_auth.admin_secret(),
         ) {
             Ok(b) => backends.push(b),
+            Err(_)
+                if crate::cold_replicator::expected_unbuildable_at_boot(&row.handle, &row.kind) =>
+            {
+                tracing::debug!(handle = %row.handle, kind = %row.kind, "rebuild_registry: skipping expected-unbuildable backend");
+            }
             Err(e) => {
                 tracing::warn!(
                     handle = %row.handle,
@@ -4874,7 +4927,7 @@ async fn put_usb_preferred(
     State(s): State<ApiState>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: crate::auth::require_role::SessionContext,
+    crate::auth::require_role::AdminContext(session): crate::auth::require_role::AdminContext,
     Json(req): Json<UsbPreferredReq>,
 ) -> Result<Json<UsbPreferredOut>, ApiError> {
     let normalised = match req.label {
@@ -5011,7 +5064,7 @@ async fn put_admin_delivery(
     State(s): State<ApiState>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    session: crate::auth::require_role::SessionContext,
+    crate::auth::require_role::AdminContext(session): crate::auth::require_role::AdminContext,
     Json(req): Json<PutAdminDeliveryReq>,
 ) -> Result<Json<nexus_types::DeliverySettings>, ApiError> {
     let timezone = req
@@ -6071,8 +6124,10 @@ mod tests {
     async fn validate_rule_accepts_well_formed_cel() {
         let req = axum::Json(super::ValidateRuleReq {
             when: "object.label == 'person'".into(),
+            ..Default::default()
         });
-        let resp = super::validate_rule(req).await;
+        let (state, ..) = build_test_state(None).await;
+        let resp = super::validate_rule(axum::extract::State(state), req).await;
         assert!(
             resp.0.ok,
             "well-formed CEL must validate; got {:?}",
@@ -6087,11 +6142,40 @@ mod tests {
         // panic path covered separately below).
         let req = axum::Json(super::ValidateRuleReq {
             when: "(object.label".into(),
+            ..Default::default()
         });
-        let resp = super::validate_rule(req).await;
+        let (state, ..) = build_test_state(None).await;
+        let resp = super::validate_rule(axum::extract::State(state), req).await;
         assert!(!resp.0.ok, "unclosed paren must not validate");
         let err = resp.0.error.expect("error message present on !ok");
         assert!(!err.is_empty(), "compile error message must not be empty");
+    }
+
+    /// A talk-down step naming audio the core does not hold warns, without
+    /// failing validation: the rule still saves and the step is skipped.
+    #[tokio::test]
+    async fn validate_rule_warns_on_talk_down_audio_missing_from_the_library() {
+        let (state, ..) = build_test_state(None).await;
+        let missing = "11111111-2222-4333-8444-555555555555";
+        let req = axum::Json(super::ValidateRuleReq {
+            when: "object.label == 'person'".into(),
+            talk_down: Some(
+                serde_json::from_value(serde_json::json!({ "steps": [{ "audio_uid": missing }] }))
+                    .unwrap(),
+            ),
+        });
+        let resp = super::validate_rule(axum::extract::State(state), req).await;
+        assert!(
+            resp.0.ok,
+            "a missing clip must not block: {:?}",
+            resp.0.error
+        );
+        assert_eq!(resp.0.warnings.len(), 1, "{:?}", resp.0.warnings);
+        assert!(
+            resp.0.warnings[0].contains(missing),
+            "{:?}",
+            resp.0.warnings
+        );
     }
 
     /// cel-interpreter's antlr4rust grammar panics on some
@@ -6103,8 +6187,10 @@ mod tests {
         for input in &["@@@", "object.label ===", "&&&"] {
             let req = axum::Json(super::ValidateRuleReq {
                 when: (*input).to_string(),
+                ..Default::default()
             });
-            let resp = super::validate_rule(req).await;
+            let (state, ..) = build_test_state(None).await;
+            let resp = super::validate_rule(axum::extract::State(state), req).await;
             assert!(
                 !resp.0.ok,
                 "panic-inducing input {input:?} must surface as ok=false",
@@ -6872,6 +6958,57 @@ mod tests {
         assert!(v["anchors"].as_array().unwrap().is_empty());
     }
 
+    /// The clear works with no parking filter running: the file is gone
+    /// right away, not left for a supervisor that never polls.
+    #[tokio::test]
+    async fn static_anchors_delete_removes_file_without_filter() {
+        let (app, store, dir) = build_test_router(None).await;
+        seed_onvif_camera(&store, 7, None).await;
+        let d = dir.path().join("static_objects");
+        std::fs::create_dir_all(&d).unwrap();
+        let file = d.join("cam-7.json");
+        std::fs::write(&file, r#"{"version":1,"anchors":[]}"#).unwrap();
+        for _ in 0..2 {
+            let mut r = Request::builder()
+                .method(Method::DELETE)
+                .uri("/api/v1/cameras/7/static-anchors")
+                .body(Body::empty())
+                .unwrap();
+            r.extensions_mut().insert(ConnectInfo(loopback_peer()));
+            let res = app.clone().oneshot(r).await.unwrap();
+            assert_eq!(res.status(), StatusCode::NO_CONTENT);
+            assert!(!file.exists());
+        }
+    }
+
+    /// A camera row this build cannot deserialize still gets its anchor
+    /// file removed by a clear.
+    #[tokio::test]
+    async fn static_anchors_delete_removes_file_of_unreadable_camera() {
+        let (app, store, dir) = build_test_router(None).await;
+        seed_onvif_camera(&store, 7, None).await;
+        sqlx::query(
+            "UPDATE cameras SET config_json = json_set(config_json, '$.codec', 'av1') WHERE id = ?",
+        )
+        .bind(7)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let d = dir.path().join("static_objects");
+        std::fs::create_dir_all(&d).unwrap();
+        let file = d.join("cam-7.json");
+        std::fs::write(&file, r#"{"version":1,"anchors":[]}"#).unwrap();
+        let mut r = Request::builder()
+            .method(Method::DELETE)
+            .uri("/api/v1/cameras/7/static-anchors")
+            .body(Body::empty())
+            .unwrap();
+        r.extensions_mut().insert(ConnectInfo(loopback_peer()));
+        let res = app.oneshot(r).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        assert!(!file.exists());
+    }
+
     fn remote_peer() -> SocketAddr {
         SocketAddr::from((Ipv4Addr::new(10, 0, 0, 5), 51234))
     }
@@ -7433,6 +7570,258 @@ mod tests {
                     .unwrap();
                 assert_eq!(res.status(), want, "{who} {m} {uri}");
             }
+        }
+    }
+
+    /// The same owner rule for the other writes behind the admin gate (0.1.238
+    /// field test): a viewer changes nothing, an operator runs the day-to-day
+    /// devices (speakers, talk-down, visual prompts, discovery, reprobe), and
+    /// an admin owns system configuration (storage, USB tier, delivery, OAuth,
+    /// sshd restart). A viewer gets 403 at every route, with nothing written;
+    /// an operator passes the device routes and gets 403 at the rest.
+    #[tokio::test]
+    async fn device_and_system_writes_refuse_a_viewer() {
+        use axum::body::to_bytes;
+        const SECRET: &[u8] = b"device-system-role-secret";
+        fn req(method: Method, uri: &str, token: &str, body: &serde_json::Value) -> Request<Body> {
+            let mut r = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            r.extensions_mut().insert(ConnectInfo(remote_peer()));
+            r
+        }
+        let (mut state, store, _dir, _reg, _bus) = build_test_state(Some(SECRET)).await;
+        boot_inference(&mut state, nexus_config::ModelConfig::default(), &[]);
+        // On, so the sshd restart's refusal is the role gate, not "disabled".
+        state.remote_access = Arc::new(crate::remote_shell::RemoteAccess::new(
+            nexus_config::RemoteAccessConfig::default(),
+            true,
+        ));
+        let app = super::router(state);
+        seed_onvif_camera(&store, 1, None).await;
+        let res = app
+            .clone()
+            .oneshot(req(
+                Method::POST,
+                "/api/v1/admin/speakers",
+                &sign_admin_jwt(SECRET),
+                &serde_json::json!({ "name": "lobby", "host": "192.0.2.10" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "seed speaker");
+        let seeded: serde_json::Value =
+            serde_json::from_slice(&to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap();
+        let sp = seeded["id"].as_i64().expect("seeded speaker has an id");
+
+        // `none` where an accepted body would dial a device or the network:
+        // the handler refuses it, so only the role gate is under test there.
+        let none = serde_json::Value::Null;
+        let arming = serde_json::json!({ "armed": true });
+        let session = uuid::Uuid::now_v7();
+        let operator_routes = [
+            (
+                Method::POST,
+                "/api/v1/admin/speakers".to_string(),
+                serde_json::json!({ "name": "hall", "host": "192.0.2.11" }),
+            ),
+            (
+                Method::PUT,
+                format!("/api/v1/admin/speakers/{sp}"),
+                serde_json::json!({ "name": "lobby", "host": "192.0.2.12" }),
+            ),
+            (
+                Method::PUT,
+                format!("/api/v1/admin/speakers/{sp}/cameras"),
+                serde_json::json!({ "camera_ids": [1] }),
+            ),
+            (
+                Method::PUT,
+                format!("/api/v1/admin/speakers/{sp}/output"),
+                serde_json::json!({ "volume": 70, "boost": false, "auto_max_per_hour": 6 }),
+            ),
+            (
+                Method::PUT,
+                format!("/api/v1/admin/speakers/{sp}/arming"),
+                arming.clone(),
+            ),
+            (
+                Method::POST,
+                "/api/v1/admin/speakers/999/test".to_string(),
+                none.clone(),
+            ),
+            (
+                Method::PUT,
+                "/api/v1/admin/cameras/1/talk-down".to_string(),
+                serde_json::json!({ "speaker_id": sp }),
+            ),
+            (
+                Method::POST,
+                "/api/v1/admin/cameras/999/talk-down".to_string(),
+                serde_json::json!({ "mode": "tone" }),
+            ),
+            (
+                Method::POST,
+                "/api/v1/admin/cameras/1/talk-down/stop".to_string(),
+                none.clone(),
+            ),
+            (
+                Method::POST,
+                "/api/v1/admin/cameras/1/talk-down/volume".to_string(),
+                serde_json::json!({ "volume": 50 }),
+            ),
+            (
+                Method::PUT,
+                "/api/v1/admin/cameras/1/talk-down/arming".to_string(),
+                arming.clone(),
+            ),
+            (
+                Method::PUT,
+                "/api/v1/admin/talkdown/arming".to_string(),
+                arming.clone(),
+            ),
+            (
+                Method::POST,
+                "/api/v1/admin/talkdown/tts/preview".to_string(),
+                serde_json::json!({ "text": "hello", "voice": "x" }),
+            ),
+            (
+                Method::POST,
+                "/api/v1/admin/talkdown/tts/preview-upload".to_string(),
+                none.clone(),
+            ),
+            (
+                Method::DELETE,
+                format!("/api/v1/admin/speakers/{sp}"),
+                none.clone(),
+            ),
+            (
+                Method::POST,
+                "/api/v1/admin/visual-prompts".to_string(),
+                none.clone(),
+            ),
+            (
+                Method::DELETE,
+                "/api/v1/admin/visual-prompts/999".to_string(),
+                none.clone(),
+            ),
+            (
+                Method::POST,
+                "/api/v1/admin/discovery/onvif".to_string(),
+                none.clone(),
+            ),
+            (
+                Method::POST,
+                "/api/v1/admin/discovery/scan".to_string(),
+                none.clone(),
+            ),
+            (
+                Method::POST,
+                format!("/api/v1/admin/discovery/sessions/{session}/probe-rtsp"),
+                none.clone(),
+            ),
+            (
+                Method::POST,
+                format!("/api/v1/admin/discovery/sessions/{session}/onvif-streams"),
+                none.clone(),
+            ),
+            (
+                Method::POST,
+                format!("/api/v1/admin/discovery/sessions/{session}/cancel"),
+                none.clone(),
+            ),
+            (
+                Method::POST,
+                "/api/v1/admin/cameras/reprobe".to_string(),
+                serde_json::json!({ "camera_ids": [] }),
+            ),
+        ];
+        let admin_routes = [
+            (
+                Method::PUT,
+                "/api/v1/admin/storage/cold".to_string(),
+                serde_json::json!({ "handle": null }),
+            ),
+            (
+                Method::PUT,
+                "/api/v1/admin/storage/backends/vault".to_string(),
+                none.clone(),
+            ),
+            (
+                Method::DELETE,
+                "/api/v1/admin/storage/backends/vault".to_string(),
+                none.clone(),
+            ),
+            (
+                Method::PUT,
+                "/api/v1/admin/runtime/usb_preferred".to_string(),
+                serde_json::json!({ "label": null }),
+            ),
+            (
+                Method::PUT,
+                "/api/v1/admin/delivery".to_string(),
+                serde_json::json!({ "enabled": false }),
+            ),
+            (
+                Method::POST,
+                "/api/v1/admin/oauth/gdrive/start".to_string(),
+                none.clone(),
+            ),
+            (
+                Method::POST,
+                "/api/v1/admin/remote-access/restart-sshd".to_string(),
+                none.clone(),
+            ),
+        ];
+
+        let viewer = sign_role_jwt(SECRET, "viewer");
+        let speakers = store.list_speakers().await.unwrap();
+        let mut let_through = Vec::new();
+        for (m, uri, body) in operator_routes.iter().chain(&admin_routes) {
+            let res = app
+                .clone()
+                .oneshot(req(m.clone(), uri, &viewer, body))
+                .await
+                .unwrap();
+            if res.status() != StatusCode::FORBIDDEN {
+                let_through.push(format!("{m} {uri} -> {}", res.status()));
+            }
+        }
+        assert!(
+            let_through.is_empty(),
+            "a viewer got through: {let_through:#?}"
+        );
+        assert_eq!(
+            store.list_speakers().await.unwrap(),
+            speakers,
+            "a refused write changed the speakers"
+        );
+
+        let operator = sign_role_jwt(SECRET, "operator");
+        for (m, uri, body) in &operator_routes {
+            let status = app
+                .clone()
+                .oneshot(req(m.clone(), uri, &operator, body))
+                .await
+                .unwrap()
+                .status();
+            assert!(
+                status != StatusCode::FORBIDDEN && status != StatusCode::UNAUTHORIZED,
+                "operator {m} {uri} -> {status}"
+            );
+        }
+        for (m, uri, body) in &admin_routes {
+            let status = app
+                .clone()
+                .oneshot(req(m.clone(), uri, &operator, body))
+                .await
+                .unwrap()
+                .status();
+            assert_eq!(status, StatusCode::FORBIDDEN, "operator {m} {uri}");
         }
     }
 
@@ -15428,6 +15817,24 @@ mod tests {
             events.iter().any(|e| e.contains(r#""action":"output""#)),
             "config.changed published: {events:?}"
         );
+    }
+
+    /// The cloud console reads the live session's levels off the start answer.
+    #[tokio::test]
+    async fn talk_down_start_answer_carries_the_session_volume_and_boost() {
+        let (port, _rtp, uas) = fake_speaker().await;
+        let (app, _store, _dir, _speaker) =
+            talkdown_app(TalkdownSessions::default(), "127.0.0.1", port).await;
+        let (status, body) = start_talk_down(&app, 1, serde_json::json!({ "mode": "tone" })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let started = speaker_json(&body);
+        assert_eq!(started["session_volume"], 100, "{body}");
+        assert!(started["boost"].is_boolean(), "{body}");
+        tokio::time::timeout(std::time::Duration::from_secs(5), uas)
+            .await
+            .unwrap()
+            .unwrap();
+        wait_idle(&app, std::time::Duration::from_secs(1)).await;
     }
 
     #[tokio::test]

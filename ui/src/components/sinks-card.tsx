@@ -18,6 +18,7 @@
 // means "keep the stored secret". A brand-new sink must carry its
 // secret in plaintext exactly once, on the create PUT.
 
+import { useIsAdmin } from "@/lib/auth";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
@@ -113,6 +114,7 @@ function blankEmailSink(): EmailSinkConfig {
 }
 
 export function SinksCard() {
+  const isAdmin = useIsAdmin();
   const qc = useQueryClient();
   const sinksQuery = useQuery({ queryKey: ["delivery", "sinks"], queryFn: getSinks });
   const [editing, setEditing] = useState<EmailSinkConfig | null>(null);
@@ -146,10 +148,12 @@ export function SinksCard() {
               Where alerts go once the cascade decides to deliver them.
             </p>
           </div>
-          <Button size="sm" onClick={() => setCreating(true)}>
-            <Plus className="mr-1 h-4 w-4" />
-            Add email sink
-          </Button>
+          {isAdmin ? (
+            <Button size="sm" onClick={() => setCreating(true)}>
+              <Plus className="mr-1 h-4 w-4" />
+              Add email sink
+            </Button>
+          ) : null}
         </div>
 
         {sinksQuery.isLoading ? (
@@ -218,6 +222,7 @@ function SinkRow({
   onEdit: () => void;
   onMutated: () => void;
 }) {
+  const isAdmin = useIsAdmin();
   const [confirmDelete, setConfirmDelete] = useState(false);
   const editable = sink.config.kind === "email" && sink.source === "cloud";
 
@@ -289,66 +294,67 @@ function SinkRow({
         ) : null}
       </div>
 
-      <div className="flex shrink-0 items-center gap-1">
-        <Button
-          variant="ghost"
-          size="sm"
-          onClick={() => test.mutate()}
-          disabled={!sink.active || test.isPending}
-          title={
-            sink.active
-              ? "Send one synthetic alert through this sink"
-              : "Sink is not in the live registry"
-          }
-        >
-          {test.isPending ? "Testing…" : "Test"}
-        </Button>
-        <Button
-          variant="ghost"
-          size="sm"
-          onClick={onEdit}
-          disabled={!editable}
-          title={
-            sink.source === "file"
-              ? "Defined in nexus.toml — edit the file on the box"
-              : editable
-                ? "Edit this sink"
-                : "Edit this sink from the cloud console"
-          }
-        >
-          Edit
-        </Button>
-        {sink.source === "cloud" ? (
-          confirmDelete ? (
-            <>
-              <Button
-                variant="destructive"
-                size="sm"
-                onClick={() => del.mutate()}
-                disabled={del.isPending}
-              >
-                {del.isPending ? "Removing…" : "Confirm"}
-              </Button>
+      {isAdmin ? (
+        <div className="flex shrink-0 items-center gap-1">
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => test.mutate()}
+            disabled={!sink.active || test.isPending}
+            title={
+              sink.active
+                ? "Send one synthetic alert through this sink"
+                : "Sink is not in the live registry"
+            }
+          >
+            {test.isPending ? "Testing…" : "Test"}
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={onEdit}
+            disabled={!editable}
+            title={
+              sink.source === "file"
+                ? "Defined in nexus.toml — edit the file on the box"
+                : editable
+                  ? "Edit this sink"
+                  : "Edit this sink from the cloud console"
+            }
+          >
+            Edit
+          </Button>
+          {sink.source === "cloud" ? (
+            confirmDelete ? (
+              <>
+                <Button
+                  variant="destructive"
+                  size="sm"
+                  onClick={() => del.mutate()}
+                  disabled={del.isPending}
+                >
+                  {del.isPending ? "Removing…" : "Confirm"}
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setConfirmDelete(false)}
+                >
+                  Cancel
+                </Button>
+              </>
+            ) : (
               <Button
                 variant="ghost"
                 size="sm"
-                onClick={() => setConfirmDelete(false)}
+                onClick={() => setConfirmDelete(true)}
+                title="Remove this sink"
               >
-                Cancel
+                <Trash2 className="h-4 w-4 text-destructive" />
               </Button>
-            </>
-          ) : (
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() => setConfirmDelete(true)}
-              title="Remove this sink"
-            >
-              <Trash2 className="h-4 w-4 text-destructive" />
-            </Button>
-          )
-        ) : null}
-      </div>
+            )
+          ) : null}
+        </div>      ) : null}
     </li>
   );
 }

@@ -9,6 +9,7 @@
 // param, which auto-opens the editor for the matching rule (and pushes
 // back to `/rules` on close).
 
+import { useIsAdmin } from "@/lib/auth";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useParams } from "@tanstack/react-router";
 import {
@@ -72,6 +73,7 @@ const EMPTY_RULE: RuleConfig = {
 const SEVERITIES: RuleSeverity[] = ["low", "warning", "critical"];
 
 export function RulesPage() {
+  const isAdmin = useIsAdmin();
   const qc = useQueryClient();
   const navigate = useNavigate();
   const params = useParams({ strict: false }) as { id?: string };
@@ -135,10 +137,12 @@ export function RulesPage() {
         </div>
         <div className="flex items-center gap-3">
           <FleetManagedBadge category="rules" />
-          <Button onClick={openNew}>
-            <Plus className="mr-2 h-4 w-4" />
-            New rule
-          </Button>
+          {isAdmin ? (
+            <Button onClick={openNew}>
+              <Plus className="mr-2 h-4 w-4" />
+              New rule
+            </Button>
+          ) : null}
         </div>
       </header>
 
@@ -211,6 +215,7 @@ function RuleRow({
   cameras: CameraConfig[];
   onEdit: () => void;
 }) {
+  const isAdmin = useIsAdmin();
   const qc = useQueryClient();
   const delMutation = useMutation({
     mutationFn: (id: string) => deleteRule(id),
@@ -251,23 +256,24 @@ function RuleRow({
         )}
       </td>
       <td className="px-3 py-2 text-right">
-        <div className="flex justify-end gap-1">
-          <Button size="sm" variant="ghost" onClick={onEdit}>
-            <Pencil className="h-4 w-4" />
-          </Button>
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => {
-              if (confirm(`Delete rule ${rule.id}? This cannot be undone.`)) {
-                delMutation.mutate(rule.id);
-              }
-            }}
-            disabled={delMutation.isPending}
-          >
-            <Trash2 className="h-4 w-4" />
-          </Button>
-        </div>
+        {isAdmin ? (
+          <div className="flex justify-end gap-1">
+            <Button size="sm" variant="ghost" onClick={onEdit}>
+              <Pencil className="h-4 w-4" />
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => {
+                if (confirm(`Delete rule ${rule.id}? This cannot be undone.`)) {
+                  delMutation.mutate(rule.id);
+                }
+              }}
+              disabled={delMutation.isPending}
+            >
+              <Trash2 className="h-4 w-4" />
+            </Button>
+          </div>        ) : null}
       </td>
     </tr>
   );
@@ -290,6 +296,7 @@ function RuleEditor({
   onClose: () => void;
   onSaved: () => void;
 }) {
+  const isAdmin = useIsAdmin();
   const [draft, setDraft] = useState<RuleConfig>(rule);
   const [validation, setValidation] = useState<{
     ok: boolean | null;
@@ -432,9 +439,11 @@ function RuleEditor({
           <Button variant="outline" onClick={onClose}>
             Cancel
           </Button>
-          <Button onClick={onSubmit} disabled={saveMutation.isPending}>
-            {saveMutation.isPending ? "Saving…" : "Save"}
-          </Button>
+          {isAdmin ? (
+            <Button onClick={onSubmit} disabled={saveMutation.isPending}>
+              {saveMutation.isPending ? "Saving…" : "Save"}
+            </Button>
+          ) : null}
         </>
       }
     >
@@ -877,6 +886,7 @@ function SeverityChip({ severity }: { severity: RuleSeverity | string }) {
 // ---------------------------------------------------------------------------
 
 function RuleDeliveryEditor({ ruleId }: { ruleId: string }) {
+  const isAdmin = useIsAdmin();
   const qc = useQueryClient();
   const q = useQuery({
     queryKey: ["rule-delivery", ruleId],
@@ -1013,17 +1023,19 @@ function RuleDeliveryEditor({ ruleId }: { ruleId: string }) {
         <p className="text-sm text-destructive">{saveError}</p>
       ) : null}
 
-      <div className="flex justify-end">
-        <Button
-          type="button"
-          size="sm"
-          variant="outline"
-          disabled={saveMutation.isPending}
-          onClick={onSave}
-        >
-          {saveMutation.isPending ? "Saving…" : "Save delivery policy"}
-        </Button>
-      </div>
+      {isAdmin ? (
+        <div className="flex justify-end">
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={saveMutation.isPending}
+            onClick={onSave}
+          >
+            {saveMutation.isPending ? "Saving…" : "Save delivery policy"}
+          </Button>
+        </div>
+      ) : null}
     </div>
   );
 }
