@@ -751,7 +751,11 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
 
     // A stored rule is compiled in a child first: one with a bad expression
     // would abort the engine here, and again on every restart (BUG-385).
-    let rules = cel_check::vet_rules(store.list_rules().await?).await;
+    // If the check cannot run at all, boot fails loudly rather than starting
+    // with no rules.
+    let rules = cel_check::vet_rules(store.list_rules().await?)
+        .await
+        .map_err(anyhow::Error::msg)?;
     let evaluator = Arc::new(RuleEvaluator::new(&cfg.rules, &rules)?);
     info!(
         kind = ?evaluator.engine_kind(),

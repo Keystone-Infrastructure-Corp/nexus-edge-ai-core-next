@@ -2431,11 +2431,27 @@ async fn delete_rule(
 ///     older build that didn't validate). Log the offending
 ///     rule id so the operator can find and fix it.
 pub(crate) async fn reload_rules_into_evaluator(s: &ApiState, op: &str, rule_id: &RuleId) {
+    // List, vet and reload as one step: vetting can take a child spawn per new
+    // expression, and two interleaved reloads could store the older set last.
+    static RELOAD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one_at_a_time = RELOAD.lock().await;
     match s.store.list_rules().await {
         Ok(rules) => {
             // Compiled in a child first, as at boot (BUG-385): the reload
             // re-parses every stored rule, not only the one just written.
-            let rules = crate::cel_check::vet_rules(rules).await;
+            let rules = match crate::cel_check::vet_rules(rules).await {
+                Ok(rules) => rules,
+                Err(e) => {
+                    tracing::warn!(
+                        op,
+                        rule = %rule_id,
+                        "rule {op} persisted but the CEL check could not run: {e}; \
+                         supervisors will keep using the previously-compiled \
+                         rule set until the next rule change"
+                    );
+                    return publish_rules_changed(s).await;
+                }
+            };
             if let Err(e) = s.evaluator.reload(&rules) {
                 tracing::warn!(
                     op,
@@ -2462,11 +2478,15 @@ pub(crate) async fn reload_rules_into_evaluator(s: &ApiState, op: &str, rule_id:
             );
         }
     }
-    // Every rules mutation funnels through here, so one publish at the funnel
-    // is what stops a local edit from diverging unreported (BUG-165/BUG-163).
-    // Unconditional: the store moved even when the evaluator reload above
-    // failed, so the hash is stale either way. `kind` keeps the camera
-    // reconciler from running a pointless pass.
+    publish_rules_changed(s).await;
+}
+
+/// Every rules mutation funnels through the reload above, so one publish here
+/// is what stops a local edit from diverging unreported (BUG-165/BUG-163).
+/// Unconditional: the store moved even when the evaluator reload failed, so the
+/// hash is stale either way. `kind` keeps the camera reconciler from running a
+/// pointless pass.
+async fn publish_rules_changed(s: &ApiState) {
     let _ = s
         .bus
         .publish(

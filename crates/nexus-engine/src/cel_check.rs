@@ -32,14 +32,39 @@ static SLOTS: Semaphore = Semaphore::const_new(4);
 const FAULT: &str = "This expression could not be checked (the CEL parser failed on it). \
 Check it for an unfinished operator or bracket.";
 
+/// Why a check did not accept an expression. Only the first two say something
+/// about the expression; `Unavailable` says the check itself could not run.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Check {
+    /// The parser rejected it, with its message.
+    Rejected(String),
+    /// The parser faulted on it (the child died).
+    Fault,
+    /// No verdict: spawn failed, the deadline passed, or the engine is busy.
+    Unavailable(String),
+}
+
+impl std::fmt::Display for Check {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Check::Rejected(m) | Check::Unavailable(m) => f.write_str(m),
+            Check::Fault => f.write_str(FAULT),
+        }
+    }
+}
+
 /// Compile `rule` in a child process. `Err` carries a message for the operator.
 pub(crate) async fn compile_isolated(rule: &RuleConfig) -> Result<(), String> {
+    check_isolated(rule).await.map_err(|c| c.to_string())
+}
+
+async fn check_isolated(rule: &RuleConfig) -> Result<(), Check> {
     #[cfg(test)]
     return compile_in_process(rule);
     #[cfg(not(test))]
     {
-        let exe =
-            std::env::current_exe().map_err(|e| format!("cannot locate the engine binary: {e}"))?;
+        let exe = std::env::current_exe()
+            .map_err(|e| Check::Unavailable(format!("cannot locate the engine binary: {e}")))?;
         compile_isolated_with(&exe, rule).await
     }
 }
@@ -49,29 +74,42 @@ pub(crate) async fn compile_isolated(rule: &RuleConfig) -> Result<(), String> {
 /// `catch_unwind` is sound; the child path is covered by `tests/cel_check_child.rs`
 /// (the real binary) and the fake-child tests below.
 #[cfg(test)]
-fn compile_in_process(rule: &RuleConfig) -> Result<(), String> {
+fn compile_in_process(rule: &RuleConfig) -> Result<(), Check> {
     use std::panic::{catch_unwind, AssertUnwindSafe};
     match catch_unwind(AssertUnwindSafe(|| CelEngine::new().compile(rule))) {
         Ok(Ok(_)) => Ok(()),
-        Ok(Err(RulesError::Compile(_, m))) => Err(m),
-        Ok(Err(other)) => Err(other.to_string()),
-        Err(_) => Err(FAULT.into()),
+        Ok(Err(RulesError::Compile(_, m))) => Err(Check::Rejected(m)),
+        Ok(Err(other)) => Err(Check::Rejected(other.to_string())),
+        Err(_) => Err(Check::Fault),
     }
 }
 
-pub(crate) async fn compile_isolated_with(exe: &Path, rule: &RuleConfig) -> Result<(), String> {
-    let body = serde_json::to_vec(rule).map_err(|e| format!("cannot encode the rule: {e}"))?;
+pub(crate) async fn compile_isolated_with(exe: &Path, rule: &RuleConfig) -> Result<(), Check> {
+    let body = serde_json::to_vec(rule)
+        .map_err(|e| Check::Unavailable(format!("cannot encode the rule: {e}")))?;
     // The deadline covers the wait for a slot, the stdin write and the child,
     // so a burst of checks cannot park handlers behind a stuck one.
-    match tokio::time::timeout(DEADLINE, run_one(exe, &body)).await {
+    let verdict = match tokio::time::timeout(DEADLINE, run_one(exe, &body)).await {
         Ok(result) => result,
         // Dropping the future kills the child (`kill_on_drop`).
-        Err(_) => Err("the CEL check timed out or the engine is busy".into()),
+        Err(_) => Err(Check::Unavailable(
+            "the CEL check timed out or the engine is busy".into(),
+        )),
+    };
+    if verdict.is_ok() {
+        // The reload that follows a write need not check this expression again.
+        if let Ok(mut set) = vetted().lock() {
+            set.insert(rule.predicate.when.clone());
+        }
     }
+    verdict
 }
 
-async fn run_one(exe: &Path, body: &[u8]) -> Result<(), String> {
-    let _slot = SLOTS.acquire().await.map_err(|e| e.to_string())?;
+async fn run_one(exe: &Path, body: &[u8]) -> Result<(), Check> {
+    let _slot = SLOTS
+        .acquire()
+        .await
+        .map_err(|e| Check::Unavailable(e.to_string()))?;
     let mut child = Command::new(exe)
         .arg("cel-check")
         .stdin(Stdio::piped())
@@ -79,7 +117,7 @@ async fn run_one(exe: &Path, body: &[u8]) -> Result<(), String> {
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|e| format!("cannot start the CEL check: {e}"))?;
+        .map_err(|e| Check::Unavailable(format!("cannot start the CEL check: {e}")))?;
     if let Some(mut stdin) = child.stdin.take() {
         // A child that died before reading is reported by its exit status below.
         let _ = stdin.write_all(body).await;
@@ -87,11 +125,13 @@ async fn run_one(exe: &Path, body: &[u8]) -> Result<(), String> {
     let out = child
         .wait_with_output()
         .await
-        .map_err(|e| format!("the CEL check failed: {e}"))?;
+        .map_err(|e| Check::Unavailable(format!("the CEL check failed: {e}")))?;
     match out.status.code() {
         Some(0) => Ok(()),
-        Some(EXIT_REJECTED) => Err(String::from_utf8_lossy(&out.stdout).into_owned()),
-        _ => Err(FAULT.into()),
+        Some(EXIT_REJECTED) => Err(Check::Rejected(
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )),
+        _ => Err(Check::Fault),
     }
 }
 
@@ -107,11 +147,18 @@ fn vetted() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
 /// rejects or faults on is left out and logged: it can reach the store from a
 /// build that did not validate, and handing it to the evaluator in-process
 /// would abort the engine at boot and again on every reload (BUG-385).
-pub(crate) async fn vet_rules(rules: Vec<RuleConfig>) -> Vec<RuleConfig> {
+///
+/// `Err` means the check could not run at all (spawn failed, busy, timed out).
+/// That says nothing about the rules, so the caller must not act on a partial
+/// set: boot fails, and a reload keeps the set already running.
+pub(crate) async fn vet_rules(rules: Vec<RuleConfig>) -> Result<Vec<RuleConfig>, String> {
     vet_rules_via(rules, None).await
 }
 
-async fn vet_rules_via(rules: Vec<RuleConfig>, exe: Option<&Path>) -> Vec<RuleConfig> {
+async fn vet_rules_via(
+    rules: Vec<RuleConfig>,
+    exe: Option<&Path>,
+) -> Result<Vec<RuleConfig>, String> {
     let mut kept = Vec::with_capacity(rules.len());
     for rule in rules {
         let known = vetted()
@@ -123,23 +170,21 @@ async fn vet_rules_via(rules: Vec<RuleConfig>, exe: Option<&Path>) -> Vec<RuleCo
         } else if let Some(exe) = exe {
             compile_isolated_with(exe, &rule).await
         } else {
-            compile_isolated(&rule).await
+            check_isolated(&rule).await
         };
         match verdict {
-            Ok(()) => {
-                if let Ok(mut set) = vetted().lock() {
-                    set.insert(rule.predicate.when.clone());
-                }
-                kept.push(rule);
+            Ok(()) => kept.push(rule),
+            Err(Check::Unavailable(msg)) => {
+                return Err(format!("could not check rule {}: {msg}", rule.id))
             }
-            Err(msg) => tracing::error!(
+            Err(bad) => tracing::error!(
                 rule = %rule.id,
-                "stored rule skipped: its expression does not compile ({msg}); \
+                "stored rule skipped: its expression does not compile ({bad}); \
                  fix or delete it, other rules are unaffected"
             ),
         }
     }
-    kept
+    Ok(kept)
 }
 
 /// The `cel-check` child: read a rule from stdin and compile it in this process.
@@ -197,7 +242,7 @@ mod tests {
         let exe = script("printf 'bad token'; exit 3");
         assert_eq!(
             compile_isolated_with(&exe, &rule()).await,
-            Err("bad token".into())
+            Err(Check::Rejected("bad token".into()))
         );
     }
 
@@ -206,7 +251,7 @@ mod tests {
         let exe = script("kill -ABRT $$");
         assert_eq!(
             compile_isolated_with(&exe, &rule()).await,
-            Err(FAULT.into())
+            Err(Check::Fault)
         );
     }
 
@@ -215,7 +260,7 @@ mod tests {
         let exe = script("exit 101");
         assert_eq!(
             compile_isolated_with(&exe, &rule()).await,
-            Err(FAULT.into())
+            Err(Check::Fault)
         );
     }
 
@@ -224,7 +269,9 @@ mod tests {
         let exe = script("sleep 30");
         assert_eq!(
             compile_isolated_with(&exe, &rule()).await,
-            Err("the CEL check timed out or the engine is busy".into())
+            Err(Check::Unavailable(
+                "the CEL check timed out or the engine is busy".into()
+            ))
         );
     }
 
@@ -255,7 +302,8 @@ exit 0"#,
             ],
             Some(&exe),
         )
-        .await;
+        .await
+        .unwrap();
         let ids: Vec<_> = kept.iter().map(|r| r.id.to_string()).collect();
         assert_eq!(ids, ["a", "d"]);
     }
@@ -264,37 +312,75 @@ exit 0"#,
     async fn an_accepted_expression_is_not_checked_again() {
         let ok = script("exit 0");
         let first = vec![rule_with("a", "vet-cache-probe")];
-        assert_eq!(vet_rules_via(first, Some(&ok)).await.len(), 1);
+        assert_eq!(vet_rules_via(first, Some(&ok)).await.unwrap().len(), 1);
         // A child that would now fault: the cached verdict must win.
         let fault = script("kill -ABRT $$");
         let again = vec![rule_with("a", "vet-cache-probe")];
-        assert_eq!(vet_rules_via(again, Some(&fault)).await.len(), 1);
+        assert_eq!(vet_rules_via(again, Some(&fault)).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn vetting_cannot_check_is_an_error_not_a_dropped_rule() {
+        // A spawn failure says nothing about the rules: the caller must see Err
+        // and keep the set it has, not receive an empty or partial one.
+        let missing = std::path::Path::new("/nonexistent/nexus-engine");
+        let verdict = vet_rules_via(vec![rule_with("a", "vet-unavailable")], Some(missing)).await;
+        let msg = verdict.expect_err("an unavailable check is an error");
+        assert!(msg.contains("could not check rule a"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn a_write_path_acceptance_seeds_the_cache() {
+        let ok = script("exit 0");
+        compile_isolated_with(&ok, &rule_with("a", "vet-seeded"))
+            .await
+            .unwrap();
+        let fault = script("kill -ABRT $$");
+        let kept = vet_rules_via(vec![rule_with("a", "vet-seeded")], Some(&fault)).await;
+        assert_eq!(
+            kept.unwrap().len(),
+            1,
+            "the reload must not spawn a child again"
+        );
     }
 
     /// The release build aborts on a parser panic and tests unwind, so a test
-    /// cannot see an in-process compile coming back. Pin the one that is allowed:
-    /// `preview` re-compiles an expression `compile_isolated` has just accepted.
+    /// cannot see an in-process compile coming back. This pins what it can: the
+    /// only in-process CEL compile outside `cel_check.rs` is `preview`'s
+    /// recompile of an expression `compile_isolated` has just accepted. It
+    /// greps the whole `src/` tree; a new route or reload path that compiles
+    /// stored rules must go through `vet_rules`, which this cannot prove.
     #[test]
-    fn only_preview_compiles_in_the_engine_process() {
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut hits = Vec::new();
-        for entry in std::fs::read_dir(&src).unwrap() {
-            let path = entry.unwrap().path();
-            if path.extension().is_some_and(|e| e == "rs")
-                && path.file_name().is_some_and(|n| n != "cel_check.rs")
-            {
-                let text = std::fs::read_to_string(&path).unwrap();
-                let n = text.matches("CelEngine::new()").count();
-                if n > 0 {
-                    hits.push((path.file_name().unwrap().to_string_lossy().into_owned(), n));
+    fn only_preview_compiles_cel_in_the_engine_process() {
+        fn walk(dir: &std::path::Path, hits: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, hits);
+                } else if path.extension().is_some_and(|e| e == "rs")
+                    && path.file_name().is_some_and(|n| n != "cel_check.rs")
+                {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    for needle in ["CelEngine::new()", "Program::compile"] {
+                        for _ in 0..text.matches(needle).count() {
+                            hits.push(format!(
+                                "{}: {needle}",
+                                path.file_name().unwrap().to_string_lossy()
+                            ));
+                        }
+                    }
                 }
             }
         }
+        let mut hits = Vec::new();
+        walk(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut hits,
+        );
         assert_eq!(
             hits,
-            [("api.rs".to_string(), 1)],
-            "CelEngine::new() outside cel_check.rs: compile through cel_check instead \
-             (BUG-385); api.rs holds preview's recompile"
+            ["api.rs: CelEngine::new()"],
+            "an in-process CEL compile outside cel_check.rs: go through cel_check (BUG-385)"
         );
     }
 }
