@@ -38,7 +38,7 @@ use nexus_bus::{topic, Bus, BusExt};
 use nexus_config::{CameraConfig, RuleConfig};
 use nexus_inference::{BackendStatus, DetectorPool};
 use nexus_pipeline::{LatestFrameCache, StaticAnchorClearRegistry};
-use nexus_rules::{CelEngine, RuleEngine, RuleEvaluator, RulesError};
+use nexus_rules::{CelEngine, RuleEngine, RuleEvaluator};
 use nexus_store::Store;
 use nexus_types::{
     AlertEvent, CameraId, FrameMetadata, FrameMetadataLite, RuleId, StaticAnchor,
@@ -955,6 +955,11 @@ pub fn router(state: ApiState) -> Router {
         .route("/v1/rules", axum::routing::post(create_rule))
         .route("/v1/rules/{id}", put(upsert_rule).delete(delete_rule))
         .route("/v1/rules/{id}/delivery", put(put_rule_delivery))
+        // The two expression checks need a login too (BUG-385): each starts a
+        // parser child process, and `preview` reads event history. They stay
+        // POST at the same paths, so the edge UI is unchanged.
+        .route("/v1/rules/validate", axum::routing::post(validate_rule))
+        .route("/v1/rules/preview", axum::routing::post(preview_rule))
         // Camera writes: one can blind a zone or stop recording, so like a
         // rule write it needs a login, here operator or above (the handlers
         // take `OperatorContext`). The reads stay on `api`.
@@ -1012,8 +1017,6 @@ pub fn router(state: ApiState) -> Router {
         )
         // Rule writes live in the `admin` router above.
         .route("/v1/rules", get(list_rules))
-        .route("/v1/rules/validate", axum::routing::post(validate_rule))
-        .route("/v1/rules/preview", axum::routing::post(preview_rule))
         // CEL editor schema — labels emittable by the loaded detector
         // kinds plus the canonical attribute keys the annotator stamps.
         // The UI's CodeMirror completion source merges this with its
@@ -2185,10 +2188,9 @@ async fn upsert_rule(
     // Returning 400 here lets the admin UI surface the precise
     // parser error instead of a generic 500/timeout. The upstream
     // `cel-interpreter` parser panics on some malformed inputs
-    // (e.g. trailing operators), so the call is wrapped in
-    // `catch_unwind` to convert that into a clean 400 instead of
-    // tearing down the worker.
-    if let Err(msg) = compile_cel_safely(&rule) {
+    // (e.g. trailing operators), and the release profile aborts on
+    // panic, so the compile runs in a child process (`cel_check`).
+    if let Err(msg) = crate::cel_check::compile_isolated(&rule).await {
         // M6 Phase 4 Step 4.1 — record validation failures too so
         // operators can see "user tried to ship a broken CEL"
         // events in the audit log without scraping engine logs.
@@ -2285,7 +2287,7 @@ async fn create_rule(
     // Compile the CEL up-front so a bad `when` produces a 400 with
     // the precise parser error, not a transactional INSERT-then-
     // rollback-without-context. Mirrors the upsert path.
-    if let Err(msg) = compile_cel_safely(&rule) {
+    if let Err(msg) = crate::cel_check::compile_isolated(&rule).await {
         crate::auth::admin_audit::audit_admin_action(
             &s.store,
             session.as_ref(),
@@ -2424,7 +2426,7 @@ async fn delete_rule(
 ///     issue that the caller's previous write would also have
 ///     surfaced; log it.
 ///   * `evaluator.reload` fails — a *different* rule in the
-///     store has an invalid `when` clause that `compile_cel_safely`
+///     store has an invalid `when` clause that `cel_check::compile_isolated`
 ///     never had a chance to catch (e.g. it was written by an
 ///     older build that didn't validate). Log the offending
 ///     rule id so the operator can find and fix it.
@@ -2533,7 +2535,7 @@ async fn validate_rule(
         verify: false,
         talk_down: None,
     };
-    match compile_cel_safely(&stub) {
+    match crate::cel_check::compile_isolated(&stub).await {
         Ok(()) => Json(ValidateRuleResp {
             ok: true,
             error: None,
@@ -2611,22 +2613,6 @@ pub(crate) async fn validate_rule_talk_down_on_save(
         }
     }
     Ok(())
-}
-
-/// Wrap [`CelEngine::compile`] in `catch_unwind` so a user-supplied
-/// CEL string can't take down a worker thread. The upstream
-/// `cel-interpreter` parser (built on `antlr4rust`) panics on some
-/// malformed-but-balanced inputs (e.g. trailing operators); we want
-/// those to land as a clean validation error, not a 500/hung
-/// connection. Returns the parser's error message on `Err`.
-pub(crate) fn compile_cel_safely(rule: &RuleConfig) -> Result<(), String> {
-    use std::panic::{catch_unwind, AssertUnwindSafe};
-    match catch_unwind(AssertUnwindSafe(|| CelEngine::new().compile(rule))) {
-        Ok(Ok(_)) => Ok(()),
-        Ok(Err(RulesError::Compile(_, m))) => Err(m),
-        Ok(Err(other)) => Err(other.to_string()),
-        Err(_) => Err("CEL parser panicked on this input (malformed expression).".into()),
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2812,7 +2798,7 @@ async fn preview_rule(
 
     // Compile first so a bad CEL string is reported immediately
     // (and we avoid scanning motion_events on a doomed request).
-    if let Err(msg) = compile_cel_safely(&req.rule) {
+    if let Err(msg) = crate::cel_check::compile_isolated(&req.rule).await {
         let window_start = chrono::Utc
             .timestamp_millis_opt(since_ms)
             .single()
@@ -6293,12 +6279,17 @@ mod tests {
             },
             "limit": 100,
         });
-        let req = Request::builder()
+        let mut req = Request::builder()
             .method(Method::POST)
             .uri("/api/v1/rules/preview")
+            .header(
+                "authorization",
+                format!("Bearer {}", sign_admin_jwt(ADMIN_SECRET)),
+            )
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))
             .unwrap();
+        req.extensions_mut().insert(ConnectInfo(loopback_peer()));
         let res = app.clone().oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
@@ -6330,12 +6321,17 @@ mod tests {
                 "enabled": true,
             }
         });
-        let req = Request::builder()
+        let mut req = Request::builder()
             .method(Method::POST)
             .uri("/api/v1/rules/preview")
+            .header(
+                "authorization",
+                format!("Bearer {}", sign_admin_jwt(ADMIN_SECRET)),
+            )
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))
             .unwrap();
+        req.extensions_mut().insert(ConnectInfo(loopback_peer()));
         let res = app.oneshot(req).await.unwrap();
         // 200 OK + error in body — mirrors /rules/validate posture
         // so the form can render the parser message inline.
@@ -7142,6 +7138,33 @@ mod tests {
             r.extensions_mut().insert(ConnectInfo(remote_peer()));
             let res = app.clone().oneshot(r).await.unwrap();
             assert_eq!(res.status(), StatusCode::OK, "GET {uri}");
+        }
+    }
+
+    /// BUG-385: `validate` and `preview` start a parser child process and
+    /// `preview` reads event history, so a LAN peer with no bearer gets 401
+    /// whether or not a secret is configured.
+    #[tokio::test]
+    async fn rule_expression_checks_require_a_login() {
+        let body = serde_json::json!({ "when": "object.label == \"person\"" });
+        for secret in [Some(&b"rule-check-auth-secret"[..]), None] {
+            let (app, _store, _dir) = build_test_router(secret).await;
+            for uri in ["/api/v1/rules/validate", "/api/v1/rules/preview"] {
+                let mut r = Request::builder()
+                    .method(Method::POST)
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                r.extensions_mut().insert(ConnectInfo(remote_peer()));
+                let res = app.clone().oneshot(r).await.unwrap();
+                assert_eq!(
+                    res.status(),
+                    StatusCode::UNAUTHORIZED,
+                    "POST {uri} (secret: {})",
+                    secret.is_some()
+                );
+            }
         }
     }
 

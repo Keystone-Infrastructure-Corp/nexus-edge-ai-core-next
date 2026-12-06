@@ -23,6 +23,7 @@ mod audit_retention;
 mod auth;
 mod auth_bootstrap;
 mod camera_reprobe;
+mod cel_check;
 mod cloud_alert_sink;
 mod cloud_audit;
 mod cloud_enroll;
@@ -155,6 +156,12 @@ enum Cmd {
     #[command(subcommand)]
     Tls(TlsCmd),
 
+    /// Compile one rule expression and exit. Not for operators: the engine
+    /// re-runs itself with this so a parser panic kills only the child
+    /// (BUG-385, see `cel_check`).
+    #[command(hide = true)]
+    CelCheck,
+
     /// Build one ORT session and exit. Not for operators: the engine
     /// re-runs itself with this so OpenVINO's GPU kernels are compiled
     /// in a process that can crash without taking the engine down
@@ -221,6 +228,10 @@ fn main() -> Result<()> {
     if let Some(Cmd::PrewarmSession { model, ep_priority }) = &cli.command {
         return ov_prewarm::run_child(model, ep_priority);
     }
+    // Also ahead of the config load: the child reads its input from stdin.
+    if matches!(cli.command, Some(Cmd::CelCheck)) {
+        return cel_check::run_child();
+    }
     let config_path = cli.resolved_config_path();
     let (mut cfg, compat) = Config::load_with_compat(&config_path)
         .with_context(|| format!("loading config {:?}", config_path))?;
@@ -269,6 +280,7 @@ fn main() -> Result<()> {
             Cmd::Enroll(args) => runtime.block_on(cloud_enroll::run_enroll(&cfg, args)),
             Cmd::SetAdminPassword(args) => runtime.block_on(admin_cli::run(&cfg, args)),
             Cmd::Tls(TlsCmd::Init { force }) => run_tls_init(&cfg, *force),
+            Cmd::CelCheck => unreachable!("cel-check returns before the config is loaded"),
             #[cfg(feature = "ort")]
             Cmd::PrewarmSession { .. } => {
                 unreachable!("prewarm-session returns before the config is loaded")

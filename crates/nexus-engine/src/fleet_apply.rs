@@ -492,7 +492,7 @@ async fn apply_rules(
                 format!("rule {:?} has an empty id", rule.name),
             ));
         }
-        if let Err(msg) = crate::api::compile_cel_safely(rule) {
+        if let Err(msg) = crate::cel_check::compile_isolated(rule).await {
             return Err(ApiError(
                 StatusCode::BAD_REQUEST,
                 format!("invalid CEL in rule {:?}: {msg}", rule.id),
