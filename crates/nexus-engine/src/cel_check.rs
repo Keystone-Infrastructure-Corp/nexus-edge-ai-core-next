@@ -99,7 +99,7 @@ pub(crate) async fn compile_isolated_with(exe: &Path, rule: &RuleConfig) -> Resu
     if verdict.is_ok() {
         // The reload that follows a write need not check this expression again.
         if let Ok(mut set) = vetted().lock() {
-            set.insert(rule.predicate.when.clone());
+            remember_in(&mut set, &rule.predicate.when);
         }
     }
     verdict
@@ -132,6 +132,19 @@ async fn run_one(exe: &Path, body: &[u8]) -> Result<(), Check> {
             String::from_utf8_lossy(&out.stdout).into_owned(),
         )),
         _ => Err(Check::Fault),
+    }
+}
+
+/// Most expressions the vetted cache holds, and the longest it will hold. Callers
+/// can feed it through `validate` and `preview`, so it must not grow with their
+/// input: at most 1024 entries of 4 KiB. A full cache only costs a child spawn.
+const VETTED_MAX_ENTRIES: usize = 1024;
+const VETTED_MAX_LEN: usize = 4096;
+
+/// Remember an accepted expression unless the cache is full or it is too long.
+fn remember_in(set: &mut std::collections::HashSet<String>, when: &str) {
+    if when.len() <= VETTED_MAX_LEN && set.len() < VETTED_MAX_ENTRIES {
+        set.insert(when.to_owned());
     }
 }
 
@@ -382,5 +395,20 @@ exit 0"#,
             ["api.rs: CelEngine::new()"],
             "an in-process CEL compile outside cel_check.rs: go through cel_check (BUG-385)"
         );
+    }
+
+    #[test]
+    fn the_vetted_cache_is_bounded_in_entries_and_in_size() {
+        let mut set = std::collections::HashSet::new();
+        for n in 0..VETTED_MAX_ENTRIES + 50 {
+            remember_in(&mut set, &format!("object.id == {n}"));
+        }
+        assert_eq!(set.len(), VETTED_MAX_ENTRIES, "no growth past the cap");
+
+        let mut set = std::collections::HashSet::new();
+        remember_in(&mut set, &"x".repeat(VETTED_MAX_LEN + 1));
+        assert!(set.is_empty(), "an oversized expression is not retained");
+        remember_in(&mut set, &"x".repeat(VETTED_MAX_LEN));
+        assert_eq!(set.len(), 1, "one at the limit is");
     }
 }
