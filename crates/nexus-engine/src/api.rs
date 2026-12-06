@@ -2433,6 +2433,9 @@ async fn delete_rule(
 pub(crate) async fn reload_rules_into_evaluator(s: &ApiState, op: &str, rule_id: &RuleId) {
     match s.store.list_rules().await {
         Ok(rules) => {
+            // Compiled in a child first, as at boot (BUG-385): the reload
+            // re-parses every stored rule, not only the one just written.
+            let rules = crate::cel_check::vet_rules(rules).await;
             if let Err(e) = s.evaluator.reload(&rules) {
                 tracing::warn!(
                     op,
@@ -2826,7 +2829,9 @@ async fn preview_rule(
 
     // Build a one-rule RuleEvaluator. We bypass it on purpose for
     // the per-object loop (we want raw predicate matches, no
-    // debounce), but the compile path is the same.
+    // debounce), but the compile path is the same. This in-process compile
+    // is safe only because `compile_isolated` above has just accepted the
+    // same expression (BUG-385).
     let engine = CelEngine::new();
     let compiled = engine
         .compile(&req.rule)
