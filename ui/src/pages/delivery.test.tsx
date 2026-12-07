@@ -3,7 +3,7 @@
 // BUG-391: a failed sink-health read is an error, not "No sinks configured.";
 // a refresh that fails after a good read says the cards may be stale.
 
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -54,6 +54,18 @@ afterEach(() => {
 });
 
 describe("delivery page sink health reads", () => {
+  it("does not report a failure while the first read is paused offline", async () => {
+    onlineManager.setOnline(false);
+    try {
+      stubHealth([ok(HEALTH)]);
+      renderPage();
+      await screen.findByText("Sink health");
+      expect(screen.queryByText(/could not load sink health/i)).toBeNull();
+    } finally {
+      onlineManager.setOnline(true);
+    }
+  });
+
   it("does not say No sinks configured when the read failed", async () => {
     stubHealth([fail]);
     renderPage();

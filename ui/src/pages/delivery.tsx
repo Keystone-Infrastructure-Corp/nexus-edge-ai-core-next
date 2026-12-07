@@ -100,7 +100,7 @@ export function DeliveryPage() {
       <SinkHealthCard
         data={healthQuery.data?.sinks}
         windows={healthQuery.data?.windows ?? []}
-        loading={healthQuery.isLoading}
+        loading={healthQuery.isPending}
         failed={healthQuery.isError}
       />
     </div>

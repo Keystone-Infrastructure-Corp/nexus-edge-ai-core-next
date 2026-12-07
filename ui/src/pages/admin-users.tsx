@@ -85,7 +85,7 @@ export function AdminUsersPage() {
               Could not refresh users; showing the last successful read.
             </p>
           ) : null}
-          {usersQuery.isLoading ? (
+          {usersQuery.isPending ? (
             <div className="space-y-2 p-4">
               {[0, 1, 2].map((i) => (
                 <Skeleton key={i} className="h-10 w-full" />

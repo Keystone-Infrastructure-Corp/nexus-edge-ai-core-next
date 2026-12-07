@@ -3,7 +3,7 @@
 // BUG-391: a failed users read is an error, not "No users."; a refresh that
 // fails after a good read says the list may be stale.
 
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -48,6 +48,18 @@ afterEach(() => {
 });
 
 describe("admin users page reads", () => {
+  it("does not report a failure while the first read is paused offline", async () => {
+    onlineManager.setOnline(false);
+    try {
+      stub([ok({ users: [USER] })]);
+      renderPage();
+      await screen.findByText("New user");
+      expect(screen.queryByText(/could not load users/i)).toBeNull();
+    } finally {
+      onlineManager.setOnline(true);
+    }
+  });
+
   it("does not say No users when the read failed", async () => {
     stub([fail]);
     renderPage();
