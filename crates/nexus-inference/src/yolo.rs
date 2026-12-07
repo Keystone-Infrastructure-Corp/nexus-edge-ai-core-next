@@ -18,14 +18,13 @@
 //!     Box coordinates therefore scale by the simple
 //!     `(image_dim / input_dim)` factor.
 //!
-//!   * Postprocess: detect output column count and pick layout:
-//!     - 6 cols  → NMS-free Ultralytics export (yolo10/11/26):
-//!       `[x1, y1, x2, y2, score, class_id]`
-//!     - ≥85     → YOLOv5: `[cx, cy, w, h, objectness, c0..cN]`
-//!     - else    → YOLOv8: `[cx, cy, w, h, c0..cN]`
+//!   * Postprocess: the output column count names the YOLO26 layout:
+//!     - 6 cols  → end2end `output0`: `[x1, y1, x2, y2, score, class_id]`
+//!     - 84 cols → pre-TopK `/model.23/Transpose_output_0`:
+//!       `[x1, y1, x2, y2, c0..c79]` (post-sigmoid); the graph's
+//!       two-stage top-300 selection tail runs on the CPU here (SPEC-118)
 //!
-//!     The shipped `yolo26n_<W>x<H>.onnx` exports are NMS-free (6 cols),
-//!     so that's the hot path.
+//!     Any other count is an error. Neither layout needs NMS.
 //!
 //!   * Filtering: confidence threshold + COCO→domain label mapping. Every
 //!     class id we don't have a domain label for is dropped (v1 does the
@@ -349,6 +348,9 @@ fn run_yolo(
 }
 
 /// Turn the oriented `[rows, cols]` output into frame-pixel detections.
+/// The column count names the YOLO26 layout: 6 is the end2end `output0`
+/// (`x1,y1,x2,y2,score,class`), 84 the pre-TopK tensor whose selection
+/// tail [`yolo26_select`] runs here on the CPU.
 fn decode_pred(
     pred: &Array2<f32>,
     frame_w: u32,
@@ -358,81 +360,40 @@ fn decode_pred(
     score_threshold: f32,
 ) -> Result<Vec<Detection>, InferenceError> {
     let (rows, cols) = pred.dim();
-    if rows == 0 || cols < 6 {
-        return Ok(Vec::new());
-    }
-
-    let nms_free = cols == 6;
-    let yolov5_layout = cols >= 85;
+    let selected;
+    let pred = match cols {
+        6 => pred,
+        84 => {
+            selected = yolo26_select(pred);
+            &selected
+        }
+        _ => {
+            return Err(InferenceError::Failed(format!(
+                "unexpected yolo output columns {cols} (want 6 or 84)"
+            )))
+        }
+    };
 
     let x_scale = frame_w as f32 / input_w as f32;
     let y_scale = frame_h as f32 / input_h as f32;
 
     let mut out: Vec<Detection> = Vec::with_capacity(16);
-    for r in 0..rows {
-        let row = pred.slice(s![r, ..]);
-        let (class_id, score, x1, y1, x2, y2) = if nms_free {
-            // [x1, y1, x2, y2, score, class_id] in input-image space.
-            let s = row[4];
-            if s < score_threshold {
-                continue;
-            }
-            (row[5] as i32, s, row[0], row[1], row[2], row[3])
-        } else {
-            let cx = row[0];
-            let cy = row[1];
-            let w = row[2];
-            let h = row[3];
-            let (class_id, score) = if yolov5_layout {
-                let objectness = row[4];
-                if objectness <= 0.0 {
-                    continue;
-                }
-                let mut best_class = 0.0f32;
-                let mut best_id: i32 = -1;
-                for c in 5..cols {
-                    let v = row[c];
-                    if v > best_class {
-                        best_class = v;
-                        best_id = (c - 5) as i32;
-                    }
-                }
-                (best_id, objectness * best_class)
-            } else {
-                let mut best_class = 0.0f32;
-                let mut best_id: i32 = -1;
-                for c in 4..cols {
-                    let v = row[c];
-                    if v > best_class {
-                        best_class = v;
-                        best_id = (c - 4) as i32;
-                    }
-                }
-                (best_id, best_class)
-            };
-            if score < score_threshold || class_id < 0 {
-                continue;
-            }
-            (
-                class_id,
-                score,
-                cx - w * 0.5,
-                cy - h * 0.5,
-                cx + w * 0.5,
-                cy + h * 0.5,
-            )
-        };
-
-        let label = match map_coco_to_domain_label(class_id) {
+    for row in pred.rows() {
+        // [x1, y1, x2, y2, score, class_id] in input-image space.
+        let score = row[4];
+        if score < score_threshold {
+            continue;
+        }
+        let label = match map_coco_to_domain_label(row[5] as i32) {
             Some(l) => l,
             None => continue,
         };
 
         let bbox = BBox {
-            x1: (x1 * x_scale).max(0.0),
-            y1: (y1 * y_scale).max(0.0),
-            x2: (x2 * x_scale).min(frame_w as f32),
-            y2: (y2 * y_scale).min(frame_h as f32),
+            x1: (row[0] * x_scale).max(0.0),
+            y1: (row[1] * y_scale).max(0.0),
+            x2: (row[2] * x_scale).min(frame_w as f32),
+            y2: (row[3] * y_scale).min(frame_h as f32),
         };
         if bbox.width() <= 0.0 || bbox.height() <= 0.0 {
             continue;
@@ -448,6 +409,44 @@ fn decode_pred(
 
     debug!(out = out.len(), rows, cols, "yolo postprocess done");
     Ok(out)
+}
+
+/// The YOLO26 end2end selection tail, on the CPU (SPEC-118). From the
+/// pre-TopK `[anchors, 4 + 80]` tensor (`x1,y1,x2,y2`, then post-sigmoid
+/// class scores) build the `[k, 6]` rows the graph's `output0` holds,
+/// highest score first: keep the top `MAX_DET` anchors by best class
+/// score, then the top `MAX_DET` (anchor, class) pairs among them. Stable
+/// sorts keep the lower index first on ties, as ONNX TopK does.
+fn yolo26_select(pred: &Array2<f32>) -> Array2<f32> {
+    const MAX_DET: usize = 300;
+    let scores = pred.slice(s![.., 4..]);
+    let nc = scores.ncols();
+
+    let best: Vec<f32> = scores
+        .rows()
+        .into_iter()
+        .map(|r| r.fold(f32::NEG_INFINITY, |m, &v| m.max(v)))
+        .collect();
+    // shortcut: full stable sorts (27k anchors at 1536x864); switch to a
+    // partial select if operator step 3 shows the CPU cost matters.
+    let mut anchors: Vec<usize> = (0..pred.nrows()).collect();
+    anchors.sort_by(|&a, &b| best[b].total_cmp(&best[a]));
+    anchors.truncate(MAX_DET);
+
+    let mut pairs: Vec<(usize, usize)> = anchors
+        .iter()
+        .flat_map(|&a| (0..nc).map(move |c| (a, c)))
+        .collect();
+    pairs.sort_by(|&(a1, c1), &(a2, c2)| scores[[a2, c2]].total_cmp(&scores[[a1, c1]]));
+    pairs.truncate(MAX_DET);
+
+    let mut out = Array2::<f32>::zeros((pairs.len(), 6));
+    for (mut row, &(a, c)) in out.rows_mut().into_iter().zip(&pairs) {
+        row.slice_mut(s![..4]).assign(&pred.slice(s![a, ..4]));
+        row[4] = scores[[a, c]];
+        row[5] = c as f32;
+    }
+    out
 }
 
 /// Bilinear resize RGB → NCHW float32 / 255.0. Shared by every ORT
@@ -808,6 +807,81 @@ mod tests {
     /// Decode `pred` for a 1024x576 frame through a 512x288 input (scale 2).
     fn decode(pred: Array2<f32>) -> Vec<Detection> {
         decode_pred(&pred, 1024, 576, 512, 288, 0.25).unwrap()
+    }
+
+    /// A synthetic YOLO26 pre-TopK tensor `[anchors, 4 + 80]`: each entry
+    /// sets one anchor's `x1,y1,x2,y2` box and its `(class, score)` pairs.
+    fn raw(anchors: usize, set: &[(usize, [f32; 4], &[(usize, f32)])]) -> Array2<f32> {
+        let mut pred = Array2::<f32>::zeros((anchors, 84));
+        for (a, bbox, scores) in set {
+            for (i, v) in bbox.iter().enumerate() {
+                pred[[*a, i]] = *v;
+            }
+            for (c, s) in *scores {
+                pred[[*a, 4 + c]] = *s;
+            }
+        }
+        pred
+    }
+
+    #[test]
+    fn raw_yolo26_box_is_x1y1x2y2_in_input_pixels() {
+        let pred = raw(500, &[(7, [100.0, 50.0, 200.0, 150.0], &[(0, 0.9)])]);
+        let dets = decode(pred);
+        assert_eq!(dets.len(), 1);
+        assert_eq!(dets[0].label, "person");
+        assert_eq!(dets[0].confidence, 0.9);
+        assert_eq!(
+            dets[0].bbox,
+            BBox {
+                x1: 200.0,
+                y1: 100.0,
+                x2: 400.0,
+                y2: 300.0
+            }
+        );
+    }
+
+    #[test]
+    fn raw_yolo26_keeps_exactly_300_highest_first() {
+        let boxes: Vec<[f32; 4]> = (0..400)
+            .map(|i| [i as f32, 0.0, i as f32 + 10.0, 10.0])
+            .collect();
+        let scores: Vec<[(usize, f32); 1]> =
+            (0..400).map(|i| [(0, 0.3 + i as f32 * 0.001)]).collect();
+        let set: Vec<(usize, [f32; 4], &[(usize, f32)])> =
+            (0..400).map(|i| (i, boxes[i], &scores[i][..])).collect();
+        let dets = decode(raw(400, &set));
+        assert_eq!(dets.len(), 300);
+        // Anchor 399 scores highest, and its box comes with it.
+        assert_eq!(dets[0].bbox.x1, 798.0);
+        assert!(dets.windows(2).all(|w| w[0].confidence > w[1].confidence));
+        // The 100 lowest anchors (0..100) are the ones dropped.
+        assert_eq!(dets[299].bbox.x1, 200.0);
+    }
+
+    #[test]
+    fn raw_yolo26_keeps_two_classes_on_one_anchor() {
+        let pred = raw(500, &[(3, [10.0, 10.0, 60.0, 60.0], &[(0, 0.9), (2, 0.6)])]);
+        let dets = decode(pred);
+        let got: Vec<(&str, f32)> = dets
+            .iter()
+            .map(|d| (d.label.as_str(), d.confidence))
+            .collect();
+        assert_eq!(got, [("person", 0.9), ("vehicle.car", 0.6)]);
+        assert_eq!(dets[0].bbox, dets[1].bbox);
+    }
+
+    #[test]
+    fn raw_yolo26_below_threshold_frame_is_empty() {
+        let pred = raw(500, &[(0, [10.0, 10.0, 60.0, 60.0], &[(0, 0.1)])]);
+        assert!(decode(pred).is_empty());
+    }
+
+    #[test]
+    fn unknown_output_layout_is_an_error_not_an_empty_frame() {
+        let pred = Array2::<f32>::zeros((10, 85));
+        assert!(decode_pred(&pred, 1024, 576, 512, 288, 0.25).is_err());
     }
 
     #[test]
