@@ -11,7 +11,8 @@
 //! 2. Download the release tarball with `reqwest` (bytes never transit
 //!    the gateway) and re-verify `artifact_sha256` over the downloaded
 //!    bytes.
-//! 3. Stage the verified tarball and hand the entire privileged sequence
+//! 3. Stage the verified tarball with its signed manifest and hand the
+//!    entire privileged sequence
 //!    (extract → deps/journald → flip `/opt/nexus/current` → `systemctl
 //!    restart nexus-engine`) to the single root-owned applier
 //!    `/usr/local/sbin/nexus-apply-release`, the ONLY command the pinned
@@ -60,17 +61,34 @@ use uuid::Uuid;
 /// path is ONLY for synthetic-edge tests and never set in a real
 /// deployment. Rotate via the docs/cloud-console signing-key runbook
 /// (bump `signing_key_id` + ship a new edge release with the new key).
-const NEXUS_RELEASE_SIGNING_PUBKEY_V1: &str = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAN+D4ubLSbOUPt1muO03GRn4nD5OHpsUthVxR2W449OY=\n-----END PUBLIC KEY-----\n";
+///
+/// The root-owned applier `deploy/nexus-apply-release` embeds this same key
+/// and re-verifies the staged manifest with it (SPEC-111); xtask
+/// `release_tree_ownership` keeps the two equal. A rotation ships both in a
+/// release signed with the old key, whose verified applier refresh brings the
+/// new key to every appliance before the cloud signs with it.
+const NEXUS_RELEASE_SIGNING_PUBKEY_V1: &str =
+    include_str!("../../../deploy/release-signing-ed25519-v1.pem");
 
 /// `engine_runtime_settings` key holding the JSON-serialised
 /// [`UpdateState`] single-row snapshot.
 const KEY_UPDATE_STATE: &str = "update.state";
 
-/// Fixed on-disk path the engine stages the verified tarball to before
-/// invoking the applier. Pinned so the root-owned applier can read it from a
-/// known location; the applier owns the release-tree + symlink layout.
+/// Fixed dir the engine stages a verified release into before invoking the
+/// applier. Pinned so the root-owned applier can claim it from a known
+/// location; the applier owns the release-tree + symlink layout.
 #[cfg(target_os = "linux")]
-const STAGED_TARBALL: &str = "/opt/nexus/staging/update.tar.gz";
+const STAGING_DIR: &str = "/opt/nexus/staging";
+
+/// The files [`stage_release`] writes into [`STAGING_DIR`]: the archive, the
+/// canonical manifest bytes and their base64 signature. The applier reads
+/// exactly these names.
+#[cfg(target_os = "linux")]
+const STAGED_FILES: [&str; 3] = [
+    "update.tar.gz",
+    "update.manifest.json",
+    "update.manifest.sig",
+];
 
 /// The symlink the applier flips to activate a release. World-readable, so
 /// the unprivileged engine can read it back to confirm an apply landed even
@@ -421,12 +439,12 @@ async fn apply_assignment(store: &Store, outbox: &TunnelOutbox, payload: &Update
     write_state(store, &state).await;
 
     emit_progress(outbox, id, phase::RESTARTING, None, None).await;
-    if let Err(code) = install_release(&bytes, &payload.target_version).await {
+    if let Err(code) = install_release(&bytes, payload).await {
         // Roll the persisted version back so the heartbeat keeps
         // reporting the real running version.
         state.current_version = state.previous_good.clone();
         state.last_phase = Some(phase::FAILED.to_string());
-        discard_staged_tarball();
+        discard_staged_release();
         fail(store, outbox, &mut state, id, code).await;
         return;
     }
@@ -556,7 +574,7 @@ pub async fn finalize_pending_update(
     // deciding, the staged tarball is dead weight from here on. Rollback does
     // not need it either — `reflip` points `current` at an already-extracted
     // release tree.
-    discard_staged_tarball();
+    discard_staged_release();
     let running = env!("NEXUS_BUILD_VERSION");
     let assignment_id = state
         .active_assignment_id
@@ -667,23 +685,26 @@ pub async fn finalize_pending_update(
 // Privileged install steps — Linux only.
 // ---------------------------------------------------------------------
 
-/// Delete the staged tarball if it is there.
+/// Delete the staged release files if they are there.
 ///
-/// Nobody else does: the applier only reads the path, so before BUG-043 a
+/// Nobody else does: the applier only reads them, so before BUG-043 a
 /// half-gigabyte release image sat in `/opt/nexus/staging` from one update to
 /// the next, on the same filesystem the storage-safety loop is trying to keep
 /// above its panic threshold.
 #[cfg(target_os = "linux")]
-fn discard_staged_tarball() {
-    if let Err(e) = std::fs::remove_file(STAGED_TARBALL) {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            warn!(error = %e, path = STAGED_TARBALL, "update: staged tarball discard failed");
+fn discard_staged_release() {
+    for name in STAGED_FILES {
+        let path = std::path::Path::new(STAGING_DIR).join(name);
+        if let Err(e) = std::fs::remove_file(&path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                warn!(error = %e, path = %path.display(), "update: staged release discard failed");
+            }
         }
     }
 }
 
 #[cfg(not(target_os = "linux"))]
-fn discard_staged_tarball() {}
+fn discard_staged_release() {}
 
 /// Write `bytes` to `path`, replacing whatever is already there.
 ///
@@ -720,6 +741,25 @@ fn stage_tarball(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&part, path)
 }
 
+/// Stage a verified release into `dir` for the root applier.
+///
+/// The applier trusts none of it: it re-verifies the signature over these
+/// exact canonical manifest bytes with its own root-owned key, then checks the
+/// archive against the signed digest (BUG-394).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn stage_release(
+    dir: &std::path::Path,
+    bytes: &[u8],
+    payload: &UpdateAssignmentPayload,
+) -> std::io::Result<()> {
+    stage_tarball(&dir.join("update.manifest.json"), &canonical_bytes(payload))?;
+    stage_tarball(
+        &dir.join("update.manifest.sig"),
+        payload.signature.as_bytes(),
+    )?;
+    stage_tarball(&dir.join("update.tar.gz"), bytes)
+}
+
 /// Stage the verified tarball, then hand the entire privileged apply
 /// sequence to the single root-owned applier.
 ///
@@ -731,13 +771,17 @@ fn stage_tarball(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
 /// `0.1.7/`), so the wrapper's `tar -C /opt/nexus/releases` lands the tree at
 /// `RELEASES_DIR/<version>/`, exactly where it then points `current`.
 #[cfg(target_os = "linux")]
-async fn install_release(bytes: &[u8], version: &str) -> Result<(), &'static str> {
+async fn install_release(
+    bytes: &[u8],
+    payload: &UpdateAssignmentPayload,
+) -> Result<(), &'static str> {
+    let version = payload.target_version.as_str();
     // `staging_failed`, not `artifact_unavailable`: the bytes are already
     // downloaded and digest-verified by this point, so reusing the download
     // code here sends whoever reads the failure to the wrong side of the
     // tunnel entirely. That misdirection is half of BUG-043.
-    stage_tarball(std::path::Path::new(STAGED_TARBALL), bytes).map_err(|e| {
-        warn!(error = %e, path = STAGED_TARBALL, "update: staging the release tarball failed");
+    stage_release(std::path::Path::new(STAGING_DIR), bytes, payload).map_err(|e| {
+        warn!(error = %e, path = STAGING_DIR, "update: staging the release failed");
         "staging_failed"
     })?;
 
@@ -774,12 +818,24 @@ async fn install_release(bytes: &[u8], version: &str) -> Result<(), &'static str
         }
         Ok(s) => {
             warn!(code = ?s.code(), "update: `nexus-apply-release apply` exited non-zero");
-            Err("apply_failed")
+            Err(apply_exit_failure(s.code()))
         }
         Err(e) => {
             warn!(error = %e, "update: failed to spawn `nexus-apply-release apply`");
             Err("apply_failed")
         }
+    }
+}
+
+/// The failure code for an applier `apply` that exited non-zero: exit 3 means
+/// the applier or another root helper is untrusted, which only an operator
+/// install run fixes.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn apply_exit_failure(code: Option<i32>) -> &'static str {
+    if code == Some(3) {
+        "trust_anchor_unavailable"
+    } else {
+        "apply_failed"
     }
 }
 
@@ -891,7 +947,10 @@ fn prune_stale_releases(keep_version: &str) {
 
 /// Non-Linux stub — the dev workstation never self-updates.
 #[cfg(not(target_os = "linux"))]
-async fn install_release(_bytes: &[u8], _version: &str) -> Result<(), &'static str> {
+async fn install_release(
+    _bytes: &[u8],
+    _payload: &UpdateAssignmentPayload,
+) -> Result<(), &'static str> {
     Err("unsupported_platform")
 }
 
@@ -1015,6 +1074,16 @@ mod tests {
         std::env::remove_var("NEXUS_RELEASE_SIGNING_PUBKEY_PEM");
     }
 
+    /// The applier exits 3 when it or another root helper is untrusted. That
+    /// needs an operator install run, not a retry, so the fleet must be able
+    /// to tell it apart.
+    #[test]
+    fn a_missing_trust_anchor_is_its_own_failure_code() {
+        assert_eq!(apply_exit_failure(Some(3)), "trust_anchor_unavailable");
+        assert_eq!(apply_exit_failure(Some(1)), "apply_failed");
+        assert_eq!(apply_exit_failure(None), "apply_failed");
+    }
+
     #[test]
     fn sha256_matches_is_case_insensitive() {
         let data = b"hello";
@@ -1076,6 +1145,23 @@ mod tests {
 
         stage_tarball(&target, b"the new release").expect("staging must replace the leftover");
         assert_eq!(std::fs::read(&target).unwrap(), b"the new release");
+    }
+
+    /// BUG-394. The root applier authenticates the staged archive itself, so
+    /// the engine must stage the exact manifest bytes its signature covers
+    /// (`canonical_bytes`) and the signature beside the archive.
+    #[test]
+    fn stage_release_stages_the_signed_manifest_beside_the_archive() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut p = sample_payload();
+        p.signature = "c2lnbmF0dXJl".to_string();
+
+        stage_release(dir.path(), b"release bytes", &p).expect("staging must work");
+
+        let read = |name: &str| std::fs::read(dir.path().join(name)).unwrap_or_default();
+        assert_eq!(read("update.tar.gz"), b"release bytes");
+        assert_eq!(read("update.manifest.json"), canonical_bytes(&p));
+        assert_eq!(read("update.manifest.sig"), b"c2lnbmF0dXJl");
     }
 
     /// The applier `tar -xzf`s whatever sits at the pinned path, so staging

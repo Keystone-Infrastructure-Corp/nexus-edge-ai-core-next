@@ -112,3 +112,90 @@ fn tts_payload_drops_macos_metadata() {
         );
     }
 }
+
+/// SPEC-111. The root applier is the trust anchor: it embeds the release
+/// public key, so an existing appliance needs no key file and no installer
+/// run. That key must stay the one the engine embeds and the cloud signs for.
+#[test]
+fn the_applier_embeds_the_release_key_the_engine_uses() {
+    let key = read("deploy/release-signing-ed25519-v1.pem");
+    let applier = read("deploy/nexus-apply-release");
+    let begin = "-----BEGIN PUBLIC KEY-----";
+    let end = "-----END PUBLIC KEY-----";
+    assert_eq!(
+        applier.matches(begin).count(),
+        1,
+        "the applier must embed exactly one public key"
+    );
+    let embedded = applier
+        .split(begin)
+        .nth(1)
+        .and_then(|rest| rest.split(end).next())
+        .map(|body| format!("{begin}{body}{end}"))
+        .expect("embedded key");
+    assert_eq!(
+        embedded,
+        key.trim(),
+        "deploy/nexus-apply-release must embed deploy/release-signing-ed25519-v1.pem"
+    );
+    assert!(
+        read("crates/nexus-engine/src/cloud_update.rs")
+            .contains("include_str!(\"../../../deploy/release-signing-ed25519-v1.pem\")"),
+        "the engine must embed deploy/release-signing-ed25519-v1.pem"
+    );
+    let apply = applier
+        .split("do_apply() {")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .expect("do_apply body");
+    let claim = apply
+        .find("claim_verified_release")
+        .expect("do_apply must authenticate the release");
+    let extract = apply
+        .find("tar --no-same-owner")
+        .expect("do_apply must extract");
+    assert!(
+        claim < extract,
+        "do_apply must authenticate before extracting"
+    );
+}
+
+/// SPEC-111 review I1. `install.sh --tarball` used to reuse an existing
+/// `releases/<version>/`, a tree an earlier unauthenticated OTA may have
+/// planted, and install the root helpers from it. With a tarball
+/// the installer must always extract that tarball.
+#[test]
+fn installer_with_a_tarball_always_extracts_it() {
+    let install = read("scripts/install.sh");
+    let branch = install
+        .split("if [[ -n \"$TARBALL\" ]]; then")
+        .nth(1)
+        .and_then(|rest| rest.split("\nelse\n").next())
+        .expect("install.sh --tarball branch");
+    assert!(
+        branch.contains("extract_release_tarball \"$TARBALL\" \"$RELEASE_DIR\""),
+        "the --tarball branch must extract the tarball"
+    );
+    assert!(
+        !branch.contains("re-using, skipping extract"),
+        "the --tarball branch must never install from an existing release dir"
+    );
+}
+
+/// SPEC-111 review C1. The applier refuses a release's helper below its own
+/// epoch, so the three root helpers must declare one and move together.
+#[test]
+fn root_helpers_share_one_security_epoch() {
+    let epoch = |rel: &str| {
+        read(rel)
+            .lines()
+            .find_map(|l| l.strip_prefix("# nexus-helper-epoch: "))
+            .and_then(|n| n.parse::<u32>().ok())
+            .unwrap_or_else(|| panic!("{rel} must declare `# nexus-helper-epoch: N`"))
+    };
+    let applier = epoch("deploy/nexus-apply-release");
+    assert!(applier >= 1, "the SPEC-111 applier is epoch 1 or later");
+    for rel in ["deploy/nexus-apply-deps", "deploy/nexus-diag"] {
+        assert_eq!(epoch(rel), applier, "{rel} must share the applier's epoch");
+    }
+}

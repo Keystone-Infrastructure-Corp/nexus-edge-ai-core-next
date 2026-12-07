@@ -41,6 +41,18 @@
 #                 target — so the keep set is {new, previous_good}. It ALWAYS
 #                 keeps the `current` target and fail-closes (deletes nothing)
 #                 on an empty keep set.
+#   5. rollback   with --no-prune (an OTA apply), records the outgoing
+#                 `current` as install-state.json's previous_good_version and
+#                 the incoming release as current_version. The applier's strict
+#                 mode reflips to a pre-SPEC-111 tree only when it is this
+#                 root-recorded target, and the OTA that first ships SPEC-111 is
+#                 applied by an older applier that runs this wrapper (refreshed
+#                 from the release) but records nothing itself. A failure to
+#                 record exits 4; the SPEC-111 applier then does not flip, but
+#                 an older applier ignores a deps failure and flips anyway, so
+#                 that first hop can still land with no recorded target. If the flip
+#                 then fails, the file names a release that is not current
+#                 until the next reflip or prune rewrites it.
 #
 # Every action is fixed, audited root code HERE — the signed release supplies
 # only DATA (apt list, journald config, which dirs exist), never new privileged
@@ -51,7 +63,14 @@
 # Best-effort + fail-open: a missing file, a non-Debian host, or a transient
 # failure in any step logs and the script still exits 0 so a core update is
 # NEVER blocked on an optional plugin, log hygiene, or release pruning. The
-# sole non-zero exit is a usage error (bad/missing release dir).
+# non-zero exits are a usage error (bad/missing release dir, 2) and, on an OTA
+# apply, failing to record the rollback target (4), which stops the flip.
+# nexus-helper-epoch: 1
+# ^ Security epoch of the root helpers. nexus-apply-release never replaces an
+# installed helper with one from a release with a lower (or no) epoch, so a
+# replayed older signed release cannot put back helpers from before a security
+# fix. Bump it in nexus-apply-release, nexus-apply-deps and nexus-diag together
+# whenever a release closes a root-helper hole (SPEC-111).
 set -euo pipefail
 
 log()  { printf 'nexus-apply-deps: %s\n' "$*"; }
@@ -77,13 +96,18 @@ fi
 # (…/opt/nexus/releases/<version>). sudo authorises this wrapper ONLY with a
 # /opt/nexus/releases/* argument, so these resolve to the real tree:
 #   releases_dir = …/opt/nexus/releases     current_link = …/opt/nexus/current
-# NEXUS_JOURNALD_DIR is overridable ONLY for offline tests (a direct, non-sudo
-# invocation); under the real OTA sudo scrubs the environment, so production
-# always uses the real /etc path.
+# NEXUS_JOURNALD_DIR and NEXUS_CONFIG_DIR are overridable ONLY for offline
+# tests (a direct, non-sudo invocation); under the real OTA sudo scrubs the
+# environment, and they are dropped here whenever SUDO_USER is set, so
+# production always uses the real /etc paths.
+if [[ -n "${SUDO_USER:-}" ]]; then
+    unset NEXUS_JOURNALD_DIR NEXUS_CONFIG_DIR
+fi
 releases_dir="$(dirname "$release_dir")"
 prefix="$(dirname "$releases_dir")"
 current_link="$prefix/current"
 journald_dir="${NEXUS_JOURNALD_DIR:-/etc/systemd/journald.conf.d}"
+config_dir="${NEXUS_CONFIG_DIR:-/etc/nexus}"
 
 # Hard allowlist for apt. A package is installable iff this returns 0.
 # `gstreamer1.0-*` covers any current or future GStreamer plugin (the common
@@ -270,6 +294,52 @@ prune_old_releases() {
     return 0
 }
 
+# ---- 5. Record the rollback target (SPEC-111) --------------------------------
+# Runs before the applier flips `current`, so `current` is still the outgoing
+# release. Rewrites install-state.json whole, keeping its other keys, mode and
+# owner, the way nexus-apply-release's record_install_state does.
+record_rollback_target() {
+    local state="$config_dir/install-state.json" newv target name curv=""
+    [[ -d "$config_dir" ]] || { warn "no $config_dir to record the rollback target in"; return 1; }
+    newv="$(basename "$release_dir")"
+    # Only a `current` that is exactly a direct child of releases/ names a
+    # rollback target; anything else records none.
+    if target="$(readlink "$current_link" 2>/dev/null)"; then
+        name="${target#"$releases_dir"/}"
+        if [[ "$target" == "$releases_dir/$name" && -n "$name" && "$name" != */* \
+            && -d "$target" && ! -L "$target" ]]; then
+            curv="$name"
+        fi
+    fi
+    # A re-run for the release already current: keep the recorded target
+    # rather than clearing it.
+    [[ "$curv" != "$newv" ]] || return 0
+    if python3 -I -c '
+import json, os, sys
+path, cur, prev = sys.argv[1:4]
+state, st = {}, None
+if os.path.exists(path):
+    with open(path) as f:
+        state = json.load(f)
+    st = os.stat(path)
+state["current_version"] = cur
+state["previous_good_version"] = prev or None
+tmp = path + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(state, f, indent=2, sort_keys=True)
+    f.write("\n")
+if st:
+    os.chmod(tmp, st.st_mode & 0o7777)
+    os.chown(tmp, st.st_uid, st.st_gid)
+os.replace(tmp, path)
+' "$state" "$newv" "$curv"; then
+        log "install-state: current $newv, previous_good ${curv:-none}"
+    else
+        warn "could not record the rollback target in $state"
+        return 1
+    fi
+}
+
 # Every step is best-effort and fail-open: a core update is NEVER blocked on
 # optional plugins, log hygiene, journal-group membership, or release pruning.
 apply_apt_deps
@@ -279,5 +349,7 @@ if (( prune_enabled )); then
     prune_old_releases
 else
     log "--no-prune: skipping release pruning (deferred to post-health prune)"
+    # Not best-effort: the applier must not flip without it (exit 4).
+    record_rollback_target || exit 4
 fi
 exit 0
