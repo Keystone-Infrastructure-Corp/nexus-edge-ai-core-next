@@ -98,9 +98,10 @@ export function DeliveryPage() {
       <SinksCard />
 
       <SinkHealthCard
-        data={healthQuery.data?.sinks ?? []}
+        data={healthQuery.data?.sinks}
         windows={healthQuery.data?.windows ?? []}
-        loading={healthQuery.isLoading}
+        loading={healthQuery.isPending}
+        failed={healthQuery.isError}
       />
     </div>
   );
@@ -304,10 +305,13 @@ function SinkHealthCard({
   data,
   windows,
   loading,
+  failed,
 }: {
-  data: SinkHealthEntry[];
+  /** Undefined until a read has succeeded. */
+  data: SinkHealthEntry[] | undefined;
   windows: Array<{ label: string; secs: number }>;
   loading: boolean;
+  failed: boolean;
 }) {
   const labels = useMemo(() => windows.map((w) => w.label), [windows]);
 
@@ -324,14 +328,25 @@ function SinkHealthCard({
           </span>
         </div>
 
+        {failed && data ? (
+          <p role="status" className="text-xs text-destructive">
+            Could not refresh sink health; showing the last successful read.
+          </p>
+        ) : null}
+
         {loading ? (
           <Skeleton className="h-24 w-full" />
+        ) : !data ? (
+          <p role="alert" className="text-center text-sm text-destructive">
+            Could not load sink health.
+          </p>
         ) : data.length === 0 ? (
           <p className="text-center text-sm text-muted-foreground">
             No sinks configured.
           </p>
         ) : (
           <div className="overflow-x-auto">
+
             <table className="w-full text-sm">
               <thead className="text-xs uppercase text-muted-foreground">
                 <tr>

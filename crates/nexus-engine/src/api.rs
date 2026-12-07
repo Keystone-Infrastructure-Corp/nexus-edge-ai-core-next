@@ -3854,11 +3854,21 @@ async fn stream_events(
         .subscribe::<AlertEvent>(topic::ALERT_EVENT)
         .await
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let store = s.store.clone();
     let stream = async_stream::stream! {
         while let Some(item) = sub.next().await {
             match item {
                 Ok(ev) => {
-                    if let Ok(e) = Event::default().json_data(&ev) {
+                    // The supervisor records the event (with its `alerted`
+                    // classification) before publishing it, so the stored
+                    // row is the source. No row or a failed read leaves the
+                    // field out: unknown, never a guessed alert.
+                    let alerted = store
+                        .event_alerted(&ev.event_id.to_string())
+                        .await
+                        .ok()
+                        .flatten();
+                    if let Ok(e) = Event::default().json_data(StreamedEvent { event: ev, alerted }) {
                         yield Ok(e);
                     }
                 }
@@ -3867,6 +3877,16 @@ async fn stream_events(
         }
     };
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+/// An SSE event: the `AlertEvent` plus its stored `alerted` classification,
+/// when one could be read. Same flattened shape as [`EventListItem`].
+#[derive(serde::Serialize)]
+struct StreamedEvent {
+    #[serde(flatten)]
+    event: AlertEvent,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    alerted: Option<bool>,
 }
 
 #[derive(serde::Serialize)]
@@ -13485,6 +13505,80 @@ mod tests {
         assert_eq!(rows[0]["sink_id"], "webhook:foo");
         assert_eq!(rows[0]["status"], "pending");
         assert_eq!(rows[0]["attempts"], 0);
+    }
+
+    /// BUG-390: `GET /api/v1/stream/events` carries the stored `alerted`
+    /// classification of each event, so a live consumer never has to guess it.
+    /// An event with no stored row (record failed) carries no classification.
+    #[tokio::test]
+    async fn stream_events_carries_the_stored_disposition() {
+        use futures::StreamExt;
+        use nexus_bus::BusExt;
+        let (app, store, _dir, _reg, bus) = build_test_router_full(None).await;
+        seed_onvif_camera(&store, 1, None).await;
+        let mk = |rule: &str| nexus_types::AlertEvent {
+            event_id: uuid::Uuid::now_v7(),
+            camera_id: 1,
+            rule_id: rule.into(),
+            track_id: None,
+            label: "person".into(),
+            severity: nexus_types::Severity::Low,
+            bbox: None,
+            frame_id: 1,
+            captured_at: chrono::Utc::now(),
+            trace_id: "trace-test".into(),
+            artifacts: nexus_types::Artifacts::default(),
+            context: serde_json::Map::new(),
+            frame_w: 0,
+            frame_h: 0,
+        };
+        let (audit, alert, unrecorded) = (mk("audit"), mk("alert"), mk("unrecorded"));
+        store
+            .record_event_and_enqueue_classified(&audit, &[], false)
+            .await
+            .unwrap();
+        store
+            .record_event_and_enqueue_classified(&alert, &[], true)
+            .await
+            .unwrap();
+
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/stream/events")
+            .body(Body::empty())
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let mut body = res.into_body().into_data_stream();
+        for ev in [&audit, &alert, &unrecorded] {
+            bus.publish(nexus_bus::topic::ALERT_EVENT, ev)
+                .await
+                .unwrap();
+        }
+        let mut seen = std::collections::HashMap::new();
+        let mut text = String::new();
+        while seen.len() < 3 {
+            let chunk = tokio::time::timeout(std::time::Duration::from_secs(5), body.next())
+                .await
+                .expect("SSE frame within 5s")
+                .expect("stream open")
+                .expect("body chunk");
+            text.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(end) = text.find("\n\n") {
+                let frame: String = text.drain(..end + 2).collect();
+                if let Some(data) = frame.lines().find_map(|l| l.strip_prefix("data:")) {
+                    let v: serde_json::Value = serde_json::from_str(data.trim()).unwrap();
+                    seen.insert(v["rule_id"].as_str().unwrap().to_string(), v);
+                }
+            }
+        }
+        assert_eq!(seen["audit"]["alerted"], serde_json::json!(false));
+        assert_eq!(seen["alert"]["alerted"], serde_json::json!(true));
+        assert!(
+            seen["unrecorded"].get("alerted").is_none(),
+            "an unclassified event must not claim a disposition: {}",
+            seen["unrecorded"]
+        );
     }
 
     /// GET /api/v1/admin/sinks/health returns a card for every

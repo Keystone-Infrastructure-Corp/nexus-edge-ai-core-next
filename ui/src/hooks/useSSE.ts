@@ -21,6 +21,8 @@ export interface UseSseOptions<T> {
   parse?: (raw: string) => T;
   /** Max number of events to keep in the buffer. Defaults to 50. */
   maxBuffer?: number;
+  /** Keep only events this accepts; rejected ones never enter the buffer. */
+  accept?: (value: T) => boolean;
   /** Enable/disable the connection (e.g. `false` when offline). */
   enabled?: boolean;
 }
@@ -36,7 +38,7 @@ const INITIAL_BACKOFF_MS = 500;
 const MAX_BACKOFF_MS = 30_000;
 
 export function useSSE<T = unknown>(opts: UseSseOptions<T>): UseSseResult<T> {
-  const { url, parse, maxBuffer = 50, enabled = true } = opts;
+  const { url, parse, accept, maxBuffer = 50, enabled = true } = opts;
   const [events, setEvents] = useState<T[]>([]);
   const [status, setStatus] = useState<SseStatus>("connecting");
   const [lastError, setLastError] = useState<string | null>(null);
@@ -45,6 +47,8 @@ export function useSSE<T = unknown>(opts: UseSseOptions<T>): UseSseResult<T> {
   const backoffRef = useRef<number>(INITIAL_BACKOFF_MS);
   const parseRef = useRef(parse);
   parseRef.current = parse;
+  const acceptRef = useRef(accept);
+  acceptRef.current = accept;
 
   useEffect(() => {
     if (!enabled) {
@@ -74,6 +78,7 @@ export function useSSE<T = unknown>(opts: UseSseOptions<T>): UseSseResult<T> {
           const value = (parseRef.current
             ? parseRef.current(evt.data)
             : (JSON.parse(evt.data) as T)) as T;
+          if (acceptRef.current && !acceptRef.current(value)) return;
           setEvents((prev) => {
             const next = [value, ...prev];
             return next.length > maxBuffer ? next.slice(0, maxBuffer) : next;

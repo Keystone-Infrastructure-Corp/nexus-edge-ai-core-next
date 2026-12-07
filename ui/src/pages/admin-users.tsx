@@ -46,7 +46,7 @@ export function AdminUsersPage() {
     otp: string;
   } | null>(null);
 
-  const users = usersQuery.data?.users ?? [];
+  const users = usersQuery.data?.users;
 
   const onUserMutated = () =>
     qc.invalidateQueries({ queryKey: ["admin", "users"] });
@@ -80,12 +80,21 @@ export function AdminUsersPage() {
 
       <Card>
         <CardContent className="p-0">
-          {usersQuery.isLoading ? (
+          {usersQuery.isError && users ? (
+            <p role="status" className="px-3 py-2 text-xs text-destructive">
+              Could not refresh users; showing the last successful read.
+            </p>
+          ) : null}
+          {usersQuery.isPending ? (
             <div className="space-y-2 p-4">
               {[0, 1, 2].map((i) => (
                 <Skeleton key={i} className="h-10 w-full" />
               ))}
             </div>
+          ) : !users ? (
+            <p role="alert" className="py-12 text-center text-sm text-destructive">
+              Could not load users.
+            </p>
           ) : users.length === 0 ? (
             <div className="flex flex-col items-center gap-2 py-12 text-center text-sm text-muted-foreground">
               <UsersIcon className="h-8 w-8 opacity-50" />
@@ -93,6 +102,7 @@ export function AdminUsersPage() {
             </div>
           ) : (
             <div className="overflow-x-auto">
+
               <table className="w-full text-sm">
                 <thead className="bg-muted/30 text-xs uppercase text-muted-foreground">
                   <tr>
