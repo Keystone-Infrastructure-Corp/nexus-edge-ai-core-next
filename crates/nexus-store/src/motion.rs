@@ -1020,9 +1020,8 @@ impl Store {
     ///
     /// Migration 0023 added the backoff/quarantine gate: a clip that
     /// keeps failing is delayed by `cold_next_attempt_at` (skipped
-    /// until that time elapses) and a clip that exceeds the attempt
-    /// ceiling or the size ceiling is `cold_quarantined` (skipped
-    /// forever). Both keep one pathological clip from head-of-line-
+    /// until that time elapses) and proven-bad media (oversize or a
+    /// damaged layout) is `cold_quarantined` (skipped forever). Both keep one pathological clip from head-of-line-
     /// blocking the rest of the queue.
     ///
     /// `floor` is the Phase 2 · Step 2.9 enrollment eligibility floor
@@ -1601,8 +1600,8 @@ impl Store {
     /// Quarantined clips (`cold_quarantined = 1`) are proven-bad media
     /// (oversize byte-explosions, damaged layouts) the cold replicator
     /// refuses to upload; an upload that merely keeps failing is never
-    /// quarantined (BUG-395). They are pure dead weight, often ~2 GiB each. Under disk pressure the
-    /// storage-safety ladder reclaims these FIRST, biggest-first,
+    /// quarantined (BUG-395). They are pure dead weight, often ~2 GiB
+    /// each. Under disk pressure the storage-safety ladder reclaims these FIRST, biggest-first,
     /// because they free the most space for zero loss of usable
     /// footage. Global (not per-camera): the ladder wants the single
     /// biggest win regardless of which camera produced it.
