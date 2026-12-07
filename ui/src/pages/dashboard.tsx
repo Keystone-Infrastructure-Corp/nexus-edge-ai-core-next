@@ -97,7 +97,12 @@ export function DashboardPage() {
   });
 
   // Live alert ticker from SSE.
-  const sse = useSSE<AlertEvent>({ url: "/api/v1/stream/events", maxBuffer: 20 });
+  const sse = useSSE<AlertEvent & { alerted?: boolean }>({
+    url: "/api/v1/stream/events",
+    maxBuffer: 20,
+  });
+  // Audit-only (alerted=false) and unclassified events are not alerts.
+  const liveAlerts = sse.events.filter((e) => e.alerted === true);
 
   // Rolling buffer of CPU/RAM percentages for sparklines.
   const cpuBuf = useRollingBuffer(metricsQuery.data?.cpu.usage_pct ?? null);
@@ -364,19 +369,19 @@ export function DashboardPage() {
           <CardContent>
             {/* An empty buffer says nothing arrived, not that nothing fired:
                 the stream does not replay what fires while it is down. */}
-            {sse.events.length === 0 && sse.status !== "open" ? (
+            {liveAlerts.length === 0 && sse.status !== "open" ? (
               <EmptyState
                 title="Not connected"
                 detail="Alerts that fire before the stream connects do not show here."
               />
-            ) : sse.events.length === 0 ? (
+            ) : liveAlerts.length === 0 ? (
               <EmptyState
                 title="Quiet on the wire"
                 detail="No alerts have arrived since you opened this page."
               />
             ) : (
               <ul className="flex flex-col gap-2">
-                {sse.events.slice(0, 10).map((e) => (
+                {liveAlerts.slice(0, 10).map((e) => (
                   <li
                     key={e.event_id}
                     className="flex items-start gap-3 rounded-md border border-border/60 bg-muted/20 px-3 py-2 text-sm"

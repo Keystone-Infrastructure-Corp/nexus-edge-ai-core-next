@@ -5,7 +5,7 @@
 // only for a health query that has not answered.
 
 import { onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import ENGINE from "@/lib/engineHealth.fixture.json";
@@ -424,6 +424,44 @@ describe("dashboard readings", () => {
 
     expect(await screen.findByText("Quiet on the wire")).toBeTruthy();
     expect(screen.getByText("No alerts have arrived since you opened this page.")).toBeTruthy();
+  });
+
+  it("lists only alerted=true events as live alerts", async () => {
+    const opened: OpenEventSource[] = [];
+    vi.stubGlobal(
+      "EventSource",
+      class extends OpenEventSource {
+        constructor() {
+          super();
+          opened.push(this);
+        }
+      },
+    );
+    stubEngine(healthy);
+    renderDashboard();
+    await screen.findByText("Quiet on the wire");
+    const ev = (id: string, label: string, extra: object) => ({
+      event_id: id,
+      camera_id: 1,
+      label,
+      severity: "low",
+      captured_at: new Date().toISOString(),
+      ...extra,
+    });
+    act(() => {
+      for (const e of [
+        ev("a", "real alert", { alerted: true }),
+        ev("b", "audit only person", { alerted: false }),
+        ev("c", "unclassified person", {}),
+      ]) {
+        (opened[0] as unknown as { onmessage: (m: { data: string }) => void }).onmessage({
+          data: JSON.stringify(e),
+        });
+      }
+    });
+    expect(await screen.findByText("real alert")).toBeTruthy();
+    expect(screen.queryByText("audit only person")).toBeNull();
+    expect(screen.queryByText("unclassified person")).toBeNull();
   });
 
   it("does not call the backends unavailable before their request has been sent", async () => {

@@ -73,7 +73,8 @@ describe("delivery page sink health reads", () => {
     const client = renderPage();
     await screen.findByText("webhook:foo");
     await client.refetchQueries({ queryKey: ["delivery", "sinks-health"] });
-    await screen.findByText(/showing the last successful read/i);
+    const note = await screen.findByText(/showing the last successful read/i);
+    expect(note.closest("[role=status]")).toBeTruthy();
     expect(screen.getByText("webhook:foo")).toBeTruthy();
     await client.refetchQueries({ queryKey: ["delivery", "sinks-health"] });
     await waitFor(() => expect(screen.queryByText(/showing the last successful read/i)).toBeNull());

@@ -67,7 +67,8 @@ describe("admin users page reads", () => {
     const client = renderPage();
     await screen.findByText("alice");
     await client.refetchQueries({ queryKey: ["admin", "users"] });
-    await screen.findByText(/showing the last successful read/i);
+    const note = await screen.findByText(/showing the last successful read/i);
+    expect(note.closest("[role=status]")).toBeTruthy();
     expect(screen.getByText("alice")).toBeTruthy();
     await client.refetchQueries({ queryKey: ["admin", "users"] });
     await waitFor(() => expect(screen.queryByText(/showing the last successful read/i)).toBeNull());

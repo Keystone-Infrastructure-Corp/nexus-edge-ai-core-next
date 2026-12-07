@@ -229,12 +229,25 @@ export function EventsPage() {
               ))}
             </div>
           ) : filtered.length === 0 ? (
-            <div className="flex flex-col items-center gap-2 py-12 text-center text-sm text-muted-foreground">
-              <AlertTriangle className="h-8 w-8 opacity-50" />
-              <p>No events match the current filters.</p>
-            </div>
+            listQuery.isError && !listQuery.data ? (
+              <p role="alert" className="py-12 text-center text-sm text-destructive">
+                Could not load events.
+              </p>
+            ) : (
+              <div className="flex flex-col items-center gap-2 py-12 text-center text-sm text-muted-foreground">
+                <AlertTriangle className="h-8 w-8 opacity-50" />
+                <p>No events match the current filters.</p>
+              </div>
+            )
           ) : (
             <div className="overflow-x-auto">
+              {listQuery.isError ? (
+                <p role="status" className="px-3 py-2 text-xs text-destructive">
+                  {listQuery.data
+                    ? "Could not refresh events; showing the last successful read."
+                    : "Could not load stored events; showing live events only."}
+                </p>
+              ) : null}
               <table className="w-full text-sm">
                 <thead className="bg-muted/30 text-xs uppercase text-muted-foreground">
                   <tr>
@@ -277,7 +290,7 @@ export function EventsPage() {
                           ) : e.alerted === undefined ? (
                             <Badge
                               variant="outline"
-                              title="Not yet classified; the stored disposition arrives with the next refresh"
+                              title="Disposition unavailable; it may resolve on refresh."
                             >
                               Classifying
                             </Badge>

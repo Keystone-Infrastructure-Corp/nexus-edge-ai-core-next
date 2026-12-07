@@ -341,7 +341,7 @@ function SinkHealthCard({
         ) : (
           <div className="overflow-x-auto">
             {failed ? (
-              <p role="alert" className="pb-2 text-xs text-destructive">
+              <p role="status" className="pb-2 text-xs text-destructive">
                 Could not refresh sink health; showing the last successful read.
               </p>
             ) : null}

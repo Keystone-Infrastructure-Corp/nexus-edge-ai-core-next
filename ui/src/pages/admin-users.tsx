@@ -98,7 +98,7 @@ export function AdminUsersPage() {
           ) : (
             <div className="overflow-x-auto">
               {usersQuery.isError ? (
-                <p role="alert" className="px-3 py-2 text-xs text-destructive">
+                <p role="status" className="px-3 py-2 text-xs text-destructive">
                   Could not refresh users; showing the last successful read.
                 </p>
               ) : null}

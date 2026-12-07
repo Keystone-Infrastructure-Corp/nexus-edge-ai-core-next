@@ -42,15 +42,18 @@ class FakeEventSource {
   close() {}
 }
 
-function stubStored(rows: unknown[]) {
+function stubStored(rows: unknown[], failFrom = Infinity) {
+  let calls = 0;
   vi.stubGlobal(
     "fetch",
     vi.fn((input: RequestInfo | URL) => {
       const path = new URL(String(input), "http://engine").pathname;
-      const body = path === "/api/v1/events" ? rows : { error: "not stubbed" };
+      const isList = path === "/api/v1/events";
+      const failing = isList && calls++ >= failFrom;
+      const body = failing ? { error: "boom" } : isList ? rows : { error: "not stubbed" };
       return Promise.resolve(
         new Response(JSON.stringify(body), {
-          status: path === "/api/v1/events" ? 200 : 404,
+          status: failing ? 500 : isList ? 200 : 404,
           headers: { "content-type": "application/json" },
         }),
       );
@@ -65,6 +68,7 @@ function renderEvents() {
       <EventsPage />
     </QueryClientProvider>,
   );
+  return client;
 }
 
 async function stream(payload: unknown) {
@@ -135,5 +139,23 @@ describe("events page live disposition", () => {
     await stream(event("e4", "dup", { alerted: true }));
     await screen.findByText("dup");
     expect(screen.getAllByText("dup")).toHaveLength(1);
+  });
+
+  it("says the list failed instead of reporting no matching events", async () => {
+    stubStored([], 0);
+    renderEvents();
+    const err = await screen.findByText(/could not load events/i);
+    expect(err.closest("[role=alert]")).toBeTruthy();
+    expect(screen.queryByText(/No events match/)).toBeNull();
+  });
+
+  it("keeps events under a status notice when a later refresh fails", async () => {
+    stubStored([event("e1", "kept person", { alerted: true })], 1);
+    const client = renderEvents();
+    await screen.findByText("kept person");
+    await client.refetchQueries({ queryKey: ["events", "list", 200] });
+    const note = await screen.findByText(/showing the last successful read/i);
+    expect(note.closest("[role=status]")).toBeTruthy();
+    expect(screen.getByText("kept person")).toBeTruthy();
   });
 });
