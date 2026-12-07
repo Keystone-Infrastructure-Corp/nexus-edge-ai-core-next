@@ -21,7 +21,6 @@ import {
   getEventClipId,
   getEventDelivery,
   listEvents,
-  type EventListItem,
 } from "@/api/system";
 import type { AlertEvent, OutboxRow, OutboxStatus, Severity } from "@/api/types";
 import { Badge } from "@/components/ui/badge";
@@ -37,6 +36,11 @@ import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useSSE } from "@/hooks/useSSE";
 import { formatAgo } from "@/lib/format";
+
+// A merged row. `alerted` is undefined while no one has classified the event:
+// a live event whose store row the stream could not read and the list has not
+// returned yet.
+type EventRow = AlertEvent & { alerted?: boolean };
 
 const SEVERITY_OPTIONS: ReadonlyArray<Severity | "all"> = [
   "all",
@@ -58,28 +62,24 @@ export function EventsPage() {
   const listQuery = useQuery({
     queryKey: ["events", "list", 200],
     queryFn: () => listEvents(200),
-    refetchInterval: liveMode ? false : 30_000,
+    // Live mode keeps polling: the stored row classifies a streamed event
+    // the stream could not.
+    refetchInterval: 30_000,
   });
 
-  const sse = useSSE<AlertEvent>({
+  const sse = useSSE<EventRow>({
     url: "/api/v1/stream/events",
     maxBuffer: 100,
     enabled: liveMode,
   });
 
-  // Merge SSE events on top of the polled list, dedup by event_id, sort
-  // by captured_at desc.
-  const events = useMemo<EventListItem[]>(() => {
-    const seen = new Map<string, EventListItem>();
-    if (liveMode) {
-      // Live SSE payloads are AlertEvents without the audit `alerted`
-      // flag; default them to alert (true). The 30s poll reconciles the
-      // real disposition for off-schedule (audit-only) matches.
-      for (const e of sse.events) seen.set(e.event_id, { ...e, alerted: true });
-    }
-    for (const e of listQuery.data ?? []) {
-      if (!seen.has(e.event_id)) seen.set(e.event_id, e);
-    }
+  // Merge SSE events with the polled list, dedup by event_id, sort by
+  // captured_at desc. The stored row is authoritative for `alerted`; a live
+  // event keeps the classification the stream carried, else none.
+  const events = useMemo<EventRow[]>(() => {
+    const seen = new Map<string, EventRow>();
+    if (liveMode) for (const e of sse.events) seen.set(e.event_id, e);
+    for (const e of listQuery.data ?? []) seen.set(e.event_id, e);
     const arr = Array.from(seen.values());
     arr.sort((a, b) => (a.captured_at > b.captured_at ? -1 : 1));
     return arr;
@@ -89,8 +89,8 @@ export function EventsPage() {
     const lower = cameraFilter.trim().toLowerCase();
     return events.filter((e) => {
       if (severity !== "all" && e.severity !== severity) return false;
-      if (disposition === "alerts" && !e.alerted) return false;
-      if (disposition === "audit" && e.alerted) return false;
+      if (disposition === "alerts" && e.alerted !== true) return false;
+      if (disposition === "audit" && e.alerted !== false) return false;
       if (lower && !String(e.camera_id).toLowerCase().includes(lower))
         return false;
       return true;
@@ -267,12 +267,19 @@ export function EventsPage() {
                       <td className="px-3 py-2 font-medium">
                         <div className="flex items-center gap-2">
                           {e.label}
-                          {!e.alerted ? (
+                          {e.alerted === false ? (
                             <Badge
                               variant="outline"
                               title="Off-schedule — logged to the audit; no alert clip or notification"
                             >
                               Audit only
+                            </Badge>
+                          ) : e.alerted === undefined ? (
+                            <Badge
+                              variant="outline"
+                              title="Not yet classified; the stored disposition arrives with the next refresh"
+                            >
+                              Classifying
                             </Badge>
                           ) : null}
                         </div>
