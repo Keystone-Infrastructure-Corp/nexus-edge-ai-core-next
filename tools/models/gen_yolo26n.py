@@ -292,7 +292,7 @@ def export_one(
     output: Path,
     manifest_artifact: str,
 ) -> int:
-    """Run one ultralytics export → copy to `output` → patch manifest sha."""
+    """Run one ultralytics export → cut → verify → replace `output` → patch manifest sha."""
 
     output.parent.mkdir(parents=True, exist_ok=True)
     shape = f"1x3x{h}x{w}"
