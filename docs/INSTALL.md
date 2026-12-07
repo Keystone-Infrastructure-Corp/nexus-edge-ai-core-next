@@ -1445,7 +1445,8 @@ In the UI, each enabled camera should transition to **`connected`**
 within ~60 s.
 
 ```bash
-curl -fsS http://localhost:8089/api/v1/cameras | jq '.[] | {id, name, enabled}'
+# The camera list needs a login ($TOKEN from the login call in §6.4).
+curl -fsS -H "Authorization: Bearer $TOKEN" http://localhost:8089/api/v1/cameras | jq '.[] | {id, name, enabled}'
 ```
 
 If a camera is stuck on `connecting` for > 2 min, jump to §9 (RTSP
@@ -1698,6 +1699,7 @@ is the one you cannot fix remotely by definition.
 | Symptom | Likely cause | Fix |
 | ------- | ------------ | --- |
 | `curl /api/v1/health` returns connection refused | Engine isn't up. | `systemctl status nexus-engine`; check logs (§8.1). |
+| `nexus-doctor` step `cameras_listed` (9.3) fails with `HTTP 401` | The camera list needs a login. The doctor signs its own short-lived token from the engine's admin secret file (`/var/lib/nexus/state/admin-secret`), which only the `nexus` user can read, so a run as another user, or an engine with a different `state_dir`, sends no token. It also signs none when `--base-url` is not this machine (localhost, 127.0.0.0/8, `::1`), so the admin bearer never goes to another host. | Run `sudo -u nexus /opt/nexus/current/bin/nexus-doctor`, or pass `--admin-secret-path <file>`, or `--token <access token>` from the login call in §6.4. A failed 9.3 leaves the snapshot and motion checks with no cameras to query. |
 | `journalctl -u nexus-engine -p warning` prints `-- No entries --` | Engines before #350 log every line at `PRIORITY=6`, so `-p` can never match. | Filter by text instead: `journalctl -u nexus-engine -g 'WARN\|ERROR'`. |
 | Engine refuses to start with `auth.mode = "none" is only allowed when server.api_bind is on loopback` | Since M-Install Checkpoint 2 the engine refuses to bind unauthenticated APIs onto a LAN. | Either change `[server].api_bind` to `127.0.0.1:8089` (LAN-only deployments), or set `[auth].mode = "local"`. The one-time admin password is at `/var/lib/nexus/state/bootstrap-password.txt` (mode 0600). |
 | Engine logs `auth: bootstrap admin created` / `one_time_password=<value>` at boot | First boot under `mode = "local"`. | Copy the OTP from `/var/lib/nexus/state/bootstrap-password.txt`, log in once at `http://<host>/login`, finish the wizard. |
@@ -1783,7 +1785,7 @@ curl -fsS -X PUT -H 'Content-Type: application/json' \
 
 # ---- §7 Smoke test -----------------------------------------------
 curl -fsS http://localhost:8089/api/v1/health
-curl -fsS http://localhost:8089/api/v1/cameras | jq '.[] | {id, name}'
+curl -fsS -H "Authorization: Bearer $TOKEN" http://localhost:8089/api/v1/cameras | jq '.[] | {id, name}'
 sleep 60
 curl -fsS http://localhost:8089/api/v1/cameras/1/frames/latest -o /tmp/cam1.jpg
 file /tmp/cam1.jpg

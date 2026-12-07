@@ -962,8 +962,10 @@ pub fn router(state: ApiState) -> Router {
         .route("/v1/rules/preview", axum::routing::post(preview_rule))
         // Camera writes: one can blind a zone or stop recording, so like a
         // rule write it needs a login, here operator or above (the handlers
-        // take `OperatorContext`). The reads stay on `api`.
-        .route("/v1/cameras", axum::routing::post(create_camera))
+        // take `OperatorContext`). The camera list carries every stream URL
+        // and ONVIF credential, so it needs a login too (SPEC-110), any
+        // role. The other camera reads stay on `api`.
+        .route("/v1/cameras", get(list_cameras).post(create_camera))
         .route("/v1/cameras/{id}", put(upsert_camera).delete(delete_camera))
         .route(
             "/v1/cameras/{id}/recording-policy",
@@ -987,8 +989,7 @@ pub fn router(state: ApiState) -> Router {
         // no gateway URL, no core_id (those stay behind the
         // admin gate at `/v1/admin/cloud/enrollment`).
         .route("/v1/cloud/status", get(cloud_status))
-        // Camera writes live in the `admin` router above.
-        .route("/v1/cameras", get(list_cameras))
+        // Camera writes and the camera list live in the `admin` router above.
         .route("/v1/cameras/{id}/frames/latest", get(get_latest_frame_jpeg))
         .route(
             "/v1/cameras/{id}/frames/latest.json",
@@ -1354,7 +1355,13 @@ async fn get_auth_info(State(s): State<ApiState>) -> Json<serde_json::Value> {
     }))
 }
 
-async fn list_cameras(State(s): State<ApiState>) -> Result<Json<Vec<CameraConfig>>, ApiError> {
+/// Serves `GET /v1/cameras` and its `/v1/admin/cameras` mirror. The
+/// `SessionContext` makes a bearer with an unknown role a 401 (the gate alone
+/// admits any validly signed token); any known role may read.
+async fn list_cameras(
+    _ctx: crate::auth::require_role::SessionContext,
+    State(s): State<ApiState>,
+) -> Result<Json<Vec<CameraConfig>>, ApiError> {
     Ok(Json(s.store.list_cameras().await?))
 }
 
@@ -7309,8 +7316,9 @@ mod tests {
             assert_eq!(res.status(), want, "admin {m} {uri}");
         }
 
-        // Reads are unchanged: no bearer, LAN peer.
-        for uri in ["/api/v1/cameras", "/api/v1/cameras/31/static-anchors"] {
+        // The other reads are unchanged: no bearer, LAN peer. (The camera
+        // list itself needs a login: `camera_configuration_reads_require_login`.)
+        for uri in ["/api/v1/cameras/31/static-anchors"] {
             let mut r = Request::builder().uri(uri).body(Body::empty()).unwrap();
             r.extensions_mut().insert(ConnectInfo(remote_peer()));
             let res = app.clone().oneshot(r).await.unwrap();
@@ -7490,6 +7498,184 @@ mod tests {
                     assert_eq!(res.status(), want, "{who} {m} {uri}");
                 }
             }
+        }
+    }
+
+    /// SPEC-110 (BUG-138, read side): `GET /v1/cameras` returns every
+    /// camera's stream URL and ONVIF credentials, so like the writes it needs
+    /// a login. With a secret configured, a LAN peer with no, a forged or an
+    /// expired bearer gets 401 and not one credential byte, at the local
+    /// route and at its `/v1/admin` mirror; a bearer whose role the engine
+    /// does not know is refused too. Viewer, operator, admin and the cloud
+    /// tunnel's no-role bearer still read the list. With no secret a LAN peer
+    /// is refused and loopback (the developer posture) still reads; the
+    /// `NEXUS_ADMIN_BEARER_ALLOW_REMOTE` escape hatch is its own case.
+    #[tokio::test]
+    async fn camera_configuration_reads_require_login() {
+        use axum::body::to_bytes;
+        const SECRET: &[u8] = b"camera-read-auth-secret";
+        // Synthetic, never a real camera credential.
+        const URL_PW: &str = "synth-rtsp-pw-7f3a";
+        const ONVIF_PW: &str = "synth-onvif-pw-9c1d";
+        const URIS: [&str; 2] = ["/api/v1/cameras", "/api/v1/admin/cameras"];
+
+        fn get(uri: &str, peer: SocketAddr, token: Option<&str>) -> Request<Body> {
+            let mut b = Request::builder().uri(uri);
+            if let Some(t) = token {
+                b = b.header("authorization", format!("Bearer {t}"));
+            }
+            let mut r = b.body(Body::empty()).unwrap();
+            r.extensions_mut().insert(ConnectInfo(peer));
+            r
+        }
+        async fn body_of(res: axum::response::Response) -> String {
+            String::from_utf8(
+                to_bytes(res.into_body(), usize::MAX)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap()
+        }
+        fn seed() -> nexus_config::CameraConfig {
+            nexus_config::CameraConfig {
+                id: 41,
+                name: "cam-41".into(),
+                ingest: nexus_config::CameraIngest {
+                    url: format!("rtsp://synth-user:{URL_PW}@10.0.0.9/stream")
+                        .parse()
+                        .unwrap(),
+                    analysis_url: None,
+                    enabled: true,
+                    max_fps: 0,
+                    codec: None,
+                },
+                detector: nexus_config::CameraDetector::default(),
+                behavior: nexus_config::CameraBehavior::default(),
+                onvif: nexus_config::CameraOnvif {
+                    endpoint: None,
+                    username: Some("synth-user".into()),
+                    password: Some(ONVIF_PW.into()),
+                },
+                talk_down: Default::default(),
+                zones: vec![],
+            }
+        }
+        // A refusal carries no camera configuration.
+        async fn assert_refused(res: axum::response::Response, ctx: &str) {
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{ctx}");
+            let body = body_of(res).await;
+            assert!(
+                !body.contains(URL_PW) && !body.contains(ONVIF_PW),
+                "{ctx}: a refused read leaked a credential"
+            );
+        }
+        // A permitted read still returns the whole CameraConfig.
+        async fn assert_served(res: axum::response::Response, ctx: &str) {
+            assert_eq!(res.status(), StatusCode::OK, "{ctx}");
+            let body = body_of(res).await;
+            assert!(
+                body.contains(URL_PW) && body.contains(ONVIF_PW),
+                "{ctx}: the camera list lost its configuration"
+            );
+        }
+
+        let (app, store, _dir) = build_test_router(Some(SECRET)).await;
+        store.upsert_camera(&seed()).await.unwrap();
+        let expired = {
+            let claims = serde_json::json!({
+                "exp": std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() - 3600,
+                "sub": "role-test",
+                "role": "admin",
+            });
+            jwt_encode(
+                &Header::new(Algorithm::HS256),
+                &claims,
+                &EncodingKey::from_secret(SECRET),
+            )
+            .unwrap()
+        };
+        let forged = sign_role_jwt(b"some-other-secret", "admin");
+        for uri in URIS {
+            for (who, token) in [
+                ("no bearer", None),
+                ("garbage bearer", Some("not-a-jwt".to_string())),
+                ("forged bearer", Some(forged.clone())),
+                ("expired bearer", Some(expired.clone())),
+                ("unknown role", Some(sign_role_jwt(SECRET, "superuser"))),
+            ] {
+                let res = app
+                    .clone()
+                    .oneshot(get(uri, remote_peer(), token.as_deref()))
+                    .await
+                    .unwrap();
+                assert_refused(res, &format!("{who} GET {uri}")).await;
+            }
+            for (who, token) in [
+                ("viewer", sign_role_jwt(SECRET, "viewer")),
+                ("operator", sign_role_jwt(SECRET, "operator")),
+                ("admin", sign_role_jwt(SECRET, "admin")),
+                (
+                    "cloud passthrough",
+                    crate::admin_auth::mint_internal_passthrough_bearer(
+                        std::str::from_utf8(SECRET).unwrap(),
+                        Some("cloud-actor"),
+                    )
+                    .unwrap(),
+                ),
+            ] {
+                let res = app
+                    .clone()
+                    .oneshot(get(uri, remote_peer(), Some(&token)))
+                    .await
+                    .unwrap();
+                assert_served(res, &format!("{who} GET {uri}")).await;
+            }
+        }
+
+        // No secret, normal configuration: a LAN peer is refused, with or
+        // without a bearer; loopback keeps the developer posture.
+        let (app, store, _dir) = build_test_router(None).await;
+        store.upsert_camera(&seed()).await.unwrap();
+        for uri in URIS {
+            for token in [None, Some("not-a-jwt")] {
+                let res = app
+                    .clone()
+                    .oneshot(get(uri, remote_peer(), token))
+                    .await
+                    .unwrap();
+                assert_refused(
+                    res,
+                    &format!("no secret, LAN peer, bearer {token:?} GET {uri}"),
+                )
+                .await;
+            }
+        }
+        for uri in URIS {
+            let res = app
+                .clone()
+                .oneshot(get(uri, loopback_peer(), None))
+                .await
+                .unwrap();
+            assert_served(res, &format!("no secret, loopback GET {uri}")).await;
+        }
+
+        // The explicit developer bypass: allowed from a LAN peer only because
+        // `NEXUS_ADMIN_BEARER_ALLOW_REMOTE=1` was snapshotted at boot.
+        let (mut state, store, _dir, _reg, _bus) = build_test_state(None).await;
+        state.admin_auth = Arc::new(AdminAuthState::from_secret_bytes(None, true));
+        store.upsert_camera(&seed()).await.unwrap();
+        let app = super::router(state);
+        for uri in URIS {
+            let res = app
+                .clone()
+                .oneshot(get(uri, remote_peer(), None))
+                .await
+                .unwrap();
+            assert_served(res, &format!("allow-remote GET {uri}")).await;
         }
     }
 
@@ -9559,10 +9745,9 @@ mod tests {
             "POST /api/v1/admin/cameras must not 404"
         );
 
-        // GET: list is unauthenticated at the handler level
-        // (list_cameras takes only State), but the admin gate
-        // still requires the bearer; an empty store returns 200
-        // with `[]`.
+        // GET: the list needs a session (SPEC-110: `list_cameras`
+        // takes `SessionContext`, and the admin gate requires the
+        // bearer); an empty store returns 200 with `[]`.
         let mut req = Request::builder()
             .method(Method::GET)
             .uri("/api/v1/admin/cameras")
