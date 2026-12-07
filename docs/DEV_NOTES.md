@@ -324,7 +324,11 @@ Dev/test notes:
   installed helper's epoch, so replaying an older signed release cannot
   bring back a pre-fix helper. Bump the epoch in
   `nexus-apply-release`, `nexus-apply-deps` and `nexus-diag` together
-  whenever a change closes a root-helper hole.
+  whenever a change closes a root-helper hole. A malformed epoch counts
+  as below every floor.
+- The applier's test-only `NEXUS_*` path overrides are dropped whenever
+  `SUDO_USER` is set, so they never apply to a sudo invocation even if a
+  sudoers policy keeps the caller's environment.
 - Crash-loop auto-rollback fires after the **3rd** consecutive
   post-restart version mismatch (`crash_count >= 3`), self-issuing a
   local `handle_rollback` to `previous_good` with `actor_token: None`

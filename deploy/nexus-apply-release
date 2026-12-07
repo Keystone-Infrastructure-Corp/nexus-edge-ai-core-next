@@ -117,7 +117,11 @@ version="${2:-}"
 
 # Fixed on-box layout. NEXUS_PREFIX is overridable ONLY for offline tests (a
 # direct, non-sudo invocation); under the real OTA sudo scrubs the environment,
-# so production always uses the real /opt/nexus tree.
+# so production always uses the real /opt/nexus tree. Not relying on that
+# distro default: under sudo every NEXUS_* override is dropped here.
+if [[ -n "${SUDO_USER:-}" ]]; then
+    unset NEXUS_PREFIX NEXUS_CONFIG_DIR NEXUS_STATE_DIR NEXUS_SBIN_DIR
+fi
 prefix="${NEXUS_PREFIX:-/opt/nexus}"
 releases_dir="$prefix/releases"
 current_link="$prefix/current"
@@ -283,11 +287,19 @@ run_on_host_mounts() {
 # executing and bash reads it incrementally by file offset, so truncating the
 # live inode (what `install`/`cp` do) would corrupt the rest of this run. The
 # rename swaps in a new inode and leaves ours intact until exit.
-# A helper's `nexus-helper-epoch`, 0 when it has none.
+# A helper's `nexus-helper-epoch`: 0 when it has none, -1 (below every floor)
+# when the line is malformed. The strict form keeps leading zeros and
+# overflowing values out of bash arithmetic.
 helper_epoch() {
-    local epoch
-    epoch="$(sed -n 's/^# nexus-helper-epoch: \([0-9][0-9]*\)$/\1/p' "$1" 2>/dev/null | head -n1)"
-    printf '%s' "${epoch:-0}"
+    local line
+    line="$(grep -m1 '^# nexus-helper-epoch:' "$1" 2>/dev/null || true)"
+    if [[ -z "$line" ]]; then
+        printf '0'
+    elif [[ "$line" =~ ^#\ nexus-helper-epoch:\ (0|[1-9][0-9]{0,8})$ ]]; then
+        printf '%s' "${BASH_REMATCH[1]}"
+    else
+        printf -- '-1'
+    fi
 }
 
 refresh_appliers() {
@@ -413,8 +425,11 @@ claim_verified_release() {
     claim_dir="$(mktemp -d -p "$prefix" .apply.XXXXXX)" \
         || die "could not create a root-only claim dir under $prefix"
     trap 'rm -rf "$claim_dir"' EXIT
+    # The deps wrapper is optional, but when present it runs as root.
+    local trusted=("$0" "$(dirname "$0")" "$sbin_dir" "$prefix" "$releases_dir")
+    [[ -e "$apply_deps" || -L "$apply_deps" ]] && trusted+=("$apply_deps")
     python3 -I - "$version" "$staging_dir" "$claim_dir" "$trust_key" "$(dirname "$trust_key")" \
-        "$0" "$(dirname "$0")" "$prefix" "$releases_dir" <<'PY' || auth_failed $?
+        "${trusted[@]}" <<'PY' || auth_failed $?
 import base64, hashlib, json, os, stat, subprocess, sys, tarfile
 
 version, staging, claim, key, *trusted = sys.argv[1:]

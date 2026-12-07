@@ -17,6 +17,10 @@ set -euo pipefail
 [[ ! -e /usr/local/sbin/nexus-apply-deps ]] \
     || { echo "FAIL: refusing to run on a host with an installed applier" >&2; exit 1; }
 
+# CI runs this under sudo; the applier ignores every NEXUS_* override when
+# SUDO_USER is set, so the fixture invocations must not inherit it.
+unset SUDO_USER SUDO_UID SUDO_GID SUDO_COMMAND
+
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -227,6 +231,33 @@ stage "$src/good.tar.gz" "$src/good.json" "$src/good.sig"
 expect_untrusted writable-applier 0.2.0
 chmod 0755 "$applier"
 
+# The deps wrapper runs as root after verification; it must be trusted too.
+fixture
+install -m 0775 /dev/null "$work/sbin/nexus-apply-deps"
+stage "$src/good.tar.gz" "$src/good.json" "$src/good.sig"
+expect_untrusted writable-deps-wrapper 0.2.0
+rm -f "$work/sbin/nexus-apply-deps"
+
+# The helper dir is trusted even when the applier runs from elsewhere.
+fixture
+install -d -m 0755 "$work/alt"
+install -m 0755 "$applier" "$work/alt/nexus-apply-release"
+chmod 0775 "$work/sbin"
+stage "$src/good.tar.gz" "$src/good.json" "$src/good.sig"
+saved_applier="$applier"
+applier="$work/alt/nexus-apply-release"
+expect_untrusted writable-sbin-dir 0.2.0
+applier="$saved_applier"
+chmod 0755 "$work/sbin"
+
+# --- under sudo the test-only NEXUS_* overrides are ignored -------------------
+fixture
+stage "$src/good.tar.gz" "$src/good.json" "$src/good.sig"
+rc=0
+SUDO_USER=nexus PATH="$work/bin:$PATH" bash "$applier" apply 0.2.0 >"$work/log" 2>&1 || rc=$?
+[[ "$rc" != 0 ]] || fail "sudo-override: apply honoured NEXUS_PREFIX under sudo"
+no_side_effects sudo-override 0.2.0
+
 # --- signed archives that try to leave releases/<version>/ ---------------------
 escape_case() { # <case> <version> <spec...>
     local name="$1" v="$2"
@@ -296,6 +327,19 @@ cmp -s "$applier" "$work/current-applier" || fail "downgrade: installed applier 
 [[ ! -e "$work/sbin/nexus-apply-deps" ]] || fail "downgrade: pre-epoch nexus-apply-deps installed"
 [[ ! -e "$work/sbin/nexus-diag" ]] || fail "downgrade: pre-epoch nexus-diag installed"
 install -m 0755 "$work/current-applier" "$applier"
+
+# A malformed epoch counts as below the floor, never as a pass: `08` is not
+# valid bash arithmetic and a 20-digit value overflows.
+for bad in 08 99999999999999999999; do
+    fixture
+    printf '#!/bin/sh\n# nexus-helper-epoch: %s\necho malformed\n' "$bad" > "$src/bad-applier"
+    make_helper_release "$src/bad.tar.gz" 0.0.8 "$src/bad-applier"
+    signed_stage "$src/bad.tar.gz" 0.0.8
+    apply 0.0.8 || fail "epoch $bad: apply failed: $(tr '\n' ' ' < "$work/log")"
+    cmp -s "$applier" "$work/current-applier" || fail "epoch $bad: installed applier replaced"
+    install -m 0755 "$work/current-applier" "$applier"
+    rm -f "$work/sbin/nexus-apply-deps" "$work/sbin/nexus-diag"
+done
 
 # Control: a same-epoch applier fix still reaches the box.
 fixture
