@@ -345,6 +345,18 @@ fn run_yolo(
         ))
     })?;
 
+    decode_pred(&pred, frame_w, frame_h, input_w, input_h, score_threshold)
+}
+
+/// Turn the oriented `[rows, cols]` output into frame-pixel detections.
+fn decode_pred(
+    pred: &Array2<f32>,
+    frame_w: u32,
+    frame_h: u32,
+    input_w: u32,
+    input_h: u32,
+    score_threshold: f32,
+) -> Result<Vec<Detection>, InferenceError> {
     let (rows, cols) = pred.dim();
     if rows == 0 || cols < 6 {
         return Ok(Vec::new());
@@ -791,6 +803,44 @@ mod tests {
             frame_rgb(&frame),
             Err(InferenceError::UnsupportedFormat(PixelFormat::Nv12))
         ));
+    }
+
+    /// Decode `pred` for a 1024x576 frame through a 512x288 input (scale 2).
+    fn decode(pred: Array2<f32>) -> Vec<Detection> {
+        decode_pred(&pred, 1024, 576, 512, 288, 0.25).unwrap()
+    }
+
+    #[test]
+    fn end2end_output0_decodes_scaled_boxes_and_drops_unmapped_or_low_rows() {
+        let pred = ndarray::arr2(&[
+            [10.0, 20.0, 110.0, 220.0, 0.9, 0.0],
+            [0.0, 0.0, 50.0, 50.0, 0.1, 0.0],  // below threshold
+            [0.0, 0.0, 50.0, 50.0, 0.8, 99.0], // no domain label
+            [500.0, 280.0, 600.0, 300.0, 0.5, 2.0],
+        ]);
+        let dets = decode(pred);
+        assert_eq!(dets.len(), 2);
+        assert_eq!(dets[0].label, "person");
+        assert_eq!(
+            dets[0].bbox,
+            BBox {
+                x1: 20.0,
+                y1: 40.0,
+                x2: 220.0,
+                y2: 440.0
+            }
+        );
+        assert_eq!(dets[1].label, "vehicle.car");
+        // Clamped to the 1024x576 frame.
+        assert_eq!(
+            dets[1].bbox,
+            BBox {
+                x1: 1000.0,
+                y1: 560.0,
+                x2: 1024.0,
+                y2: 576.0
+            }
+        );
     }
 
     #[test]
