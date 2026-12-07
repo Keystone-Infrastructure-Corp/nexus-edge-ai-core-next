@@ -206,6 +206,8 @@ async function tryRefresh(): Promise<boolean> {
       } catch {
         // body wasn't JSON
       }
+      // The body read is async; logout or another login may have landed.
+      if (superseded()) return false;
       onSessionCleared?.();
       if (code === "idle_expired") {
         window.dispatchEvent(new CustomEvent("nexus:idle-expired"));

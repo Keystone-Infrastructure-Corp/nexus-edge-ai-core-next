@@ -191,6 +191,31 @@ describe("401 refresh", () => {
     expect(getAccessToken()).toBe("B1");
   });
 
+  it("a failed refresh whose body parses after another login keeps that login", async () => {
+    const parse = gate();
+    const failed = json({ error: "invalid_credentials" }, 401);
+    // The failure response arrives first; its body is still being read when
+    // the user signs in again.
+    failed.clone = () =>
+      ({ json: () => parse.promise.then(() => ({ code: "idle_expired" })) }) as unknown as Response;
+    vi.mocked(fetch).mockImplementation(async (input, init) =>
+      String(input) === "/api/v1/auth/refresh" ? failed : server(input, init),
+    );
+    const idle = vi.fn();
+    const events = new EventTarget();
+    events.addEventListener("nexus:idle-expired", idle);
+    vi.stubGlobal("window", events);
+    const pa = api.get("/a");
+    await settle();
+    setTokens("B1", "S1"); // another login
+    parse.open();
+
+    await expect(pa).rejects.toBeInstanceOf(ApiError);
+    expect(onClear).not.toHaveBeenCalled();
+    expect(idle).not.toHaveBeenCalled();
+    expect(getAccessToken()).toBe("B1");
+  });
+
   it("a new session does not join the old session's pending refresh", async () => {
     const refresh = hold("refresh");
     const pa = api.get("/a");
