@@ -76,7 +76,8 @@ pub fn is_object_static(o: &TrackedObject) -> bool {
 
 /// Classified frames a track may be absent before its legacy state is dropped.
 /// ByteTrack emits a lost track every frame until it retires, so absence
-/// already means retired; this is only a margin over `max_lost_frames`.
+/// already means retired; this is a margin over the default `max_lost_frames`
+/// of 30, and an emitted lost track refreshes its stamp whatever that setting is.
 pub const DEFAULT_STALE_TRACK_FRAMES: u64 = 600;
 
 /// In-memory per-track state for the suppression FSM.
