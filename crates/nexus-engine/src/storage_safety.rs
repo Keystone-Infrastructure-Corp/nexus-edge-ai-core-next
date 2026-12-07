@@ -83,6 +83,20 @@ const PRESSURE_METRICS_KEEP: Duration = Duration::from_secs(2 * 60 * 60);
 /// next tick continues down the ladder (footage is still evicted last).
 const PRESSURE_RECLAIM_BATCH: i64 = 64;
 
+/// Chunks (of [`PRESSURE_RECLAIM_BATCH`] snapshots) one ladder step may
+/// examine before moving on. Bounds a step to a few hundred filenames in
+/// memory and DB lookups; the cursor resumes where it stopped.
+const SNAPSHOT_CHUNKS_PER_STEP: usize = 8;
+
+/// Sweeps one ladder step may run while none frees anything and the scan
+/// is incomplete (16 x 512 = 8192 names). Past it the step falls through
+/// to footage so the disk-safety deadline stays bounded.
+const SNAPSHOT_SWEEPS_PER_STEP: usize = 16;
+
+/// A rowless snapshot younger than this is pending publication: the
+/// supervisor writes the JPEG before it commits the `events` row.
+const SNAPSHOT_PUBLISH_GRACE: Duration = Duration::from_secs(120);
+
 /// Max reclaim ladder steps run in a single sample tick. A single
 /// step per tick can't keep up with a fleet ingesting many clips per
 /// sample interval, so we drain a bounded batch each tick. The cap
@@ -446,6 +460,7 @@ pub async fn run_storage_safety(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     let mut rr_cursor: usize = 0;
+    let mut snapshot_cursor = String::new();
     loop {
         tick.tick().await;
         let free_pct = match probe.free_pct().await {
@@ -518,7 +533,9 @@ pub async fn run_storage_safety(
             WatermarkLevel::Low | WatermarkLevel::Panic
         ) {
             for step in 0..MAX_RECLAIM_STEPS_PER_TICK {
-                match pressure_reclaim(&cfg, &store, &bus, &mut rr_cursor).await {
+                match pressure_reclaim(&cfg, &store, &bus, &mut rr_cursor, &mut snapshot_cursor)
+                    .await
+                {
                     Ok(true) => {}
                     Ok(false) => break, // ladder exhausted this tick
                     Err(e) => {
@@ -609,6 +626,7 @@ async fn pressure_reclaim(
     store: &Arc<Store>,
     bus: &Arc<dyn Bus>,
     rr_cursor: &mut usize,
+    snapshot_cursor: &mut String,
 ) -> anyhow::Result<bool> {
     // Tier 1 — delivered alert clips, cold-grace dropped.
     let n = crate::alert_clip_evict::reclaim_evictable_alert_clips(
@@ -625,13 +643,26 @@ async fn pressure_reclaim(
 
     // Tier 2 — orphaned alert snapshots.
     if let Some(dir) = cfg.snapshots_dir.as_deref() {
-        let n = sweep_orphan_snapshots(store, dir).await?;
-        if n > 0 {
-            info!(
-                reclaimed = n,
-                "pressure: reclaimed orphaned alert snapshots"
-            );
-            return Ok(true);
+        // Keep sweeping from the cursor until something is freed, the scan
+        // wraps, or the budget is spent: footage is evicted only after that.
+        let mut complete = false;
+        for _ in 0..SNAPSHOT_SWEEPS_PER_STEP {
+            let sweep = sweep_orphan_snapshots(store, dir, snapshot_cursor).await?;
+            if sweep.reclaimed > 0 {
+                info!(
+                    reclaimed = sweep.reclaimed,
+                    "pressure: reclaimed orphaned alert snapshots"
+                );
+                return Ok(true);
+            }
+            complete = sweep.complete;
+            if complete {
+                break;
+            }
+        }
+        if !complete {
+            // Not "nothing to reclaim": the cursor resumes on the next step.
+            info!("pressure: snapshot sweep budget spent; resuming next step");
         }
     }
 
@@ -673,42 +704,131 @@ async fn pressure_reclaim(
     evict_one(store, &cfg.clips_dir, bus, rr_cursor).await
 }
 
+/// Outcome of one [`sweep_orphan_snapshots`] step.
+struct SnapshotSweep {
+    reclaimed: usize,
+    /// The scan reached the end of the directory (cursor wrapped). When
+    /// false, more snapshots remain unexamined.
+    complete: bool,
+}
+
 /// Reclaim alert-snapshot JPEGs whose `events` row no longer exists
-/// (cascade-deleted with their clip). Bounded to one directory scan of
-/// [`PRESSURE_RECLAIM_BATCH`] files per tick. A snapshot for a live
-/// event (row still present) is never touched — the sink dispatcher
-/// owns delivery-time reclaim; this only reaps true orphans. Returns
-/// the number of files reclaimed.
-async fn sweep_orphan_snapshots(store: &Arc<Store>, dir: &Path) -> anyhow::Result<usize> {
-    let mut candidates: Vec<(String, PathBuf)> = Vec::new();
-    let mut rd = match tokio::fs::read_dir(dir).await {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(e.into()),
+/// (cascade-deleted with their clip). Each call makes ONE directory scan
+/// that keeps the [`SNAPSHOT_CHUNKS_PER_STEP`] x [`PRESSURE_RECLAIM_BATCH`]
+/// smallest names above `cursor` (the last name reaped; empty = start),
+/// then checks them in 64-name DB chunks, so a stable prefix of live
+/// snapshots cannot hide a later orphan. Memory stays at that bounded set.
+// shortcut: one O(n) directory scan per step (names only, no stat), so a
+// huge directory costs a readdir per step; upgrade to an on-disk index if
+// snapshot directories reach millions of entries.
+/// A snapshot for a live event, or one younger than
+/// [`SNAPSHOT_PUBLISH_GRACE`] (pending its event row), is never touched.
+/// The cursor moves only after a chunk was reaped without error.
+async fn sweep_orphan_snapshots(
+    store: &Arc<Store>,
+    dir: &Path,
+    cursor: &mut String,
+) -> anyhow::Result<SnapshotSweep> {
+    let limit = SNAPSHOT_CHUNKS_PER_STEP * PRESSURE_RECLAIM_BATCH as usize;
+    let Some((names, more)) = scan_snapshot_names(dir, cursor, limit).await? else {
+        cursor.clear();
+        return Ok(SnapshotSweep {
+            reclaimed: 0,
+            complete: true,
+        });
     };
-    while let Some(entry) = rd.next_entry().await? {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("jpg") {
-            continue;
+    if names.is_empty() {
+        cursor.clear();
+        return Ok(SnapshotSweep {
+            reclaimed: 0,
+            complete: true,
+        });
+    }
+    let names: Vec<String> = names.into_iter().collect();
+    let mut reclaimed = 0;
+    let mut chunks = names.chunks(PRESSURE_RECLAIM_BATCH as usize).peekable();
+    while let Some(chunk) = chunks.next() {
+        reclaimed += reap_orphan_chunk(store, dir, chunk.to_vec()).await?;
+        let last = chunks.peek().is_none();
+        if last && !more {
+            cursor.clear();
+            return Ok(SnapshotSweep {
+                reclaimed,
+                complete: true,
+            });
         }
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        candidates.push((stem.to_string(), path));
-        if candidates.len() >= PRESSURE_RECLAIM_BATCH as usize {
+        if let Some(name) = chunk.last() {
+            cursor.clone_from(name);
+        }
+        if reclaimed > 0 {
             break;
         }
     }
-    if candidates.is_empty() {
-        return Ok(0);
-    }
-    let ids: Vec<String> = candidates.iter().map(|(id, _)| id.clone()).collect();
-    let live = store.existing_event_ids(&ids).await?;
-    let mut reclaimed = 0;
-    for (id, path) in candidates {
-        if live.contains(&id) {
+    Ok(SnapshotSweep {
+        reclaimed,
+        complete: false,
+    })
+}
+
+/// Stream `dir` once and return the `limit` smallest `.jpg` stems greater
+/// than `cursor`, plus whether more exist. `None` when `dir` is missing.
+async fn scan_snapshot_names(
+    dir: &Path,
+    cursor: &str,
+    limit: usize,
+) -> anyhow::Result<Option<(std::collections::BTreeSet<String>, bool)>> {
+    let mut rd = match tokio::fs::read_dir(dir).await {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let mut names = std::collections::BTreeSet::new();
+    let mut more = false;
+    while let Some(entry) = rd.next_entry().await? {
+        let file_name = entry.file_name();
+        let Some(stem) = file_name.to_str().and_then(|n| n.strip_suffix(".jpg")) else {
+            continue;
+        };
+        if stem <= cursor {
             continue;
         }
+        names.insert(stem.to_string());
+        if names.len() > limit {
+            names.pop_last();
+            more = true;
+        }
+    }
+    Ok(Some((names, more)))
+}
+
+/// Delete the orphans among `ids` (snapshot stems in `dir`); returns the
+/// number removed.
+async fn reap_orphan_chunk(
+    store: &Arc<Store>,
+    dir: &Path,
+    ids: Vec<String>,
+) -> anyhow::Result<usize> {
+    let live = store.existing_event_ids(&ids).await?;
+    let mut stale = Vec::new();
+    for id in ids.into_iter().filter(|id| !live.contains(id)) {
+        let path = dir.join(format!("{id}.jpg"));
+        match tokio::fs::metadata(&path).await {
+            Ok(m) => {
+                // An unreadable mtime is treated as fresh: keep the file.
+                let age = m.modified().ok().and_then(|t| t.elapsed().ok());
+                if age.is_some_and(|a| a >= SNAPSHOT_PUBLISH_GRACE) {
+                    stale.push(id);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => warn!(path = %path.display(), error = %e, "pressure: snapshot stat failed"),
+        }
+    }
+    // Re-confirm at deletion time: the row may have landed since the first lookup.
+    let live = store.existing_event_ids(&stale).await?;
+    let mut reclaimed = 0;
+    for id in stale.into_iter().filter(|id| !live.contains(id)) {
+        let path = dir.join(format!("{id}.jpg"));
         match tokio::fs::remove_file(&path).await {
             Ok(()) => {
                 debug!(event = %id, "pressure: reclaimed orphan snapshot");
@@ -2018,6 +2138,16 @@ mod tests {
         );
     }
 
+    /// Backdate a snapshot past [`SNAPSHOT_PUBLISH_GRACE`].
+    fn age_snapshot(path: &Path) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
+    }
+
     /// The pressure ladder's snapshot tier reaps only JPEGs whose
     /// `events` row is gone; a snapshot for a live event is kept.
     #[tokio::test]
@@ -2056,8 +2186,12 @@ mod tests {
             .await
             .unwrap();
 
-        let reclaimed = sweep_orphan_snapshots(&store, &snaps).await.unwrap();
-        assert_eq!(reclaimed, 1, "only the orphan snapshot is reclaimed");
+        age_snapshot(&snaps.join(format!("{orphan}.jpg")));
+        let sweep = sweep_orphan_snapshots(&store, &snaps, &mut String::new())
+            .await
+            .unwrap();
+        assert_eq!(sweep.reclaimed, 1, "only the orphan snapshot is reclaimed");
+        assert!(sweep.complete, "a short directory is fully scanned");
         assert!(
             snaps.join(format!("{live}.jpg")).exists(),
             "live event's snapshot is kept"
@@ -2066,6 +2200,86 @@ mod tests {
             !snaps.join(format!("{orphan}.jpg")).exists(),
             "orphan snapshot removed"
         );
+    }
+
+    /// BUG-393: more live snapshots than one pass's candidate budget
+    /// must not hide a later orphan. Directory order is unspecified, so
+    /// the live files vastly outnumber the budget and the orphan must
+    /// still be reached by repeated sweeps.
+    #[tokio::test]
+    async fn snapshot_sweep_advances_past_live_prefix() {
+        use nexus_store::EventStore as _;
+        use nexus_types::{AlertEvent, Artifacts, Severity};
+
+        let (store, dir, _clips_dir) = build_store_with_mixed_clips(1, 0, 0).await;
+        let snaps = dir.path().join("snapshots");
+        tokio::fs::create_dir_all(&snaps).await.unwrap();
+
+        let mut live_ids = Vec::new();
+        for _ in 0..1000 {
+            let id = uuid::Uuid::now_v7();
+            let ev = AlertEvent {
+                event_id: id,
+                camera_id: 1,
+                rule_id: "r1".into(),
+                track_id: Some(1),
+                label: "person".into(),
+                severity: Severity::High,
+                bbox: None,
+                frame_id: 1,
+                captured_at: chrono::Utc::now(),
+                trace_id: "t".into(),
+                artifacts: Artifacts::default(),
+                context: serde_json::Map::new(),
+                frame_w: 0,
+                frame_h: 0,
+            };
+            store.record_event(&ev).await.unwrap();
+            tokio::fs::write(snaps.join(format!("{id}.jpg")), b"x")
+                .await
+                .unwrap();
+            live_ids.push(id);
+        }
+        let orphan = uuid::Uuid::now_v7();
+        let orphan_path = snaps.join(format!("{orphan}.jpg"));
+        tokio::fs::write(&orphan_path, b"x").await.unwrap();
+        age_snapshot(&orphan_path);
+
+        let mut cursor = String::new();
+        for _ in 0..40 {
+            sweep_orphan_snapshots(&store, &snaps, &mut cursor)
+                .await
+                .unwrap();
+        }
+        assert!(
+            !orphan_path.exists(),
+            "orphan behind >64 live snapshots is eventually reclaimed"
+        );
+        for id in live_ids {
+            assert!(snaps.join(format!("{id}.jpg")).exists(), "live {id} kept");
+        }
+    }
+
+    /// The supervisor writes the JPEG before it commits the event row, so
+    /// a just-written snapshot with no row yet is pending publication,
+    /// not an orphan; an old one with no row is reclaimed.
+    #[tokio::test]
+    async fn snapshot_sweep_preserves_pending_publication() {
+        let (store, dir, _clips_dir) = build_store_with_mixed_clips(1, 0, 0).await;
+        let snaps = dir.path().join("snapshots");
+        tokio::fs::create_dir_all(&snaps).await.unwrap();
+
+        let pending = snaps.join(format!("{}.jpg", uuid::Uuid::now_v7()));
+        let stale = snaps.join(format!("{}.jpg", uuid::Uuid::now_v7()));
+        tokio::fs::write(&pending, b"x").await.unwrap();
+        tokio::fs::write(&stale, b"x").await.unwrap();
+        age_snapshot(&stale);
+
+        sweep_orphan_snapshots(&store, &snaps, &mut String::new())
+            .await
+            .unwrap();
+        assert!(pending.exists(), "snapshot pending its event row is kept");
+        assert!(!stale.exists(), "stale rowless snapshot is reclaimed");
     }
 
     /// Tier 3 of the reclaim ladder: a quarantined (corrupt) clip is
@@ -2119,7 +2333,7 @@ mod tests {
         };
         let bus: Arc<dyn Bus> = Arc::new(nexus_bus::BroadcastBus::new(64));
         let mut cursor = 0usize;
-        pressure_reclaim(&cfg, &store, &bus, &mut cursor)
+        pressure_reclaim(&cfg, &store, &bus, &mut cursor, &mut String::new())
             .await
             .unwrap();
 
@@ -2134,6 +2348,168 @@ mod tests {
                 .unwrap()
                 .is_none(),
             "quarantined row cascade-deleted"
+        );
+    }
+
+    /// A reclaimable snapshot is taken before any footage is evicted, and
+    /// a directory error is an `Err`, not a "nothing to reclaim" result.
+    #[tokio::test]
+    async fn pressure_reclaim_takes_snapshots_before_footage() {
+        let (store, dir, clips_dir) = build_store_with_mixed_clips(1, 0, 1).await;
+        let snaps = dir.path().join("snapshots");
+        tokio::fs::create_dir_all(&snaps).await.unwrap();
+        let orphan = snaps.join(format!("{}.jpg", uuid::Uuid::now_v7()));
+        tokio::fs::write(&orphan, b"x").await.unwrap();
+        age_snapshot(&orphan);
+
+        let cfg = StorageSafetyConfig {
+            clips_dir,
+            snapshots_dir: Some(snaps.clone()),
+            low_watermark_pct: 15,
+            panic_watermark_pct: 5,
+            sample_interval: Duration::from_millis(20),
+        };
+        let bus: Arc<dyn Bus> = Arc::new(nexus_bus::BroadcastBus::new(64));
+        let mut rr = 0usize;
+        let mut cur = String::new();
+        assert!(pressure_reclaim(&cfg, &store, &bus, &mut rr, &mut cur)
+            .await
+            .unwrap());
+        assert!(!orphan.exists(), "orphan snapshot reclaimed first");
+        assert!(
+            store
+                .find_hard_evict_candidate(1, Utc::now())
+                .await
+                .unwrap()
+                .is_some(),
+            "footage untouched while a snapshot was reclaimable"
+        );
+
+        let not_a_dir = dir.path().join("file");
+        tokio::fs::write(&not_a_dir, b"x").await.unwrap();
+        assert!(sweep_orphan_snapshots(&store, &not_a_dir, &mut cur)
+            .await
+            .is_err());
+    }
+
+    /// A DB error mid-sweep must not advance the cursor past names that
+    /// were never reaped.
+    #[tokio::test]
+    async fn snapshot_sweep_db_error_leaves_cursor_unmoved() {
+        let (store, dir, _clips_dir) = build_store_with_mixed_clips(1, 0, 0).await;
+        let snaps = dir.path().join("snapshots");
+        tokio::fs::create_dir_all(&snaps).await.unwrap();
+        for _ in 0..200 {
+            tokio::fs::write(snaps.join(format!("{}.jpg", uuid::Uuid::now_v7())), b"x")
+                .await
+                .unwrap();
+        }
+        store.pool().close().await;
+        let mut cursor = String::new();
+        assert!(sweep_orphan_snapshots(&store, &snaps, &mut cursor)
+            .await
+            .is_err());
+        assert!(cursor.is_empty(), "cursor unmoved after a DB error");
+    }
+
+    /// Selection is the smallest names above the cursor regardless of
+    /// directory order (tests-after: the original RED was order-dependent).
+    #[tokio::test]
+    async fn scan_snapshot_names_returns_smallest_above_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in ["e", "b", "d", "a", "c", "f"] {
+            tokio::fs::write(dir.path().join(format!("{n}.jpg")), b"x")
+                .await
+                .unwrap();
+        }
+        tokio::fs::write(dir.path().join("a.txt"), b"x")
+            .await
+            .unwrap();
+        let (names, more) = scan_snapshot_names(dir.path(), "a", 3)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(names.into_iter().collect::<Vec<_>>(), ["b", "c", "d"]);
+        assert!(more);
+        let (names, more) = scan_snapshot_names(dir.path(), "d", 3)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(names.into_iter().collect::<Vec<_>>(), ["e", "f"]);
+        assert!(!more);
+    }
+
+    /// A snapshot that vanishes between scan and stat (concurrent removal
+    /// by the sink dispatcher) is tolerated.
+    #[tokio::test]
+    async fn reap_orphan_chunk_tolerates_vanished_file() {
+        let (store, dir, _clips_dir) = build_store_with_mixed_clips(1, 0, 0).await;
+        let n = reap_orphan_chunk(&store, dir.path(), vec!["gone".into()])
+            .await
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+
+    /// More live snapshots than one sweep's 512-name budget must not push
+    /// the ladder into footage eviction while an orphan is still ahead.
+    #[tokio::test]
+    async fn pressure_reclaim_keeps_sweeping_before_evicting_footage() {
+        use nexus_store::EventStore as _;
+        use nexus_types::{AlertEvent, Artifacts, Severity};
+
+        let (store, dir, clips_dir) = build_store_with_mixed_clips(1, 0, 1).await;
+        let snaps = dir.path().join("snapshots");
+        tokio::fs::create_dir_all(&snaps).await.unwrap();
+        for _ in 0..1100 {
+            let id = uuid::Uuid::now_v7();
+            store
+                .record_event(&AlertEvent {
+                    event_id: id,
+                    camera_id: 1,
+                    rule_id: "r1".into(),
+                    track_id: Some(1),
+                    label: "person".into(),
+                    severity: Severity::High,
+                    bbox: None,
+                    frame_id: 1,
+                    captured_at: chrono::Utc::now(),
+                    trace_id: "t".into(),
+                    artifacts: Artifacts::default(),
+                    context: serde_json::Map::new(),
+                    frame_w: 0,
+                    frame_h: 0,
+                })
+                .await
+                .unwrap();
+            tokio::fs::write(snaps.join(format!("{id}.jpg")), b"x")
+                .await
+                .unwrap();
+        }
+        let orphan = snaps.join(format!("{}.jpg", uuid::Uuid::now_v7()));
+        tokio::fs::write(&orphan, b"x").await.unwrap();
+        age_snapshot(&orphan);
+
+        let cfg = StorageSafetyConfig {
+            clips_dir,
+            snapshots_dir: Some(snaps),
+            low_watermark_pct: 15,
+            panic_watermark_pct: 5,
+            sample_interval: Duration::from_millis(20),
+        };
+        let bus: Arc<dyn Bus> = Arc::new(nexus_bus::BroadcastBus::new(64));
+        assert!(
+            pressure_reclaim(&cfg, &store, &bus, &mut 0usize, &mut String::new())
+                .await
+                .unwrap()
+        );
+        assert!(!orphan.exists(), "orphan reclaimed in the first step");
+        assert!(
+            store
+                .find_hard_evict_candidate(1, Utc::now())
+                .await
+                .unwrap()
+                .is_some(),
+            "no footage evicted while the sweep was incomplete"
         );
     }
 }
