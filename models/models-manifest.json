@@ -26,19 +26,19 @@
           "backend": "onnx",
           "path": "yolo26n_512x288.onnx",
           "preset": "512x288",
-          "sha256": "60c48606b6ae3e3e3c794780bb8d32faa23383a71f84705fb9e3d2783b085a71"
+          "sha256": "dfe281b9d283ef78439b3a8ae250816595f5e81cbc5377ec9b0cb72c917e436e"
         },
         {
           "backend": "onnx",
           "path": "yolo26n_1024x576.onnx",
           "preset": "1024x576",
-          "sha256": "2ce0f7841cfc9c6c614f2f5d31a00efa7dab1ff7a1319abbc4211b06578ea95c"
+          "sha256": "5273b8d5fa728fe3050402febd601fcb40640bf9398a8c32b9257bdf9e001301"
         },
         {
           "backend": "onnx",
           "path": "yolo26n_1536x864.onnx",
           "preset": "1536x864",
-          "sha256": "488018d8b4de363056ca85f099db3b08b7c4b730aee1bfc5ea59931dc419c2a3"
+          "sha256": "a275afd0ae24dbc7f7d6e32759c42a833bd3796c1f9a6530cdcd553940d79ca6"
         },
         {
           "backend": "hef",
