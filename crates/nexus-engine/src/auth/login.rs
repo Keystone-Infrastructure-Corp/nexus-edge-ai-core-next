@@ -740,6 +740,8 @@ pub async fn post_refresh(
     // transaction (SPEC-114): a failure rolls both back, so the
     // old token stays usable and no successor escapes.
     let new_secret = new_refresh_secret()?;
+    #[cfg(test)]
+    rotate_barrier::wait(&row.chain_id).await;
     let rotated = state
         .store
         .rotate_refresh_token(
@@ -1112,6 +1114,32 @@ impl axum::extract::FromRef<LoginState> for std::sync::Arc<crate::admin_auth::Ad
 // ---------------------------------------------------------------------------
 // Tests (integration: spin up an axum Router against a tempdir store).
 // ---------------------------------------------------------------------------
+
+/// Test-only barrier between reading the live parent and rotating it, keyed
+/// by chain so other tests never wait on it (SPEC-114 race test).
+#[cfg(test)]
+mod rotate_barrier {
+    use std::collections::HashMap;
+    use std::sync::{Arc, LazyLock, Mutex};
+    use tokio::sync::Barrier;
+
+    static BARRIERS: LazyLock<Mutex<HashMap<String, Arc<Barrier>>>> =
+        LazyLock::new(Default::default);
+
+    pub(super) fn arm(chain_id: &str, parties: usize) {
+        BARRIERS
+            .lock()
+            .unwrap()
+            .insert(chain_id.to_string(), Arc::new(Barrier::new(parties)));
+    }
+
+    pub(super) async fn wait(chain_id: &str) {
+        let barrier = BARRIERS.lock().unwrap().get(chain_id).cloned();
+        if let Some(b) = barrier {
+            b.wait().await;
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1497,69 +1525,56 @@ mod tests {
     async fn concurrent_refresh_rotation_has_one_committed_successor() {
         let messages = Messages::default();
         let _log = tracing::subscriber::set_default(messages.clone());
-        let mut raced = false;
-        // The barrier makes the interleaving very likely, not certain, so
-        // repeat until the concurrent-loss branch is seen to run.
-        for _ in 0..10 {
-            let (state, store, _g) = fresh_state().await;
-            let first = login(&state).await;
+        let (state, store, _g) = fresh_state().await;
+        let first = login(&state).await;
 
-            // Barrier: hold SQLite's write lock so both requests finish their
-            // reads of the live parent and park at their first write. With
-            // the pool pre-opened, a connection stays busy mostly while a
-            // request waits on that lock (reads never block under WAL).
-            let warm: Vec<_> =
-                futures::future::join_all((0..3).map(|_| store.pool().acquire())).await;
-            drop(warm);
-            let held = store.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
-            let a = tokio::spawn({
-                let (s, t) = (state.clone(), first.refresh_token.clone());
-                async move { refresh(&s, &t).await }
-            });
-            let b = tokio::spawn({
-                let (s, t) = (state.clone(), first.refresh_token.clone());
-                async move { refresh(&s, &t).await }
-            });
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                while store.pool().size() - (store.pool().num_idle() as u32) < 3 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("both refreshes parked on the write lock");
-            held.rollback().await.unwrap();
-
-            let statuses = [a.await.unwrap(), b.await.unwrap()];
-            let ok = statuses.iter().filter(|s| **s == StatusCode::OK).count();
-            assert!(
-                ok <= 1,
-                "two refreshes of one token both succeeded: {statuses:?}"
-            );
-            assert!(
-                successor_count(&store).await <= 1,
-                "more than one successor committed for one parent"
-            );
-            // The loser is a replay of a consumed token: the documented
-            // policy revokes the whole chain.
-            let live: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM auth_refresh_tokens WHERE revoked_at IS NULL",
-            )
+        // Barrier: both requests have read the live parent before either
+        // rotates it, so the race happens on every run.
+        let chain_id: String = sqlx::query_scalar("SELECT chain_id FROM auth_refresh_tokens")
             .fetch_one(store.pool())
             .await
             .unwrap();
-            assert_eq!(live, 0, "replay must revoke the chain");
+        super::rotate_barrier::arm(&chain_id, 2);
+        let a = tokio::spawn({
+            let (s, t) = (state.clone(), first.refresh_token.clone());
+            async move { refresh(&s, &t).await }
+        });
+        let b = tokio::spawn({
+            let (s, t) = (state.clone(), first.refresh_token.clone());
+            async move { refresh(&s, &t).await }
+        });
+        let statuses = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            [a.await.unwrap(), b.await.unwrap()]
+        })
+        .await
+        .expect("both refreshes passed the barrier");
 
-            raced = messages
+        let ok = statuses.iter().filter(|s| **s == StatusCode::OK).count();
+        assert!(
+            ok <= 1,
+            "two refreshes of one token both succeeded: {statuses:?}"
+        );
+        assert!(
+            successor_count(&store).await <= 1,
+            "more than one successor committed for one parent"
+        );
+        // The loser is a replay of a consumed token: the documented
+        // policy revokes the whole chain.
+        let live: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM auth_refresh_tokens WHERE revoked_at IS NULL")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(live, 0, "replay must revoke the chain");
+        assert!(
+            messages
                 .0
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|m| m.contains("token consumed concurrently"));
-            if raced {
-                break;
-            }
-        }
-        assert!(raced, "no attempt reached the concurrent-loss branch");
+                .any(|m| m.contains("token consumed concurrently")),
+            "the losing request did not take the concurrent-loss branch"
+        );
     }
 
     #[tokio::test]
