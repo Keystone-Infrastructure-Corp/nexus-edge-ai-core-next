@@ -438,7 +438,17 @@ fn yolo26_select(pred: &Array2<f32>) -> Array2<f32> {
         .iter()
         .flat_map(|&a| (0..nc).map(move |c| (a, c)))
         .collect();
-    pairs.sort_by(|&(a1, c1), &(a2, c2)| scores[[a2, c2]].total_cmp(&scores[[a1, c1]]));
+    // NaN ranks last, so corrupt output cannot take a slot from a real score
+    // (stage 1 already ignores NaN: `f32::max` skips it).
+    let key = |a: usize, c: usize| {
+        let v = scores[[a, c]];
+        if v.is_nan() {
+            f32::NEG_INFINITY
+        } else {
+            v
+        }
+    };
+    pairs.sort_by(|&(a1, c1), &(a2, c2)| key(a2, c2).total_cmp(&key(a1, c1)));
     pairs.truncate(MAX_DET);
 
     let mut out = Array2::<f32>::zeros((pairs.len(), 6));
@@ -893,6 +903,17 @@ mod tests {
             &[(5, [10.0, 10.0, 60.0, 60.0], &[(0, f32::NAN), (2, 0.1)])],
         );
         assert!(decode(pred).is_empty());
+    }
+
+    #[test]
+    fn raw_yolo26_nan_pair_does_not_take_a_top_300_slot() {
+        // Anchor 0 holds a NaN and a 0.9; anchors 1..=300 hold a 0.5, so
+        // 300 valid pairs survive stage 1 and must all be kept.
+        let nan_anchor = [(0, f32::NAN), (2, 0.9)];
+        let score = [(0, 0.5)];
+        let mut set: Vec<Anchor> = vec![(0, [0.0, 0.0, 10.0, 10.0], &nan_anchor[..])];
+        set.extend((1..=300).map(|i| (i, [0.0, 0.0, 10.0, 10.0], &score[..])));
+        assert_eq!(decode(raw(301, &set)).len(), 300);
     }
 
     #[test]
