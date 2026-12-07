@@ -13,7 +13,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 
-import { configureClient } from "@/api/client";
+import { configureClient, setTokens } from "@/api/client";
 import type { AuthUser, TokenResponse } from "@/api/types";
 import { useIdleLogout } from "@/lib/idle";
 
@@ -78,11 +78,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const setSessionFromTokens = useCallback((t: TokenResponse) => {
     const s = sessionFromTokens(t);
+    // Hand the client the new session now, not on the next effect, so a
+    // refresh still in flight for the old one is discarded (SPEC-114).
+    setTokens(s.access_token, s.refresh_token);
     saveSession(s);
     setSession(s);
   }, []);
 
   const clearSession = useCallback(() => {
+    setTokens(null, null);
     saveSession(null);
     setSession(null);
   }, []);

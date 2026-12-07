@@ -13,10 +13,13 @@
 //!   by its SHA-256 hash. The plaintext secret never enters
 //!   the store layer; the handler hashes first.
 //!
-//! * [`Store::mark_refresh_token_rotated`] — flips
-//!   `rotated_at` non-null, rendering the token single-use. A
-//!   second `mark_*` call on the same id is the replay
-//!   indicator.
+//! * [`Store::rotate_refresh_token`] — atomically consumes a
+//!   live parent and inserts its successor (SPEC-114); returns
+//!   `None` when the parent was already consumed, so at most
+//!   one rotation of a token ever commits.
+//!
+//! * [`Store::mark_refresh_token_rotated`] — unconditional
+//!   `rotated_at` flip (fixtures); never used to rotate.
 //!
 //! * [`Store::revoke_chain`] — sets `revoked_at` on EVERY row
 //!   that shares a `chain_id`. Called on replay detection and
@@ -45,11 +48,9 @@
 //!   engine's `auth::sessions` module. The store only persists
 //!   the refresh half.
 //!
-//! * **Enforce single-use semantics.** The handler must check
-//!   `rotated_at` and `revoked_at` and react accordingly.
-//!   Doing it here would require returning a side-channel
-//!   `was_already_rotated` flag and is easier to get wrong
-//!   than a plain handler-side `if`.
+//! * **Decide replay policy.** [`Store::rotate_refresh_token`]
+//!   only reports that the parent was no longer live; the
+//!   handler decides to revoke the chain and 401.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -170,36 +171,54 @@ impl Store {
         &self,
         token: NewRefreshToken<'_>,
     ) -> Result<RefreshToken, SessionsError> {
-        let res = sqlx::query(
-            "INSERT INTO auth_refresh_tokens \
-                (token_hash, user_id, chain_id, parent_id, expires_at, user_agent, ip, last_active_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(token.token_hash)
-        .bind(token.user_id)
-        .bind(token.chain_id)
-        .bind(token.parent_id)
-        .bind(token.expires_at.to_rfc3339())
-        .bind(token.user_agent)
-        .bind(token.ip)
-        .bind(Utc::now().to_rfc3339())
-        .execute(&self.pool)
-        .await;
-
-        let id = match res {
-            Ok(r) => r.last_insert_rowid(),
-            Err(sqlx::Error::Database(db)) if is_unique_violation(&*db) => {
-                return Err(SessionsError::TokenHashCollision);
-            }
-            Err(e) => return Err(SessionsError::Store(e.into())),
-        };
-
-        let row = sqlx::query(&format!("{REFRESH_SELECT_PREFIX_SQL} WHERE id = ?"))
-            .bind(id)
-            .fetch_one(&self.pool)
+        let mut conn = self
+            .pool
+            .acquire()
             .await
             .map_err(|e| SessionsError::Store(e.into()))?;
-        Ok(decode_refresh_token_row(row)?)
+        insert_refresh_row(&mut conn, token).await
+    }
+
+    /// SPEC-114 — single-use rotation in one `BEGIN IMMEDIATE`
+    /// transaction: consume `parent_id` only if it is still live
+    /// (not rotated, revoked, idle-revoked or expired at `now`),
+    /// then insert `successor`. `Ok(None)` means the parent was
+    /// no longer live — typically a concurrent use of the same
+    /// token won — and nothing was written. Any error rolls the
+    /// consumption back with the insert.
+    pub async fn rotate_refresh_token(
+        &self,
+        parent_id: RefreshTokenId,
+        now: DateTime<Utc>,
+        successor: NewRefreshToken<'_>,
+    ) -> Result<Option<RefreshToken>, SessionsError> {
+        let store = |e: sqlx::Error| SessionsError::Store(e.into());
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(store)?;
+        let consumed = sqlx::query(
+            "UPDATE auth_refresh_tokens \
+                SET rotated_at = ? \
+              WHERE id = ? \
+                AND rotated_at IS NULL \
+                AND revoked_at IS NULL \
+                AND idle_revoked_at IS NULL \
+                AND expires_at > ?",
+        )
+        .bind(now.to_rfc3339())
+        .bind(parent_id)
+        .bind(now.to_rfc3339())
+        .execute(&mut *tx)
+        .await
+        .map_err(store)?;
+        if consumed.rows_affected() == 0 {
+            return Ok(None); // dropping `tx` rolls back
+        }
+        let row = insert_refresh_row(&mut tx, successor).await?;
+        tx.commit().await.map_err(store)?;
+        Ok(Some(row))
     }
 
     /// Look up a refresh token by its SHA-256 hash. Returns
@@ -220,10 +239,9 @@ impl Store {
         }
     }
 
-    /// Flip `rotated_at` non-null. Idempotent at the SQL level
-    /// (a second call simply overwrites), but the handler must
-    /// detect "already rotated" via the prior `get_*` —
-    /// re-rotating without the replay-revoke is a bug.
+    /// Flip `rotated_at` non-null unconditionally. The refresh
+    /// handler uses [`Self::rotate_refresh_token`] instead; this
+    /// unconditional form must not back a rotation.
     pub async fn mark_refresh_token_rotated(
         &self,
         id: RefreshTokenId,
@@ -422,6 +440,42 @@ impl Store {
 // ---------------------------------------------------------------------------
 // Private helpers.
 // ---------------------------------------------------------------------------
+
+async fn insert_refresh_row(
+    conn: &mut sqlx::SqliteConnection,
+    token: NewRefreshToken<'_>,
+) -> Result<RefreshToken, SessionsError> {
+    let res = sqlx::query(
+        "INSERT INTO auth_refresh_tokens \
+            (token_hash, user_id, chain_id, parent_id, expires_at, user_agent, ip, last_active_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(token.token_hash)
+    .bind(token.user_id)
+    .bind(token.chain_id)
+    .bind(token.parent_id)
+    .bind(token.expires_at.to_rfc3339())
+    .bind(token.user_agent)
+    .bind(token.ip)
+    .bind(Utc::now().to_rfc3339())
+    .execute(&mut *conn)
+    .await;
+
+    let id = match res {
+        Ok(r) => r.last_insert_rowid(),
+        Err(sqlx::Error::Database(db)) if is_unique_violation(&*db) => {
+            return Err(SessionsError::TokenHashCollision);
+        }
+        Err(e) => return Err(SessionsError::Store(e.into())),
+    };
+
+    let row = sqlx::query(&format!("{REFRESH_SELECT_PREFIX_SQL} WHERE id = ?"))
+        .bind(id)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|e| SessionsError::Store(e.into()))?;
+    Ok(decode_refresh_token_row(row)?)
+}
 
 fn is_unique_violation(db: &dyn sqlx::error::DatabaseError) -> bool {
     db.code()

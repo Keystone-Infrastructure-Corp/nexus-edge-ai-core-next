@@ -43,8 +43,10 @@
 //! 2. Rejects (401 + revoke whole chain) if the row is already
 //!    rotated, already revoked, or past expiry.
 //! 3. Mints a new (access, refresh) pair.
-//! 4. Marks the old row `rotated_at = now` and writes the new
-//!    row with `parent_id = old.id` + the same `chain_id`.
+//! 4. In one transaction, marks the old row `rotated_at = now`
+//!    only if it is still live and writes the new row with
+//!    `parent_id = old.id` + the same `chain_id`. If another use
+//!    of the token committed first, this one is a replay.
 //!
 //! Replay → the second use of the same refresh secret finds a
 //! `rotated_at IS NOT NULL` row, calls `revoke_chain(chain_id)`
@@ -734,26 +736,39 @@ pub async fn post_refresh(
         ACCESS_TOKEN_TTL,
         Some(&row.chain_id),
     )?;
-    let (new_secret, new_row_id) = mint_refresh_row(
-        &state.store,
-        user.id,
-        &row.chain_id,
-        Some(row.id),
-        now,
-        &ip,
-        ua,
-    )
-    .await?;
-
-    // Mark old row rotated AFTER the new row exists — if the
-    // insert fails, the old row is still usable, so the SPA
-    // can retry without a forced re-login.
-    if let Err(e) = state.store.mark_refresh_token_rotated(row.id, now).await {
-        tracing::error!(
-            error = %e,
-            new_row_id,
-            "rotated insert succeeded but marking old row failed — replay window briefly open",
+    // Consume the parent and insert its successor in one
+    // transaction (SPEC-114): a failure rolls both back, so the
+    // old token stays usable and no successor escapes.
+    let new_secret = new_refresh_secret()?;
+    let rotated = state
+        .store
+        .rotate_refresh_token(
+            row.id,
+            now,
+            NewRefreshToken {
+                token_hash: &hash_refresh_secret(&new_secret),
+                user_id: user.id,
+                chain_id: &row.chain_id,
+                parent_id: Some(row.id),
+                expires_at: now + REFRESH_TOKEN_TTL,
+                user_agent: ua,
+                ip: Some(&ip),
+            },
+        )
+        .await?;
+    if rotated.is_none() {
+        // Another use of this token committed first (or the row
+        // died meanwhile): the same replay policy as above.
+        if let Err(e) = state.store.revoke_chain(&row.chain_id, now).await {
+            tracing::error!(error = %e, "failed to revoke chain on replay");
+        }
+        tracing::warn!(
+            chain_id = %row.chain_id,
+            user_id = row.user_id,
+            ip = %ip,
+            "refresh rejected: token consumed concurrently, chain revoked"
         );
+        return Err(AuthApiError::InvalidCredentials);
     }
 
     record_action_audit(
@@ -1403,6 +1418,180 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    // ----- refresh: atomic rotation (SPEC-114, BUG-388) -----
+
+    async fn login(state: &LoginState) -> TokenResponse {
+        let resp = build_app(state.clone())
+            .oneshot(json_request(
+                "/auth/login",
+                serde_json::json!({"username": ADMIN_USER, "password": ADMIN_PW}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        parse_token_response(resp).await
+    }
+
+    async fn refresh(state: &LoginState, token: &str) -> StatusCode {
+        build_app(state.clone())
+            .oneshot(json_request(
+                "/auth/refresh",
+                serde_json::json!({"refresh_token": token}),
+            ))
+            .await
+            .unwrap()
+            .status()
+    }
+
+    async fn exec(store: &Store, sql: &str) {
+        sqlx::query(sql)
+            .execute(store.pool())
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+
+    async fn successor_count(store: &Store) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM auth_refresh_tokens WHERE parent_id IS NOT NULL")
+            .fetch_one(store.pool())
+            .await
+            .unwrap()
+    }
+
+    async fn root_rotated(store: &Store) -> bool {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT rotated_at FROM auth_refresh_tokens WHERE parent_id IS NULL",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap()
+        .is_some()
+    }
+
+    #[tokio::test]
+    async fn concurrent_refresh_rotation_has_one_committed_successor() {
+        let (state, store, _g) = fresh_state().await;
+        let first = login(&state).await;
+
+        // Barrier: hold SQLite's write lock so both requests finish their
+        // reads of the live parent and park at their first write. With the
+        // pool pre-opened, a connection stays busy only while a request
+        // waits on that lock (reads never block under WAL), so three busy
+        // connections = both parked.
+        let warm: Vec<_> = futures::future::join_all((0..3).map(|_| store.pool().acquire())).await;
+        drop(warm);
+        let held = store.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let a = tokio::spawn({
+            let (s, t) = (state.clone(), first.refresh_token.clone());
+            async move { refresh(&s, &t).await }
+        });
+        let b = tokio::spawn({
+            let (s, t) = (state.clone(), first.refresh_token.clone());
+            async move { refresh(&s, &t).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while store.pool().size() - (store.pool().num_idle() as u32) < 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both refreshes parked on the write lock");
+        held.rollback().await.unwrap();
+
+        let statuses = [a.await.unwrap(), b.await.unwrap()];
+        let ok = statuses.iter().filter(|s| **s == StatusCode::OK).count();
+        assert!(
+            ok <= 1,
+            "two refreshes of one token both succeeded: {statuses:?}"
+        );
+        assert!(
+            successor_count(&store).await <= 1,
+            "more than one successor committed for one parent"
+        );
+        // The loser is a replay of a consumed token: the documented policy
+        // revokes the whole chain.
+        let live: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM auth_refresh_tokens WHERE revoked_at IS NULL")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(live, 0, "replay must revoke the chain");
+    }
+
+    #[tokio::test]
+    async fn refresh_rollback_returns_no_token() {
+        let (state, store, _g) = fresh_state().await;
+        let first = login(&state).await;
+
+        // Failure while consuming the parent: no token may escape.
+        exec(
+            &store,
+            "CREATE TRIGGER inject_consume_fail BEFORE UPDATE OF rotated_at ON auth_refresh_tokens \
+             BEGIN SELECT RAISE(ABORT, 'injected'); END",
+        )
+        .await;
+        let status = refresh(&state, &first.refresh_token).await;
+        assert_ne!(status, StatusCode::OK, "a failed consume returned a token");
+        assert_eq!(successor_count(&store).await, 0);
+        assert!(!root_rotated(&store).await);
+        exec(&store, "DROP TRIGGER inject_consume_fail").await;
+
+        // Failure after consuming, while inserting the successor: the
+        // consumption rolls back with it. (A distinct trigger name: a pool
+        // connection with a stale schema cache rejects re-creating one.)
+        exec(
+            &store,
+            "CREATE TRIGGER inject_insert_fail BEFORE INSERT ON auth_refresh_tokens \
+             WHEN NEW.parent_id IS NOT NULL BEGIN SELECT RAISE(ABORT, 'injected'); END",
+        )
+        .await;
+        let status = refresh(&state, &first.refresh_token).await;
+        assert_ne!(status, StatusCode::OK, "a failed insert returned a token");
+        assert_eq!(successor_count(&store).await, 0);
+        assert!(
+            !root_rotated(&store).await,
+            "consumption survived a rollback"
+        );
+        exec(&store, "DROP TRIGGER inject_insert_fail").await;
+
+        // Nothing committed, so the client can retry the same token.
+        assert_eq!(refresh(&state, &first.refresh_token).await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn refresh_keeps_rejecting_dead_parents_and_users() {
+        let (state, store, _g) = fresh_state().await;
+        let past = (Utc::now() - Duration::minutes(1)).to_rfc3339();
+        let idle = (Utc::now() - IDLE_TIMEOUT - Duration::minutes(1)).to_rfc3339();
+        let cases: [(&str, String); 4] = [
+            (
+                "expired",
+                format!("UPDATE auth_refresh_tokens SET expires_at = '{past}'"),
+            ),
+            (
+                "revoked",
+                format!("UPDATE auth_refresh_tokens SET revoked_at = '{past}'"),
+            ),
+            ("disabled", "UPDATE users SET disabled = 1".to_string()),
+            (
+                "idle",
+                format!(
+                    "UPDATE auth_refresh_tokens SET last_active_at = '{idle}', created_at = '{idle}'"
+                ),
+            ),
+        ];
+        for (name, sql) in cases {
+            exec(&store, "UPDATE users SET disabled = 0").await;
+            let t = login(&state).await;
+            exec(&store, &sql).await;
+            assert_eq!(
+                refresh(&state, &t.refresh_token).await,
+                StatusCode::UNAUTHORIZED,
+                "{name} parent refreshed"
+            );
+            assert_eq!(successor_count(&store).await, 0, "{name} left a successor");
+        }
     }
 
     // ----- logout -----
