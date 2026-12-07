@@ -33,9 +33,11 @@
 # MODES (arg1 is a fixed subcommand — the sudoers `*` matches it plus the
 # version, but this script validates both strictly before doing anything):
 #
-#   apply  <version>   Full OTA apply. Extract the staged tarball
-#                      (/opt/nexus/staging/update.tar.gz) into
-#                      /opt/nexus/releases, verify releases/<version>/
+#   apply  <version>   Full OTA apply. Authenticate the staged tarball
+#                      (/opt/nexus/staging/update.tar.gz) against its
+#                      staged signed manifest and the root-owned key
+#                      (claim_verified_release), extract the verified copy
+#                      into /opt/nexus/releases, verify releases/<version>/
 #                      materialised, apply the release's privileged root-side
 #                      bits (apt deps + journald cap, via nexus-apply-deps,
 #                      WITHOUT pruning), flip /opt/nexus/current → the new
@@ -111,11 +113,17 @@ version="${2:-}"
 prefix="${NEXUS_PREFIX:-/opt/nexus}"
 releases_dir="$prefix/releases"
 current_link="$prefix/current"
-staged_tarball="$prefix/staging/update.tar.gz"
+# Engine-writable: the engine stages the archive plus the signed manifest it
+# verified (canonical bytes and base64 signature) here, as `nexus`.
+staging_dir="$prefix/staging"
 apply_deps="/usr/local/sbin/nexus-apply-deps"
 # Holds install-state.json, which `install.sh --rollback` reads. Same
 # test-only override rule as NEXUS_PREFIX.
 config_dir="${NEXUS_CONFIG_DIR:-/etc/nexus}"
+# The root-owned trust anchor `apply` verifies the staged manifest against.
+# Only scripts/install.sh writes it, never an OTA: a release must not vouch for
+# itself (SPEC-111).
+trust_key="$config_dir/release-signing-ed25519-v1.pem"
 
 # Remote-shell (admin-granted support access) layout. `state_dir` is the
 # engine-writable tree the unprivileged `nexus` user stages handoff files in;
@@ -255,9 +263,10 @@ run_on_host_mounts() {
 # only installed by scripts/install.sh. That means a bug fixed in either script
 # could NEVER reach an already-installed box over the air — every fix required
 # a manual re-run of the installer per site. Refreshing them here closes that
-# gap without widening the trust boundary: the engine has already verified the
-# tarball's Ed25519 signature before invoking us, and we were about to execute
-# that same tree as root anyway.
+# gap without widening the trust boundary: claim_verified_release has already
+# authenticated these exact bytes against the root-owned key, and we were about
+# to execute that same tree as root anyway. The trust key itself is never
+# refreshed from a release.
 #
 # The copy is an atomic rename, NOT an in-place write: this script is currently
 # executing and bash reads it incrementally by file offset, so truncating the
@@ -358,26 +367,145 @@ restore_systemd_unit() {
     return 0
 }
 
+# ---- release authentication (BUG-394) ---------------------------------------
+# The engine verifies the signed manifest as `nexus`, but sudo lets `nexus`
+# call us directly, so nothing it staged is trusted here. Before ANY privileged
+# side effect: check our own trust prerequisites, copy the staged inputs into a
+# root-only dir without following links (the engine can rewrite staging at any
+# moment), verify the Ed25519 signature over the canonical manifest bytes with
+# the root-owned key, require the manifest's version and artifact SHA-256 to
+# match this apply and the claimed copy, and vet every archive entry. Only the
+# claimed copy is extracted afterwards.
+claim_dir=""
+claimed_tarball=""
+claim_verified_release() {
+    claim_dir="$(mktemp -d -p "$prefix" .apply.XXXXXX)" \
+        || die "could not create a root-only claim dir under $prefix"
+    trap 'rm -rf "$claim_dir"' EXIT
+    python3 -I - "$version" "$staging_dir" "$claim_dir" "$trust_key" "$(dirname "$trust_key")" \
+        "$0" "$(dirname "$0")" "$prefix" "$releases_dir" <<'PY' || die "release $version failed authentication; nothing was changed"
+import base64, hashlib, json, os, stat, subprocess, sys, tarfile
+
+version, staging, claim, key, *trusted = sys.argv[1:]
+trusted = [key, *trusted]
+
+def die(msg):
+    sys.exit(f"nexus-apply-release: ERROR: {msg}")
+
+# Trust material and the dirs we write through: no links, owned by us (root
+# under sudo), writable by nobody else.
+for path in trusted:
+    try:
+        st = os.lstat(path)
+    except OSError as e:
+        die(f"trust prerequisite {path}: {e.strerror}")
+    if stat.S_ISLNK(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o022:
+        die(f"trust prerequisite {path} must be a non-link owned by uid {os.geteuid()} and not group/other-writable")
+
+def claim_file(name, limit):
+    """Copy a staged file without following a link; return (bytes or None, sha256)."""
+    try:
+        fd = os.open(os.path.join(staging, name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as e:
+        die(f"cannot claim staged {name}: {e.strerror}")
+    digest, total, small = hashlib.sha256(), 0, []
+    with os.fdopen(fd, "rb") as src:
+        if not stat.S_ISREG(os.fstat(src.fileno()).st_mode):
+            die(f"staged {name} is not a regular file")
+        out = os.open(os.path.join(claim, name), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(out, "wb") as dst:
+            for chunk in iter(lambda: src.read(1 << 20), b""):
+                total += len(chunk)
+                if limit and total > limit:
+                    die(f"staged {name} is larger than {limit} bytes")
+                digest.update(chunk)
+                dst.write(chunk)
+                if limit:
+                    small.append(chunk)
+    return (b"".join(small) if limit else None), digest.hexdigest()
+
+manifest, _ = claim_file("update.manifest.json", 64 << 10)
+signature, _ = claim_file("update.manifest.sig", 4 << 10)
+_, artifact_sha256 = claim_file("update.tar.gz", 0)
+
+try:
+    sig = base64.b64decode(signature.strip(), validate=True)
+except ValueError:
+    die("staged signature is not base64")
+sig_path = os.path.join(claim, "manifest.sig.bin")
+with open(sig_path, "wb") as f:
+    f.write(sig)
+# Ed25519 over the raw canonical bytes, the same openssl call install.sh uses.
+verify = subprocess.run(
+    ["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", key, "-rawin",
+     "-in", os.path.join(claim, "update.manifest.json"), "-sigfile", sig_path],
+    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+if verify.returncode != 0:
+    die("manifest signature does not verify against the root-owned release key")
+
+# Signed, so the orchestrator wrote it; still insist on the canonical v1
+# contract of cloud_update::canonical_bytes before reading fields from it.
+fields = json.loads(manifest)
+v1 = {"artifact_sha256", "artifact_url", "channel", "max_wire_v",
+      "min_engine_version_to_apply", "min_wire_v", "version"}
+if (not isinstance(fields, dict) or set(fields) != v1
+        or json.dumps(fields, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode() != manifest):
+    die("manifest is not the canonical v1 manifest")
+if fields["version"] != version:
+    die(f"manifest is signed for version {fields['version']!r}, not {version!r}")
+if not isinstance(fields["artifact_sha256"], str) or fields["artifact_sha256"].strip().lower() != artifact_sha256:
+    die("staged archive does not match the signed artifact_sha256")
+
+# Every entry stays inside <version>/: relative, no `..`, links that only
+# descend from their own directory, nothing but files, dirs and links.
+with tarfile.open(os.path.join(claim, "update.tar.gz"), "r:gz") as tf:
+    for m in tf:
+        name = m.name.rstrip("/")
+        parts = name.split("/")
+        if name.startswith("/") or ".." in parts or parts[0] != version:
+            die(f"archive entry escapes releases/{version}/: {m.name!r}")
+        if name == version and not m.isdir():
+            die(f"archive entry {m.name!r} must be a directory")
+        if m.issym() or m.islnk():
+            link = m.linkname.split("/")
+            if m.linkname.startswith("/") or ".." in link or (m.islnk() and link[0] != version):
+                die(f"archive link {m.name!r} -> {m.linkname!r} leaves releases/{version}/")
+        elif not (m.isreg() or m.isdir()):
+            die(f"archive entry {m.name!r} is not a file, directory or link")
+PY
+    claimed_tarball="$claim_dir/update.tar.gz"
+    log "authenticated release $version (signed manifest, artifact sha256, archive entries)"
+}
+
 do_apply() {
     validate_version
     resolve_release_path
-    [[ -r "$staged_tarball" ]] || die "staged tarball not found: $staged_tarball"
     install -d -m 0755 "$releases_dir" 2>/dev/null || true
+    claim_verified_release
 
-    # Extract the staged tarball. Its single top-level dir is the bare
-    # <version>, so (no --strip-components) the tree lands at
-    # releases/<version>/. --no-same-owner: as root, tar would otherwise
-    # restore the archive's uid, which older tarballs carry as the CI
-    # runner's 1001 = nexus-remote on a box (BUG-338).
-    if ! tar --no-same-owner -xzf "$staged_tarball" -C "$releases_dir"; then
-        die "tar extract failed: $staged_tarball -> $releases_dir"
+    # Extract the claimed copy into a fresh root-only dir, then move the tree
+    # into place (as install.sh does), so nothing already on disk can redirect
+    # a write. Its single top-level dir is the bare <version>.
+    # --no-same-owner: as root, tar would otherwise restore the archive's uid,
+    # which older tarballs carry as the CI runner's 1001 = nexus-remote on a
+    # box (BUG-338).
+    local fresh="$claim_dir/tree"
+    mkdir "$fresh"
+    if ! tar --no-same-owner -xzf "$claimed_tarball" -C "$fresh"; then
+        die "tar extract failed: $claimed_tarball -> $fresh"
     fi
+    rm -f "$claimed_tarball"
+    [[ -d "$fresh/$version" && ! -L "$fresh/$version" ]] \
+        || die "extracted release dir missing: $version (tarball top-level != bare version?)"
+    # A same-version tree left by an earlier attempt goes with the claim dir.
+    if [[ -e "$release_path" || -L "$release_path" ]]; then
+        mv -T "$release_path" "$claim_dir/replaced" || die "could not move aside $release_path"
+    fi
+    mv -T "$fresh/$version" "$release_path" || die "could not move the release into $release_path"
     # Also take back releases kept for rollback that older appliers extracted
     # with the archive's owners; -h so a planted symlink is not followed.
     chown -hR root:root "$releases_dir" \
         || die "could not chown $releases_dir to root"
-    [[ -d "$release_path" ]] \
-        || die "extracted release dir missing: $release_path (tarball top-level != bare version?)"
     log "extracted release: $release_path"
 
     # Pick up any applier fix shipped in this release before we use the deps

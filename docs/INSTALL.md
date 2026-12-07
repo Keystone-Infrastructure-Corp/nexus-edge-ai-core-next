@@ -1356,13 +1356,19 @@ the cloud:
 2. **`fetching_artifact`** — the tarball is downloaded and its
    SHA-256 is checked against the manifest digest (`digest_mismatch`
    on any deviation).
-3. **`draining` → `restarting`** — the release is extracted into
-   `/opt/nexus/releases/<version>/`, `/opt/nexus/current` is flipped,
-   and `nexus-engine` is restarted. These three privileged actions
-   are the **only** things the `nexus` user may do as root, gated by
-   [/etc/sudoers.d/nexus-update](../deploy/sudoers.d/nexus-update),
-   which whitelists exactly those commands and nothing else. The
-   restart sends `SIGTERM`; the systemd unit's `TimeoutStopSec=30s`
+3. **`draining` → `restarting`** — the engine stages the tarball with
+   the signed manifest and calls the root-owned applier
+   `/usr/local/sbin/nexus-apply-release`, the **only** command the
+   `nexus` user may run as root
+   ([/etc/sudoers.d/nexus-update](../deploy/sudoers.d/nexus-update)).
+   The applier trusts nothing the engine staged: it copies the staged
+   files into a root-only directory, re-verifies the Ed25519 signature
+   with its own root-owned key
+   (`/etc/nexus/release-signing-ed25519-v1.pem`), checks the signed
+   version and SHA-256 against this apply and every archive entry
+   against the release root, and only then extracts the release into
+   `/opt/nexus/releases/<version>/`, flips `/opt/nexus/current` and
+   restarts `nexus-engine`. The restart sends `SIGTERM`; the systemd unit's `TimeoutStopSec=30s`
    gives in-flight clip recordings time to finalise (EOS + mux)
    before exit — no truncated MP4s.
 4. **`verifying_health` → `success`** — after the restart the new
@@ -1376,6 +1382,40 @@ known-good release still on disk (`previous_good`) — no cloud
 round-trip required. The cloud can also request a rollback
 explicitly via `update_rollback`; both paths reuse the same
 locally-cached, already-verified previous release (no re-download).
+
+**The applier's trust key and existing appliances.** Only `install.sh`,
+run by an operator from a release they chose, installs the applier and
+its key; an OTA never writes the key, so no release can vouch for
+itself. Without the key (or with a key, applier or directory that is
+not root-owned or is group/other-writable) the applier refuses every
+`apply` before touching anything, and the engine reports
+`failed:apply_failed`. `reflip` and `prune` need no key, so rollback
+keeps working.
+
+An appliance installed before this check first receives the new applier
+through an OTA applied by its **old** applier, which copies it into
+`/usr/local/sbin` without authenticating it. That copy proves nothing,
+and with no key installed the box refuses every later OTA. To bring an
+existing appliance onto the trusted path, an operator re-runs the
+installer from a fresh download of the release (the bootstrap checks
+the tarball's SHA-256; `NEXUS_REQUIRE_SIGNATURE=1` makes `install.sh`
+also require the signed release manifest):
+
+```bash
+curl -fsSL https://github.com/Keystone-Infrastructure-Corp/nexus-edge-ai-core-next/releases/download/vX.Y.Z/bootstrap.sh \
+    | sudo NEXUS_REQUIRE_SIGNATURE=1 bash -s -- --version vX.Y.Z --keep-config
+```
+
+Pick a version that is not already under `/opt/nexus/releases/`:
+`install.sh` reuses an existing release directory instead of the
+downloaded tarball. This reinstalls the applier, the deps wrapper and
+the trust key from that release. Do not
+run `/opt/nexus/current/scripts/install.sh` for this step: that tree
+arrived through the unauthenticated path. Re-running the installer
+restores the root helpers but cannot prove an appliance whose `nexus`
+account was already compromised is otherwise clean. Rotating the
+signing key likewise needs this installer run on every appliance
+before the cloud signs with the new key.
 
 **Prerequisites / notes:**
 

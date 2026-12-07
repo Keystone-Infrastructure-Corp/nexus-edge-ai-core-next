@@ -454,6 +454,7 @@ install_apply_deps_wrapper "$RELEASE_DIR"
 # lets the sudoers grant stay a frozen, argv-independent wildcard.
 
 install_apply_release_wrapper "$RELEASE_DIR"
+install_release_trust_key "$RELEASE_DIR"
 
 # --- Remote-support diagnostic wrapper (ADR-066) ------------------------------
 # Root-owned wrapper (/usr/local/sbin/nexus-diag) — the ONE command the support

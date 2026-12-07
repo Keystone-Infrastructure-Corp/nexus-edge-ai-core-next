@@ -308,6 +308,15 @@ Dev/test notes:
   in un-provisioned builds → every assignment fails
   `signature_invalid`. To exercise the full path locally, override
   with a test key via `NEXUS_RELEASE_SIGNING_PUBKEY_PEM`.
+- The applier re-verifies the staged manifest itself (SPEC-111)
+  against `/etc/nexus/release-signing-ed25519-v1.pem`, which only
+  `install.sh` installs from
+  [`deploy/release-signing-ed25519-v1.pem`](../deploy/release-signing-ed25519-v1.pem)
+  (the engine embeds the same file). A test key set through
+  `NEXUS_RELEASE_SIGNING_PUBKEY_PEM` must also be installed there,
+  root-owned, or `apply` refuses. `bash
+  scripts/tests/apply-release-authenticity.test.sh` needs root on
+  Linux (CI runs it with `sudo`; locally use a throwaway container).
 - Crash-loop auto-rollback fires after the **3rd** consecutive
   post-restart version mismatch (`crash_count >= 3`), self-issuing a
   local `handle_rollback` to `previous_good` with `actor_token: None`

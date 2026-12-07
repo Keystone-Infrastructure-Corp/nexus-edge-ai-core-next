@@ -112,3 +112,52 @@ fn tts_payload_drops_macos_metadata() {
         );
     }
 }
+
+/// SPEC-111. The applier refuses every `apply` without its root-owned trust
+/// key, so the release must ship it and only the installer may install it.
+#[test]
+fn release_ships_the_applier_trust_key_and_only_the_installer_installs_it() {
+    let key = "release-signing-ed25519-v1.pem";
+    let wf = read(".github/workflows/release.yml");
+    assert!(
+        wf.contains(&format!("cp deploy/{key} \\\n"))
+            && wf.contains(&format!("\"$R/etc-templates/{key}\"")),
+        "release.yml must ship deploy/{key} under etc-templates/"
+    );
+    let common = read("scripts/lib/install-common.sh");
+    assert!(
+        common.contains("install -o root -g root -m 0644 \"$src\" \"$target\"")
+            && common.contains(&format!("local target=\"$NEXUS_CONFIG_DIR/{key}\"")),
+        "install-common.sh must install the key root-owned into the config dir"
+    );
+    assert!(
+        read("scripts/install.sh").contains("install_release_trust_key \"$RELEASE_DIR\""),
+        "install.sh must install the trust key"
+    );
+    let applier = read("deploy/nexus-apply-release");
+    assert!(
+        applier.contains(&format!("trust_key=\"$config_dir/{key}\"")),
+        "the applier must read the key the installer writes"
+    );
+    // The applier verifies with the key but never writes it.
+    assert!(
+        !applier.lines().any(|l| l.contains("$trust_key")
+            && (l.contains("install ") || l.contains("cp ") || l.contains("mv "))),
+        "the applier must never install or replace its own trust key"
+    );
+    let apply = applier
+        .split("do_apply() {")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .expect("do_apply body");
+    let claim = apply
+        .find("claim_verified_release")
+        .expect("do_apply must authenticate the release");
+    let extract = apply
+        .find("tar --no-same-owner")
+        .expect("do_apply must extract");
+    assert!(
+        claim < extract,
+        "do_apply must authenticate before extracting"
+    );
+}

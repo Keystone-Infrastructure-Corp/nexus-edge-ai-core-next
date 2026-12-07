@@ -82,7 +82,7 @@ ensure_dirs() {
     install -d -o root                  -g root                  -m 0755 "$NEXUS_PREFIX/releases"
     # Phase 9 (M_OTA) — staging dir the OTA self-updater writes the
     # downloaded release tarball into before the privileged `sudo tar`
-    # extract (STAGED_TARBALL=/opt/nexus/staging/update.tar.gz, pinned in
+    # extract (STAGING_DIR=/opt/nexus/staging, pinned in
     # crates/nexus-engine/src/cloud_update.rs and the nexus-update sudoers
     # rule). Owned by the service user — unlike releases/ (root:root) — so
     # the engine, which runs as `nexus`, can write the tarball here itself;
@@ -3401,6 +3401,20 @@ install_apply_deps_wrapper() {
     install -d -o root -g root -m 0755 /usr/local/sbin
     install -o root -g root -m 0755 "$src" "$target"
     log "installed OTA runtime-dep wrapper: $target"
+}
+
+# SPEC-111. Install the trust anchor nexus-apply-release verifies every staged
+# OTA release against (root:root 0644). Only this operator-run installer writes
+# it, from the release the operator chose; an OTA never does, so no release can
+# vouch for itself. Without it the applier refuses every `apply` (fail-closed).
+install_release_trust_key() {
+    local release_dir="$1"
+    local src="$release_dir/etc-templates/release-signing-ed25519-v1.pem"
+    local target="$NEXUS_CONFIG_DIR/release-signing-ed25519-v1.pem"
+
+    [[ -r "$src" ]] || die "OTA release trust key not in release ($src); OTA apply would refuse every update"
+    install -o root -g root -m 0644 "$src" "$target"
+    log "installed OTA release trust key: $target"
 }
 
 # Phase 9 (M_OTA, frozen-privilege refactor). Install the pinned, root-owned
