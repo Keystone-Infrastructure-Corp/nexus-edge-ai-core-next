@@ -158,18 +158,12 @@ pub struct ColdReplicatorConfig {
     pub max_cold_upload_bytes: u64,
 }
 
-/// Maximum consecutive cold-upload failures before a clip is
-/// permanently quarantined out of the pending queue. After this many
-/// attempts the replicator stops retrying so one pathological clip
-/// (e.g. a backend that 4xx's a specific blob) can't burn the batch
-/// budget forever; an operator can re-clear `cold_quarantined` by
-/// hand once the root cause is fixed.
-const MAX_COLD_ATTEMPTS: i64 = 8;
-
 /// Backoff schedule indexed by attempt number. The Nth consecutive
 /// failure delays the next attempt by `COLD_BACKOFF[min(N, len) - 1]`,
 /// capping at 6 h so a transiently-unreachable backend is still
-/// retried a few times a day without hammering it every tick.
+/// retried a few times a day without hammering it every tick. A failing
+/// upload only backs off, never quarantines (BUG-395): one bad clip or
+/// backend still cannot monopolise a batch because its due time moves out.
 const COLD_BACKOFF: [Duration; 5] = [
     Duration::from_secs(60),          // attempt 1 → +1m
     Duration::from_secs(5 * 60),      // attempt 2 → +5m
@@ -178,22 +172,14 @@ const COLD_BACKOFF: [Duration; 5] = [
     Duration::from_secs(6 * 60 * 60), // attempt 5+ → +6h
 ];
 
-/// Compute the `(next_attempt_at, quarantined)` pair for a clip that
-/// just failed its `new_attempts`-th consecutive cold-upload attempt.
-/// At or past [`MAX_COLD_ATTEMPTS`] the clip is quarantined (no
-/// further attempts, so `next_attempt_at` is `None`); otherwise it is
-/// delayed by the matching [`COLD_BACKOFF`] step.
-fn cold_backoff_schedule(
-    new_attempts: i64,
-    now: chrono::DateTime<Utc>,
-) -> (Option<chrono::DateTime<Utc>>, bool) {
-    if new_attempts >= MAX_COLD_ATTEMPTS {
-        return (None, true);
-    }
+/// The `next_attempt_at` for a clip that just failed its
+/// `new_attempts`-th consecutive cold-upload attempt: the matching
+/// [`COLD_BACKOFF`] step, capped at its last entry.
+fn cold_backoff_schedule(new_attempts: i64, now: chrono::DateTime<Utc>) -> chrono::DateTime<Utc> {
     let idx = (new_attempts.max(1) as usize - 1).min(COLD_BACKOFF.len() - 1);
     let delay = chrono::Duration::from_std(COLD_BACKOFF[idx])
         .unwrap_or_else(|_| chrono::Duration::seconds(60));
-    (Some(now + delay), false)
+    now + delay
 }
 
 /// Subscriber payload for `topic::CLIP_CLOSED`. We only deserialise
@@ -590,23 +576,17 @@ async fn tick(
             Ok(()) => uploaded += 1,
             Err(e) => {
                 failed += 1;
-                // Schedule an exponential backoff (or quarantine past
-                // the attempt ceiling) so a clip that keeps failing
+                // Schedule an exponential backoff, capped at 6 h and never
+                // a quarantine (BUG-395), so a clip that keeps failing
                 // stops monopolising the batch on every tick. The
                 // increment is authoritative in SQL; we derive the
                 // schedule from the snapshot count + 1, which matches
                 // because there is exactly one replicator task.
                 let now = Utc::now();
                 let new_attempts = clip.cold_attempts + 1;
-                let (next_attempt_at, quarantine) = cold_backoff_schedule(new_attempts, now);
+                let next_attempt_at = cold_backoff_schedule(new_attempts, now);
                 if let Err(se) = store
-                    .record_cold_upload_failure(
-                        clip.id,
-                        now,
-                        &e.to_string(),
-                        next_attempt_at,
-                        quarantine,
-                    )
+                    .record_cold_upload_failure(clip.id, now, &e.to_string(), next_attempt_at)
                     .await
                 {
                     warn!(
@@ -616,13 +596,9 @@ async fn tick(
                     );
                     store.record_accounting_gap(Utc::now()).await;
                 }
-                if quarantine {
-                    quarantined += 1;
-                }
                 warn!(
                     clip_id = clip.id,
                     attempts = new_attempts,
-                    quarantined = quarantine,
                     error = %e,
                     "cold replicator: upload failed; backing off"
                 );
@@ -1663,7 +1639,7 @@ mod tests {
     /// schedules an exponential backoff (first delay = 60 s), so the
     /// clip is gated out of the pending set for the backoff window
     /// instead of being retried on every tick. One attempt is made,
-    /// the clip is NOT quarantined (1 < ceiling), and `put_count`
+    /// the clip is NOT quarantined, and `put_count`
     /// stays at 1 across the remaining ticks in the test window.
     #[tokio::test]
     async fn replicator_backs_off_failing_clip() {
@@ -1711,7 +1687,7 @@ mod tests {
         assert!(backed_off, "replicator should record a failure within 2s");
         let row = store.get_clip(clip_id).await.unwrap().unwrap();
         assert_eq!(row.cold_attempts, 1, "exactly one attempt before backoff");
-        assert!(!row.cold_quarantined, "one failure is below the ceiling");
+        assert!(!row.cold_quarantined, "a failed upload never quarantines");
         assert!(
             row.cold_next_attempt_at.is_some_and(|t| t > Utc::now()),
             "a future retry must be scheduled"
@@ -1723,27 +1699,21 @@ mod tests {
         );
     }
 
-    /// `cold_backoff_schedule` returns a future retry time below the
-    /// attempt ceiling and signals quarantine once the ceiling is
-    /// reached.
+    /// `cold_backoff_schedule` always returns a future retry and caps at
+    /// the last [`COLD_BACKOFF`] step; there is no attempt ceiling.
     #[test]
-    fn cold_backoff_schedule_quarantines_past_ceiling() {
+    fn cold_backoff_schedule_caps_and_never_gives_up() {
         let now = Utc::now();
-        // Below the ceiling: always a future retry, never quarantine.
-        for attempts in 1..MAX_COLD_ATTEMPTS {
-            let (next, quarantine) = cold_backoff_schedule(attempts, now);
-            assert!(!quarantine, "attempt {attempts} must not quarantine");
+        let cap = now + chrono::Duration::hours(6);
+        for attempts in [1, 7, 8, 9, 1000] {
+            let next = cold_backoff_schedule(attempts, now);
             assert!(
-                next.is_some_and(|t| t > now),
+                next > now,
                 "attempt {attempts} must schedule a future retry"
             );
+            assert!(next <= cap, "attempt {attempts} stays within the 6 h cap");
         }
-        // At/over the ceiling: quarantine, no further retry.
-        for attempts in [MAX_COLD_ATTEMPTS, MAX_COLD_ATTEMPTS + 1] {
-            let (next, quarantine) = cold_backoff_schedule(attempts, now);
-            assert!(quarantine, "attempt {attempts} must quarantine");
-            assert!(next.is_none(), "quarantined clip has no scheduled retry");
-        }
+        assert_eq!(cold_backoff_schedule(1000, now), cap);
     }
 
     /// When the cold replica is disabled (handle is NULL), the
@@ -3233,5 +3203,147 @@ mod tests {
             clip.cold_handle.is_some(),
             "the restarted uploader delivered it"
         );
+    }
+
+    /// Fail `n` ticks in a row against a healthy-looking backend whose
+    /// writes fail, forcing the persisted due time between ticks instead
+    /// of waiting out the backoff.
+    async fn fail_ticks(
+        store: &Arc<Store>,
+        clips_dir: &std::path::Path,
+        backend: &Arc<MockBackend>,
+        n: usize,
+    ) {
+        backend.set_fail(true);
+        for _ in 0..n {
+            sqlx::query("UPDATE motion_clips SET cold_next_attempt_at = NULL")
+                .execute(store.pool())
+                .await
+                .unwrap();
+            run_tick(store, clips_dir, backend).await;
+        }
+    }
+
+    /// BUG-395 — a valid clip whose backend probes healthy but whose writes
+    /// fail for more than eight attempts stays retryable, uploads once the
+    /// backend recovers, and is never treated as corrupt media on the way.
+    #[tokio::test]
+    async fn recoverable_upload_failures_remain_retryable_after_eight_attempts() {
+        let (store, clip_id, clips_dir, _dir) = seed_one_pending_clip().await;
+        store.write_cold_replica(Some("mock"), 0).await.unwrap();
+        let backend = MockBackend::new("mock", HealthStatus::Ok);
+        fail_ticks(&store, &clips_dir, &backend, 9).await;
+
+        let row = store.get_clip(clip_id).await.unwrap().unwrap();
+        assert!(
+            !row.cold_quarantined,
+            "retry exhaustion is not evidence of corrupt media"
+        );
+        assert_eq!(row.cold_attempts, 9, "every failure was recorded");
+        assert!(
+            row.cold_next_attempt_at.is_some_and(|t| t > Utc::now()),
+            "retry stays on the capped backoff"
+        );
+        assert_eq!(
+            store.cold_replica_stats().await.unwrap().pending_count,
+            1,
+            "still counted as pending backlog"
+        );
+
+        backend.set_fail(false);
+        sqlx::query("UPDATE motion_clips SET cold_next_attempt_at = NULL")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        run_tick(&store, &clips_dir, &backend).await;
+        let row = store.get_clip(clip_id).await.unwrap().unwrap();
+        assert!(
+            row.cold_handle.is_some(),
+            "uploaded after the backend recovered"
+        );
+        assert_eq!(store.cold_replica_stats().await.unwrap().pending_count, 0);
+    }
+
+    /// BUG-395 — retry exhaustion must not put a clip on the corrupt-media
+    /// tier of the pressure ladder; an outage still hits ordinary retention.
+    #[tokio::test]
+    async fn retry_exhaustion_is_not_corrupt_priority_eviction() {
+        let (store, clip_id, clips_dir, _dir) = seed_one_pending_clip().await;
+        store.write_cold_replica(Some("mock"), 0).await.unwrap();
+        let backend = MockBackend::new("mock", HealthStatus::Ok);
+        fail_ticks(&store, &clips_dir, &backend, 9).await;
+
+        assert!(
+            store
+                .find_largest_quarantined_hot_clip()
+                .await
+                .unwrap()
+                .is_none(),
+            "a retry-only failure is not corrupt-priority eviction"
+        );
+        let ordinary = store
+            .find_hard_evict_candidate(1, Utc::now() + ChronoDuration::days(1))
+            .await
+            .unwrap();
+        assert_eq!(
+            ordinary.map(|c| c.id),
+            Some(clip_id),
+            "ordinary retention can still reclaim it"
+        );
+    }
+
+    /// BUG-395 — a clip past eight failures sits out its backoff window
+    /// without blocking a healthy clip queued behind it.
+    #[tokio::test]
+    async fn exhausted_failing_clip_does_not_block_a_healthy_clip() {
+        let (store, bad_id, clips_dir, _dir) = seed_one_pending_clip().await;
+        store.write_cold_replica(Some("mock"), 0).await.unwrap();
+        let backend = MockBackend::new("mock", HealthStatus::Ok);
+        fail_ticks(&store, &clips_dir, &backend, 9).await;
+
+        let now = Utc::now();
+        let rel = "1/clip_0002.mp4".to_string();
+        let good_id = store
+            .open_clip(&NewClip {
+                camera_id: 1,
+                started_at: now - ChronoDuration::seconds(30),
+                hot_path: rel.clone(),
+                codec: "stub".into(),
+                container: "mp4".into(),
+                hot_handle: "local".into(),
+                frame_width: 960,
+                frame_height: 540,
+            })
+            .await
+            .unwrap();
+        tokio::fs::write(clips_dir.join(&rel), b"clip-bytes")
+            .await
+            .unwrap();
+        store
+            .close_clip(
+                good_id,
+                &ClipClose {
+                    ended_at: now,
+                    duration_ms: 1000,
+                    size_bytes: 10,
+                    hot_path: Some(rel),
+                    sha256: Some(format!("{:064x}", good_id)),
+                },
+            )
+            .await
+            .unwrap();
+
+        backend.set_fail(false);
+        let puts_before = backend.put_count();
+        run_tick(&store, &clips_dir, &backend).await;
+        assert_eq!(
+            backend.put_count(),
+            puts_before + 1,
+            "only the healthy clip is attempted; the failing one waits out its backoff"
+        );
+        let good = store.get_clip(good_id).await.unwrap().unwrap();
+        assert!(good.cold_handle.is_some());
+        let bad = store.get_clip(bad_id).await.unwrap().unwrap();
+        assert!(bad.cold_handle.is_none() && !bad.cold_quarantined);
     }
 }

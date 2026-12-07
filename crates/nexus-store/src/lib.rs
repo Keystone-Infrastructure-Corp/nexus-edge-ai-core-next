@@ -244,6 +244,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0042_recording_activity_diagnostics",
         include_str!("../migrations/0042_recording_activity_diagnostics.sql"),
     ),
+    (
+        "0043_requeue_retry_exhausted_clips",
+        include_str!("../migrations/0043_requeue_retry_exhausted_clips.sql"),
+    ),
 ];
 
 #[derive(Debug, Error)]

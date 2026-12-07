@@ -1439,7 +1439,7 @@ mod tests {
         at_seam.await.unwrap();
         drop(transfer);
         store
-            .record_cold_upload_failure(clip, t0, "boom", Some(t0 + Duration::hours(1)), false)
+            .record_cold_upload_failure(clip, t0, "boom", t0 + Duration::hours(1))
             .await
             .unwrap();
         resume.send(()).unwrap();

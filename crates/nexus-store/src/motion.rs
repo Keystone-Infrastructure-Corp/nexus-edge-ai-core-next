@@ -186,9 +186,10 @@ pub struct ClipRow {
     /// until it elapses.
     pub cold_next_attempt_at: Option<DateTime<Utc>>,
     /// When true the clip is permanently excluded from the cold-upload
-    /// queue — it either exceeded `MAX_COLD_ATTEMPTS` or was
-    /// pre-emptively skipped because its on-disk size exceeded the
-    /// cold-upload ceiling (corrupt byte-explosion guard).
+    /// queue because the clip itself is proven bad media: its on-disk
+    /// size exceeded the cold-upload ceiling (corrupt byte-explosion
+    /// guard) or the recorder found a damaged layout at close. Upload
+    /// failures never set it; they only back off (BUG-395).
     pub cold_quarantined: bool,
     /// Last cold-upload error string (for the admin UI / diagnostics),
     /// or `None` if never failed.
@@ -1432,22 +1433,21 @@ impl Store {
     /// Record a failed cold-upload attempt for backoff scheduling
     /// (migration 0023). Increments `cold_attempts` in SQL — which is
     /// authoritative even if the caller's `ClipRow` snapshot was
-    /// slightly stale — and stamps the error, the attempt time, the
-    /// caller-computed next-eligible time, and the quarantine flag.
+    /// slightly stale — and stamps the error, the attempt time and the
+    /// caller-computed next-eligible time.
     ///
-    /// The cold replicator owns the backoff *policy* (the schedule
-    /// and the attempt ceiling) and passes the derived
-    /// `next_attempt_at` / `quarantined` values; the store just
-    /// persists them atomically so a single UPDATE never leaves the
-    /// row half-written. SPEC-090 — the failure is counted in the same
+    /// The cold replicator owns the backoff *policy* (the schedule) and
+    /// passes the derived `next_attempt_at`; the store just persists it
+    /// atomically so a single UPDATE never leaves the row half-written.
+    /// A failed upload never quarantines: that flag means proven bad
+    /// media (BUG-395). SPEC-090 — the failure is counted in the same
     /// transaction.
     pub async fn record_cold_upload_failure(
         &self,
         clip_id: ClipId,
         now: DateTime<Utc>,
         error: &str,
-        next_attempt_at: Option<DateTime<Utc>>,
-        quarantined: bool,
+        next_attempt_at: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await?;
         let camera_id: CameraId = sqlx::query_scalar(
@@ -1455,15 +1455,13 @@ impl Store {
                 SET cold_attempts = cold_attempts + 1,
                     cold_last_attempt_at = ?,
                     cold_last_error = ?,
-                    cold_next_attempt_at = ?,
-                    cold_quarantined = ?
+                    cold_next_attempt_at = ?
               WHERE id = ?
               RETURNING camera_id",
         )
         .bind(now.to_rfc3339())
         .bind(error)
-        .bind(next_attempt_at.map(|t| t.to_rfc3339()))
-        .bind(quarantined as i64)
+        .bind(next_attempt_at.to_rfc3339())
         .bind(clip_id)
         .fetch_optional(&mut *tx)
         .await?
@@ -1600,9 +1598,10 @@ impl Store {
     }
 
     /// The largest quarantined clip still occupying hot storage.
-    /// Quarantined clips (`cold_quarantined = 1`) are corrupt
-    /// byte-explosions the cold replicator refuses to upload — pure
-    /// dead weight, often ~2 GiB each. Under disk pressure the
+    /// Quarantined clips (`cold_quarantined = 1`) are proven-bad media
+    /// (oversize byte-explosions, damaged layouts) the cold replicator
+    /// refuses to upload; an upload that merely keeps failing is never
+    /// quarantined (BUG-395). They are pure dead weight, often ~2 GiB each. Under disk pressure the
     /// storage-safety ladder reclaims these FIRST, biggest-first,
     /// because they free the most space for zero loss of usable
     /// footage. Global (not per-camera): the ladder wants the single
