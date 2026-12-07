@@ -1074,8 +1074,9 @@ mod tests {
         std::env::remove_var("NEXUS_RELEASE_SIGNING_PUBKEY_PEM");
     }
 
-    /// The applier exits 3 when it or another root helper is untrusted. That needs an operator install run, not a
-    /// retry, so the fleet must be able to tell it apart.
+    /// The applier exits 3 when it or another root helper is untrusted. That
+    /// needs an operator install run, not a retry, so the fleet must be able
+    /// to tell it apart.
     #[test]
     fn a_missing_trust_anchor_is_its_own_failure_code() {
         assert_eq!(apply_exit_failure(Some(3)), "trust_anchor_unavailable");

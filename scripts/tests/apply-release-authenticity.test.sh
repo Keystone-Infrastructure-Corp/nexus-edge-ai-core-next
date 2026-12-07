@@ -460,6 +460,26 @@ apply 0.6.0 && fail "next-ota: unsigned apply accepted after the transition"
 signed_stage "$src/next.tar.gz" 0.6.0
 apply 0.6.0 || fail "next-ota: signed apply failed: $(tr '\n' ' ' < "$work/log")"
 current_is 0.6.0 || fail "next-ota: current not flipped"
+# The residual window closes: that apply recorded 0.5.0 as the rollback
+# target, so the pre-SPEC-111 tree can no longer become current.
+[[ "$(recorded_previous_good)" == 0.5.0 ]] || fail "window: next apply did not record 0.5.0"
+reflip 0.1.0 && fail "window: reflip to the pre-SPEC-111 tree accepted after the next apply"
+current_is 0.6.0 || fail "window: current moved"
+
+# The post-health prune of the first SPEC-111 release keeps its recorded
+# pre-SPEC-111 rollback target.
+transition
+prune 0.1.0 || fail "transition-prune: exited $rc"
+[[ -d "$NEXUS_PREFIX/releases/0.1.0" ]] || fail "transition-prune: removed the recorded rollback target"
+[[ "$(recorded_previous_good)" == 0.1.0 ]] || fail "transition-prune: rollback target not kept in install-state"
+
+# Re-running deps for the release already current (only a direct call can)
+# must not clear the recorded rollback target.
+transition
+printf '{"current_version": "0.5.0", "previous_good_version": "0.1.0"}\n' > "$state"
+"$work/sbin/nexus-apply-deps" "$NEXUS_PREFIX/releases/0.5.0" --no-prune >"$work/log" 2>&1 \
+    || fail "same-version deps: exited non-zero"
+[[ "$(recorded_previous_good)" == 0.1.0 ]] || fail "same-version deps: cleared the rollback target"
 
 # --- crash-loop rollback of the first SPEC-111 release, then a forward OTA ----
 transition

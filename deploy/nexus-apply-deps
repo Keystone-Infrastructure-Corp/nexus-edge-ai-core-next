@@ -47,7 +47,9 @@
 #                 mode reflips to a pre-SPEC-111 tree only when it is this
 #                 root-recorded target, and the OTA that first ships SPEC-111 is
 #                 applied by an older applier that runs this wrapper (refreshed
-#                 from the release) but records nothing itself.
+#                 from the release) but records nothing itself. If the flip
+#                 then fails, the file names a release that is not current
+#                 until the next reflip or prune rewrites it.
 #
 # Every action is fixed, audited root code HERE — the signed release supplies
 # only DATA (apt list, journald config, which dirs exist), never new privileged
@@ -299,7 +301,9 @@ record_rollback_target() {
     if [[ -L "$current_link" ]]; then
         curv="$(basename "$(readlink -f "$current_link" 2>/dev/null || true)")"
     fi
-    [[ "$curv" != "$newv" && -d "$releases_dir/$curv" ]] || curv=""
+    # Nothing outgoing (a re-run for the release already current): keep the
+    # recorded target rather than clearing it.
+    [[ -n "$curv" && "$curv" != "$newv" && -d "$releases_dir/$curv" ]] || return 0
     if python3 -I -c '
 import json, os, sys
 path, cur, prev = sys.argv[1:4]

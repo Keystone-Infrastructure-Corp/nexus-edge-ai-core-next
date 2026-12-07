@@ -162,7 +162,7 @@ fn the_applier_embeds_the_release_key_the_engine_uses() {
 
 /// SPEC-111 review I1. `install.sh --tarball` used to reuse an existing
 /// `releases/<version>/`, a tree an earlier unauthenticated OTA may have
-/// planted, and install the trust key and root helpers from it. With a tarball
+/// planted, and install the root helpers from it. With a tarball
 /// the installer must always extract that tarball.
 #[test]
 fn installer_with_a_tarball_always_extracts_it() {

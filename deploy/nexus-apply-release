@@ -742,7 +742,9 @@ do_prune() {
     done
     shopt -u nullglob
     log "pruned $removed old release(s)"
-    record_install_state "${curv:-}"
+    # Record <version> as the rollback target only if it was kept: a tree a
+    # failed rm left behind must not become one.
+    version="${keep[$version]:+$version}" record_install_state "${curv:-}"
     return 0
 }
 
