@@ -28,7 +28,7 @@ use std::time::Duration;
 use clap::Parser;
 use reqwest::blocking::Client;
 use reqwest::StatusCode;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 #[path = "../time_sync.rs"]
 mod time_sync;
@@ -63,9 +63,61 @@ struct Cli {
     no_color: bool,
 
     /// Session access token, sent as `Authorization: Bearer` on every request.
-    /// The camera list (step 9.3) needs a login.
+    /// The camera list (step 9.3) needs a login. Without it the doctor signs a
+    /// short-lived token from the engine's admin secret file, when readable.
     #[arg(long, env = "NEXUS_DOCTOR_TOKEN", hide_env_values = true)]
     token: Option<String>,
+
+    /// The engine's admin secret file (`<state_dir>/admin-secret`), read only to
+    /// sign the step 9.3 token when no `--token` is given.
+    #[arg(
+        long,
+        env = "NEXUS_DOCTOR_ADMIN_SECRET_PATH",
+        default_value = DEFAULT_ADMIN_SECRET_PATH
+    )]
+    admin_secret_path: std::path::PathBuf,
+}
+
+const DEFAULT_ADMIN_SECRET_PATH: &str = "/var/lib/nexus/state/admin-secret";
+
+/// Lifetime of the token the doctor signs for itself.
+const DOCTOR_TOKEN_TTL_SECS: u64 = 300;
+
+/// The bearer the doctor sends: `explicit` when given, else an HS256 token
+/// signed with the engine's admin secret (no `role`, so the engine reads it as
+/// a legacy admin bearer, like the cloud passthrough's). `None` when the file
+/// is unreadable or empty: the doctor then runs unauthenticated, and step 9.3
+/// says so on a 401.
+fn doctor_token(explicit: Option<&str>, secret_path: &std::path::Path) -> Option<String> {
+    if let Some(t) = explicit {
+        return Some(t.to_owned());
+    }
+    let raw = std::fs::read_to_string(secret_path).ok()?;
+    let raw = raw.trim();
+    // Both layouts the engine reads: a JSON `{"secret": ...}` or the bare secret.
+    let secret = if raw.starts_with('{') {
+        serde_json::from_str::<Value>(raw)
+            .ok()?
+            .get("secret")?
+            .as_str()?
+            .to_owned()
+    } else {
+        raw.to_owned()
+    };
+    if secret.is_empty() {
+        return None;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    let claims = json!({ "sub": "nexus-doctor", "iat": now, "exp": now + DOCTOR_TOKEN_TTL_SECS });
+    jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+        &claims,
+        &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()),
+    )
+    .ok()
 }
 
 fn main() -> ExitCode {
@@ -73,7 +125,7 @@ fn main() -> ExitCode {
     let use_color = !cli.no_color && atty_stdout();
 
     let mut headers = reqwest::header::HeaderMap::new();
-    if let Some(t) = &cli.token {
+    if let Some(t) = doctor_token(cli.token.as_deref(), &cli.admin_secret_path) {
         match reqwest::header::HeaderValue::from_str(&format!("Bearer {t}")) {
             Ok(mut v) => {
                 v.set_sensitive(true);
@@ -607,12 +659,17 @@ fn fetch_cameras(client: &Client, base: &str) -> CameraSummary {
 fn build_cameras_outcome(cams: &CameraSummary) -> (Outcome, Vec<i64>) {
     if !cams.raw_ok {
         let msg = cams.error.clone().unwrap_or_else(|| "unknown".into());
+        let hint = if msg.starts_with("HTTP 401") {
+            "The camera list needs a login and the admin secret file was unreadable: run as the `nexus` user or pass `--token` (INSTALL.md §9, Troubleshooting)."
+        } else {
+            "INSTALL.md §11 row 1 (engine HTTP layer / store unhealthy)."
+        };
         let outcome = Outcome::fail(
             "9.3",
             "cameras_listed",
             "200 OK, JSON array of camera configs",
             msg,
-            "HTTP 401: the camera list needs a login, pass `--token` (a session access token). Otherwise INSTALL.md §11 row 1 (engine HTTP layer / store unhealthy).",
+            hint,
         );
         return (outcome, vec![]);
     }
@@ -1370,7 +1427,6 @@ fn atty_stdout() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -1432,6 +1488,98 @@ mod tests {
             "version": "test",
             "issues": issues,
         })
+    }
+
+    fn secret_file(contents: &str) -> tempfile::NamedTempFile {
+        use std::io::Write;
+        let mut f = tempfile::NamedTempFile::new().expect("temp file");
+        f.write_all(contents.as_bytes()).expect("write secret");
+        f
+    }
+
+    /// Verifies `token` as the engine does (HS256, `exp` checked) and returns
+    /// its claims.
+    fn decode_with(token: &str, secret: &str) -> Option<Value> {
+        jsonwebtoken::decode::<Value>(
+            token,
+            &jsonwebtoken::DecodingKey::from_secret(secret.as_bytes()),
+            &jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256),
+        )
+        .ok()
+        .map(|d| d.claims)
+    }
+
+    /// Step 9.3 needs a login (SPEC-110): with no `--token` the doctor signs
+    /// one from the admin secret file, trimming its trailing newline as the
+    /// engine does, in either layout the engine accepts.
+    #[test]
+    fn the_doctor_signs_a_short_lived_token_from_the_admin_secret() {
+        for (layout, contents) in [
+            ("plain", "doctor-test-secret\n"),
+            ("json", "{\"secret\":\"doctor-test-secret\"}\n"),
+        ] {
+            let f = secret_file(contents);
+            let token = doctor_token(None, f.path())
+                .unwrap_or_else(|| panic!("{layout}: no token signed from a readable secret"));
+            let claims = decode_with(&token, "doctor-test-secret")
+                .unwrap_or_else(|| panic!("{layout}: the engine would reject the token"));
+            assert_eq!(claims["sub"], "nexus-doctor", "{layout}");
+            assert!(claims.get("role").is_none(), "{layout}: legacy shape");
+            let now = chrono::Utc::now().timestamp();
+            let exp = claims["exp"].as_i64().expect("exp");
+            assert!(
+                exp > now && exp <= now + 301,
+                "{layout}: exp {exp} vs now {now}"
+            );
+        }
+    }
+
+    /// `--token` wins; an unreadable or empty secret file leaves the doctor
+    /// unauthenticated rather than failing.
+    #[test]
+    fn the_doctor_token_prefers_the_flag_and_falls_back_to_none() {
+        let f = secret_file("doctor-test-secret");
+        assert_eq!(
+            doctor_token(Some("given"), f.path()).as_deref(),
+            Some("given")
+        );
+        let missing = f.path().with_extension("absent");
+        assert_eq!(doctor_token(None, &missing), None, "unreadable file");
+        assert_eq!(
+            doctor_token(None, secret_file(" \n").path()),
+            None,
+            "empty file"
+        );
+        assert_eq!(
+            doctor_token(None, secret_file("{\"nope\":1}").path()),
+            None,
+            "JSON without a secret"
+        );
+    }
+
+    /// Only a 401 on the camera list points at the token; any other failure
+    /// keeps the engine-health hint.
+    #[test]
+    fn the_cameras_hint_names_the_token_only_on_a_401() {
+        for (status, token_hint) in [(401, true), (500, false)] {
+            let engine = fake_engine(health_with(&[]));
+            engine._rt.block_on(async {
+                Mock::given(method("GET"))
+                    .and(path("/api/v1/cameras"))
+                    .respond_with(ResponseTemplate::new(status))
+                    .mount(&engine.server)
+                    .await;
+            });
+            let outcomes = run(&engine);
+            let o = outcomes.iter().find(|o| o.step == "9.3").expect("9.3");
+            assert_eq!(o.status, Status::Fail, "HTTP {status}");
+            assert_eq!(
+                o.hint.contains("--token"),
+                token_hint,
+                "HTTP {status}: {}",
+                o.hint
+            );
+        }
     }
 
     fn run(engine: &FakeEngine) -> Vec<Outcome> {

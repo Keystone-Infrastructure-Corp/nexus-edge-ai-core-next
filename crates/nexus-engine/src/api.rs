@@ -7618,7 +7618,14 @@ mod tests {
                 ("viewer", sign_role_jwt(SECRET, "viewer")),
                 ("operator", sign_role_jwt(SECRET, "operator")),
                 ("admin", sign_role_jwt(SECRET, "admin")),
-                ("no-role passthrough", sign_admin_jwt(SECRET)),
+                (
+                    "cloud passthrough",
+                    crate::admin_auth::mint_internal_passthrough_bearer(
+                        std::str::from_utf8(SECRET).unwrap(),
+                        Some("cloud-actor"),
+                    )
+                    .unwrap(),
+                ),
             ] {
                 let res = app
                     .clone()
@@ -9738,10 +9745,9 @@ mod tests {
             "POST /api/v1/admin/cameras must not 404"
         );
 
-        // GET: list is unauthenticated at the handler level
-        // (list_cameras takes only State), but the admin gate
-        // still requires the bearer; an empty store returns 200
-        // with `[]`.
+        // GET: the list needs a session (SPEC-110: `list_cameras`
+        // takes `SessionContext`, and the admin gate requires the
+        // bearer); an empty store returns 200 with `[]`.
         let mut req = Request::builder()
             .method(Method::GET)
             .uri("/api/v1/admin/cameras")
