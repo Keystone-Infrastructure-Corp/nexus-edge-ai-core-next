@@ -88,9 +88,17 @@ const DOCTOR_TOKEN_TTL_SECS: u64 = 300;
 /// a legacy admin bearer, like the cloud passthrough's). `None` when the file
 /// is unreadable or empty: the doctor then runs unauthenticated, and step 9.3
 /// says so on a 401.
-fn doctor_token(explicit: Option<&str>, secret_path: &std::path::Path) -> Option<String> {
+fn doctor_token(
+    explicit: Option<&str>,
+    secret_path: &std::path::Path,
+    base_url: &str,
+) -> Option<String> {
     if let Some(t) = explicit {
         return Some(t.to_owned());
+    }
+    // The secret is this box's; never sign a bearer for another host.
+    if !base_url_is_loopback(base_url) {
+        return None;
     }
     let raw = std::fs::read_to_string(secret_path).ok()?;
     let raw = raw.trim();
@@ -120,12 +128,26 @@ fn doctor_token(explicit: Option<&str>, secret_path: &std::path::Path) -> Option
     .ok()
 }
 
+/// True when `base_url`'s host is this machine: `localhost`, 127.0.0.0/8 or
+/// `::1`. An unparseable URL is not.
+fn base_url_is_loopback(base_url: &str) -> bool {
+    match url::Url::parse(base_url)
+        .ok()
+        .and_then(|u| u.host().map(|h| h.to_owned()))
+    {
+        Some(url::Host::Domain(d)) => d == "localhost",
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let use_color = !cli.no_color && atty_stdout();
 
     let mut headers = reqwest::header::HeaderMap::new();
-    if let Some(t) = doctor_token(cli.token.as_deref(), &cli.admin_secret_path) {
+    if let Some(t) = doctor_token(cli.token.as_deref(), &cli.admin_secret_path, &cli.base_url) {
         match reqwest::header::HeaderValue::from_str(&format!("Bearer {t}")) {
             Ok(mut v) => {
                 v.set_sensitive(true);
@@ -660,7 +682,7 @@ fn build_cameras_outcome(cams: &CameraSummary) -> (Outcome, Vec<i64>) {
     if !cams.raw_ok {
         let msg = cams.error.clone().unwrap_or_else(|| "unknown".into());
         let hint = if msg.starts_with("HTTP 401") {
-            "The camera list needs a login and the admin secret file was unreadable: run as the `nexus` user or pass `--token` (INSTALL.md §9, Troubleshooting)."
+            "The camera list needs a login, and the doctor signs none for a non-loopback base URL or an unreadable admin secret file: run as the `nexus` user against localhost, or pass `--token` (INSTALL.md §9, Troubleshooting)."
         } else {
             "INSTALL.md §11 row 1 (engine HTTP layer / store unhealthy)."
         };
@@ -1490,6 +1512,8 @@ mod tests {
         })
     }
 
+    const LOCAL: &str = "http://localhost:8089";
+
     fn secret_file(contents: &str) -> tempfile::NamedTempFile {
         use std::io::Write;
         let mut f = tempfile::NamedTempFile::new().expect("temp file");
@@ -1519,7 +1543,7 @@ mod tests {
             ("json", "{\"secret\":\"doctor-test-secret\"}\n"),
         ] {
             let f = secret_file(contents);
-            let token = doctor_token(None, f.path())
+            let token = doctor_token(None, f.path(), LOCAL)
                 .unwrap_or_else(|| panic!("{layout}: no token signed from a readable secret"));
             let claims = decode_with(&token, "doctor-test-secret")
                 .unwrap_or_else(|| panic!("{layout}: the engine would reject the token"));
@@ -1540,21 +1564,51 @@ mod tests {
     fn the_doctor_token_prefers_the_flag_and_falls_back_to_none() {
         let f = secret_file("doctor-test-secret");
         assert_eq!(
-            doctor_token(Some("given"), f.path()).as_deref(),
+            doctor_token(Some("given"), f.path(), "http://192.168.1.60:8089").as_deref(),
             Some("given")
         );
         let missing = f.path().with_extension("absent");
-        assert_eq!(doctor_token(None, &missing), None, "unreadable file");
+        assert_eq!(doctor_token(None, &missing, LOCAL), None, "unreadable file");
         assert_eq!(
-            doctor_token(None, secret_file(" \n").path()),
+            doctor_token(None, secret_file(" \n").path(), LOCAL),
             None,
             "empty file"
         );
         assert_eq!(
-            doctor_token(None, secret_file("{\"nope\":1}").path()),
+            doctor_token(None, secret_file("{\"nope\":1}").path(), LOCAL),
             None,
             "JSON without a secret"
         );
+    }
+
+    /// The doctor signs a bearer from this box's admin secret only for a base
+    /// URL on this machine: never for another host, and never over plain http
+    /// to one. An explicit `--token` is the operator's own choice and is sent.
+    #[test]
+    fn the_doctor_signs_a_token_only_for_a_loopback_base_url() {
+        for (url, loopback) in [
+            ("http://localhost:8089", true),
+            ("http://LOCALHOST:8089/", true),
+            ("http://127.0.0.1:8089", true),
+            ("http://127.1.2.3", true),
+            ("http://[::1]:8089", true),
+            ("https://localhost", true),
+            ("http://192.168.1.60:8089", false),
+            ("https://nexus.example.com", false),
+            ("http://localhost.example.com:8089", false),
+            ("http://127.0.0.1.example.com", false),
+            ("http://[2001:db8::1]:8089", false),
+            ("not a url", false),
+            ("", false),
+        ] {
+            assert_eq!(base_url_is_loopback(url), loopback, "{url}");
+            let f = secret_file("doctor-test-secret");
+            assert_eq!(
+                doctor_token(None, f.path(), url).is_some(),
+                loopback,
+                "token for {url}"
+            );
+        }
     }
 
     /// Only a 401 on the camera list points at the token; any other failure
