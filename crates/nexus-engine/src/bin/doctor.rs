@@ -61,13 +61,32 @@ struct Cli {
     /// Disable ANSI color (auto-disabled when stdout isn't a TTY).
     #[arg(long)]
     no_color: bool,
+
+    /// Session access token, sent as `Authorization: Bearer` on every request.
+    /// The camera list (step 9.3) needs a login.
+    #[arg(long, env = "NEXUS_DOCTOR_TOKEN", hide_env_values = true)]
+    token: Option<String>,
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let use_color = !cli.no_color && atty_stdout();
 
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Some(t) = &cli.token {
+        match reqwest::header::HeaderValue::from_str(&format!("Bearer {t}")) {
+            Ok(mut v) => {
+                v.set_sensitive(true);
+                headers.insert(reqwest::header::AUTHORIZATION, v);
+            }
+            Err(_) => {
+                eprintln!("nexus-doctor: --token is not a valid header value");
+                return ExitCode::from(2);
+            }
+        }
+    }
     let client = match Client::builder()
+        .default_headers(headers)
         .timeout(Duration::from_secs(cli.timeout_secs.max(1)))
         // Doctor always points at a single short-lived endpoint;
         // pooling would only mask connection errors on the first
@@ -593,7 +612,7 @@ fn build_cameras_outcome(cams: &CameraSummary) -> (Outcome, Vec<i64>) {
             "cameras_listed",
             "200 OK, JSON array of camera configs",
             msg,
-            "INSTALL.md §11 row 1 (engine HTTP layer / store unhealthy).",
+            "HTTP 401: the camera list needs a login, pass `--token` (a session access token). Otherwise INSTALL.md §11 row 1 (engine HTTP layer / store unhealthy).",
         );
         return (outcome, vec![]);
     }

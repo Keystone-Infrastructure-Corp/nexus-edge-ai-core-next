@@ -1445,7 +1445,8 @@ In the UI, each enabled camera should transition to **`connected`**
 within ~60 s.
 
 ```bash
-curl -fsS http://localhost:8089/api/v1/cameras | jq '.[] | {id, name, enabled}'
+# The camera list needs a login ($TOKEN from the login call in §6.4).
+curl -fsS -H "Authorization: Bearer $TOKEN" http://localhost:8089/api/v1/cameras | jq '.[] | {id, name, enabled}'
 ```
 
 If a camera is stuck on `connecting` for > 2 min, jump to §9 (RTSP
@@ -1783,7 +1784,7 @@ curl -fsS -X PUT -H 'Content-Type: application/json' \
 
 # ---- §7 Smoke test -----------------------------------------------
 curl -fsS http://localhost:8089/api/v1/health
-curl -fsS http://localhost:8089/api/v1/cameras | jq '.[] | {id, name}'
+curl -fsS -H "Authorization: Bearer $TOKEN" http://localhost:8089/api/v1/cameras | jq '.[] | {id, name}'
 sleep 60
 curl -fsS http://localhost:8089/api/v1/cameras/1/frames/latest -o /tmp/cam1.jpg
 file /tmp/cam1.jpg
