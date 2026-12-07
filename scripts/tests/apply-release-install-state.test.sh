@@ -26,7 +26,11 @@ prune() { bash "$applier" prune "$1" >"$work/log" 2>&1 || fail "prune $1 exited 
 # installer wrote before two OTAs: current A, no previous.
 fixture() {
     rm -rf "$NEXUS_PREFIX" "$NEXUS_CONFIG_DIR"
-    mkdir -p "$NEXUS_PREFIX/releases/B" "$NEXUS_PREFIX/releases/C" "$NEXUS_CONFIG_DIR"
+    mkdir -p "$NEXUS_PREFIX/releases/B/scripts" "$NEXUS_PREFIX/releases/C/scripts" "$NEXUS_CONFIG_DIR"
+    # Every release ships its applier; a tree without one is ambiguous to the
+    # applier's mode check (SPEC-111), so these model SPEC-111 releases.
+    printf '#!/bin/sh\n# nexus-helper-epoch: 1\n' > "$NEXUS_PREFIX/releases/B/scripts/nexus-apply-release"
+    cp "$NEXUS_PREFIX/releases/B/scripts/nexus-apply-release" "$NEXUS_PREFIX/releases/C/scripts/"
     ln -s "$NEXUS_PREFIX/releases/C" "$NEXUS_PREFIX/current"
     cat > "$state" <<'JSON'
 {"channel": "beta", "current_version": "A", "installed_at": 1700000000,

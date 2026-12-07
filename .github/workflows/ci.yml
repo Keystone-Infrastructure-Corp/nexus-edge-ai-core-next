@@ -54,6 +54,7 @@ jobs:
           bash scripts/tests/install-ort-cuda.test.sh
           bash scripts/tests/apply-release-install-state.test.sh
           sudo bash scripts/tests/apply-release-authenticity.test.sh
+          sudo bash scripts/tests/install-release-tarball.test.sh
 
   # ---------------------------------------------------------------------
   # Rust workspace (default features only — no GStreamer, no ORT system libs).

@@ -47,7 +47,10 @@
 #                 mode reflips to a pre-SPEC-111 tree only when it is this
 #                 root-recorded target, and the OTA that first ships SPEC-111 is
 #                 applied by an older applier that runs this wrapper (refreshed
-#                 from the release) but records nothing itself. If the flip
+#                 from the release) but records nothing itself. A failure to
+#                 record exits 4; the SPEC-111 applier then does not flip, but
+#                 an older applier ignores a deps failure and flips anyway, so
+#                 that first hop can still land with no recorded target. If the flip
 #                 then fails, the file names a release that is not current
 #                 until the next reflip or prune rewrites it.
 #
@@ -60,7 +63,8 @@
 # Best-effort + fail-open: a missing file, a non-Debian host, or a transient
 # failure in any step logs and the script still exits 0 so a core update is
 # NEVER blocked on an optional plugin, log hygiene, or release pruning. The
-# sole non-zero exit is a usage error (bad/missing release dir).
+# non-zero exits are a usage error (bad/missing release dir, 2) and, on an OTA
+# apply, failing to record the rollback target (4), which stops the flip.
 # nexus-helper-epoch: 1
 # ^ Security epoch of the root helpers. nexus-apply-release never replaces an
 # installed helper with one from a release with a lower (or no) epoch, so a
@@ -295,15 +299,21 @@ prune_old_releases() {
 # release. Rewrites install-state.json whole, keeping its other keys, mode and
 # owner, the way nexus-apply-release's record_install_state does.
 record_rollback_target() {
-    local state="$config_dir/install-state.json" newv curv=""
-    [[ -d "$config_dir" ]] || return 0
+    local state="$config_dir/install-state.json" newv target name curv=""
+    [[ -d "$config_dir" ]] || { warn "no $config_dir to record the rollback target in"; return 1; }
     newv="$(basename "$release_dir")"
-    if [[ -L "$current_link" ]]; then
-        curv="$(basename "$(readlink -f "$current_link" 2>/dev/null || true)")"
+    # Only a `current` that is exactly a direct child of releases/ names a
+    # rollback target; anything else records none.
+    if target="$(readlink "$current_link" 2>/dev/null)"; then
+        name="${target#"$releases_dir"/}"
+        if [[ "$target" == "$releases_dir/$name" && -n "$name" && "$name" != */* \
+            && -d "$target" && ! -L "$target" ]]; then
+            curv="$name"
+        fi
     fi
-    # Nothing outgoing (a re-run for the release already current): keep the
-    # recorded target rather than clearing it.
-    [[ -n "$curv" && "$curv" != "$newv" && -d "$releases_dir/$curv" ]] || return 0
+    # A re-run for the release already current: keep the recorded target
+    # rather than clearing it.
+    [[ "$curv" != "$newv" ]] || return 0
     if python3 -I -c '
 import json, os, sys
 path, cur, prev = sys.argv[1:4]
@@ -326,8 +336,8 @@ os.replace(tmp, path)
         log "install-state: current $newv, previous_good ${curv:-none}"
     else
         warn "could not record the rollback target in $state"
+        return 1
     fi
-    return 0
 }
 
 # Every step is best-effort and fail-open: a core update is NEVER blocked on
@@ -339,6 +349,7 @@ if (( prune_enabled )); then
     prune_old_releases
 else
     log "--no-prune: skipping release pruning (deferred to post-health prune)"
-    record_rollback_target
+    # Not best-effort: the applier must not flip without it (exit 4).
+    record_rollback_target || exit 4
 fi
 exit 0

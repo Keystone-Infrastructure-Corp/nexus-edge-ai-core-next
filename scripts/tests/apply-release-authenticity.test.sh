@@ -127,7 +127,7 @@ tree() { # <version> <applier>
 # Fresh prefix: release 0.1.0 is current and the rollback target, a SPEC-111
 # tree (strict mode) or, with `legacy`, a pre-SPEC-111 one. No key file exists
 # anywhere: the applier embeds it. install-state.json is root-owned, as the
-# installer writes it. Only the SPEC-111 applier is installed.
+# installer writes it. The SPEC-111 applier and deps wrapper are installed.
 fixture() { # [legacy]
     rm -rf "$NEXUS_PREFIX" "$NEXUS_CONFIG_DIR" "$effects"
     install -d -m 0755 "$NEXUS_PREFIX" "$NEXUS_PREFIX/releases" "$NEXUS_CONFIG_DIR"
@@ -138,7 +138,8 @@ fixture() { # [legacy]
     printf '{"current_version": "0.1.0", "previous_good_version": null}\n' > "$state"
     chmod 0644 "$state"
     install -m 0755 "$spec111" "$applier"
-    rm -f "$work/sbin/nexus-apply-deps" "$work/sbin/nexus-diag"
+    install -m 0755 "$here/../../deploy/nexus-apply-deps" "$work/sbin/nexus-apply-deps"
+    rm -f "$work/sbin/nexus-diag"
 }
 
 # Stage as the service account would: files owned by the unprivileged uid.
@@ -338,7 +339,8 @@ fixture legacy
 signed_stage "$src/old.tar.gz" 0.0.9
 apply 0.0.9 || fail "downgrade: an older release must still apply in legacy mode: $(tr '\n' ' ' < "$work/log")"
 cmp -s "$applier" "$spec111" || fail "downgrade: installed applier replaced by a pre-epoch one"
-[[ ! -e "$work/sbin/nexus-apply-deps" ]] || fail "downgrade: pre-epoch nexus-apply-deps installed"
+cmp -s "$work/sbin/nexus-apply-deps" "$here/../../deploy/nexus-apply-deps" \
+    || fail "downgrade: pre-epoch nexus-apply-deps installed"
 [[ ! -e "$work/sbin/nexus-diag" ]] || fail "downgrade: pre-epoch nexus-diag installed"
 
 # A malformed epoch counts as below the floor, never as a pass: `08` is not
@@ -491,6 +493,53 @@ rm -f "$staging"/update.*
 stage "$src/next.tar.gz"
 apply 0.6.0 || fail "crash-loop: the next forward OTA failed: $(tr '\n' ' ' < "$work/log")"
 current_is 0.6.0 || fail "crash-loop: forward OTA did not flip"
+
+# --- PR #458 review: ambiguous trees are strict, roots checked before repair --
+# A current tree without its applier, or with a group-writable path, is
+# ambiguous: never legacy.
+fixture legacy
+rm -rf "$NEXUS_PREFIX/releases/0.1.0/scripts"
+stage "$src/good.tar.gz"
+expect_rejected legacy-tree-without-applier 0.2.0
+for p in "" /scripts /scripts/nexus-apply-release; do
+    fixture legacy
+    chmod g+w "$NEXUS_PREFIX/releases/0.1.0$p"
+    stage "$src/good.tar.gz"
+    expect_rejected "group-writable-legacy-tree$p" 0.2.0
+done
+
+# An untrusted releases/ root is refused (exit 3), not repaired first.
+fixture
+chown 65534 "$NEXUS_PREFIX/releases"
+stage "$src/good.tar.gz" "$src/good.json" "$src/good.sig"
+expect_untrusted foreign-owned-releases-dir 0.2.0
+[[ "$(stat -c %u "$NEXUS_PREFIX/releases")" == 65534 ]] \
+    || fail "foreign-owned-releases-dir: ownership repaired before the trust check"
+
+# The deps wrapper records the rollback target, so it is required.
+fixture
+rm -f "$work/sbin/nexus-apply-deps"
+stage "$src/good.tar.gz" "$src/good.json" "$src/good.sig"
+expect_untrusted missing-deps-wrapper 0.2.0
+
+# Failing to record the rollback target stops the apply before the flip.
+fixture
+rm -f "$state"
+mkdir "$state"
+stage "$src/good.tar.gz" "$src/good.json" "$src/good.sig"
+apply 0.2.0 && fail "unrecorded-target: apply succeeded without recording the rollback target"
+current_is 0.1.0 || fail "unrecorded-target: current flipped"
+[[ ! -s "$effects" ]] || fail "unrecorded-target: restart requested"
+
+# `current` outside releases/ is never recorded as the rollback target, even
+# when a same-named tree exists in releases/.
+fixture
+install -d -m 0755 "$work/elsewhere/0.1.0"
+ln -sfn "$work/elsewhere/0.1.0" "$NEXUS_PREFIX/current"
+stage "$src/good.tar.gz" "$src/good.json" "$src/good.sig"
+apply 0.2.0 || fail "out-of-tree-current: signed apply failed: $(tr '\n' ' ' < "$work/log")"
+[[ -z "$(recorded_previous_good)" ]] \
+    || fail "out-of-tree-current: recorded $(recorded_previous_good) as the rollback target"
 
 # --- valid signed release installs (success path control) ---------------------
 fixture

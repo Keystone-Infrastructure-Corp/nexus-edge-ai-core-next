@@ -3403,6 +3403,39 @@ install_apply_deps_wrapper() {
     log "installed OTA runtime-dep wrapper: $target"
 }
 
+# Extract an operator-supplied release tarball to <release_dir>, always from
+# the tarball. Never install from a tree already on disk: an OTA applied by an
+# older applier may have put it there unauthenticated, and the installer then
+# installs the root helpers, which hold the OTA release key, from it
+# (SPEC-111). An existing dir or link at <release_dir> is moved aside and
+# removed. Tested by scripts/tests/install-release-tarball.test.sh.
+extract_release_tarball() {
+    local tarball="$1" release_dir="$2" releases tmpdir replaced
+    releases="$(dirname "$release_dir")"
+    install -d -o root -g root -m 0755 "$releases"
+    log "extracting $tarball -> $release_dir"
+    tmpdir="$(mktemp -d -p "$releases" .extract.XXXXXX)"
+    # Strip the top-level dir baked into the tarball so we land
+    # directly at $release_dir/{bin,lib,share,...}.
+    tar -xzf "$tarball" -C "$tmpdir" --strip-components=1
+    chown -R root:root "$tmpdir"
+    # `mktemp -d` creates the dir with mode 0700, and `mv`
+    # preserves that mode. Without this chmod the `nexus` system
+    # user can't traverse $release_dir to reach bin/nexus-engine
+    # and systemd reports status=203/EXEC ("Permission denied")
+    # on every start. Inner files keep the 0755 the CI staged.
+    chmod 0755 "$tmpdir"
+    if [[ -e "$release_dir" || -L "$release_dir" ]]; then
+        log "replacing existing $release_dir with the tarball's contents"
+        replaced="$(mktemp -d -p "$releases" .replaced.XXXXXX)"
+        mv -T "$release_dir" "$replaced/tree"
+        mv -T "$tmpdir" "$release_dir"
+        rm -rf -- "$replaced"
+    else
+        mv -T "$tmpdir" "$release_dir"
+    fi
+}
+
 # Phase 9 (M_OTA, frozen-privilege refactor). Install the pinned, root-owned
 # SINGLE OTA applier to /usr/local/sbin/nexus-apply-release (root:root 0755) —
 # OUTSIDE the OTA-writable /opt/nexus tree. This is the ONE command the

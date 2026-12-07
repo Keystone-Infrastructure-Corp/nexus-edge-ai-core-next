@@ -173,7 +173,7 @@ fn installer_with_a_tarball_always_extracts_it() {
         .and_then(|rest| rest.split("\nelse\n").next())
         .expect("install.sh --tarball branch");
     assert!(
-        branch.contains("tar -xzf \"$TARBALL\""),
+        branch.contains("extract_release_tarball \"$TARBALL\" \"$RELEASE_DIR\""),
         "the --tarball branch must extract the tarball"
     );
     assert!(

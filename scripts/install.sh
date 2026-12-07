@@ -281,32 +281,7 @@ if [[ -n "$TARBALL" ]]; then
     VERSION="${VERSION:-${extracted_version#v}}"
 
     RELEASE_DIR="$NEXUS_PREFIX/releases/$VERSION"
-    install -d -o root -g root -m 0755 "$NEXUS_PREFIX/releases"
-    log "extracting $TARBALL -> $RELEASE_DIR"
-    tmpdir="$(mktemp -d -p "$NEXUS_PREFIX/releases" .extract.XXXXXX)"
-    # Strip the top-level dir baked into the tarball so we land
-    # directly at $RELEASE_DIR/{bin,lib,share,...}.
-    tar -xzf "$TARBALL" -C "$tmpdir" --strip-components=1
-    chown -R root:root "$tmpdir"
-    # `mktemp -d` creates the dir with mode 0700, and `mv`
-    # preserves that mode. Without this chmod the `nexus` system
-    # user can't traverse $RELEASE_DIR to reach bin/nexus-engine
-    # and systemd reports status=203/EXEC ("Permission denied")
-    # on every start. Inner files keep the 0755 the CI staged.
-    chmod 0755 "$tmpdir"
-    # Never install from a tree already on disk: an OTA applied by an
-    # older applier may have put it there unauthenticated, and this run
-    # installs the root helpers, which hold the OTA release key, from it
-    # (SPEC-111).
-    if [[ -e "$RELEASE_DIR" || -L "$RELEASE_DIR" ]]; then
-        log "replacing existing $RELEASE_DIR with the tarball's contents"
-        replaced="$(mktemp -d -p "$NEXUS_PREFIX/releases" .replaced.XXXXXX)"
-        mv -T "$RELEASE_DIR" "$replaced/tree"
-        mv -T "$tmpdir" "$RELEASE_DIR"
-        rm -rf -- "$replaced"
-    else
-        mv -T "$tmpdir" "$RELEASE_DIR"
-    fi
+    extract_release_tarball "$TARBALL" "$RELEASE_DIR"
 else
     if [[ -r "$SCRIPT_DIR/../VERSION" ]]; then
         src_dir="$( cd "$SCRIPT_DIR/.." && pwd )"
