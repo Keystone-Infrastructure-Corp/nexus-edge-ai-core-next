@@ -1406,7 +1406,11 @@ root-owned `current` link:
   pre-check release is refused unless it is the recorded rollback
   target (`previous_good_version` in the root-owned
   `/etc/nexus/install-state.json`, which `nexus-apply-deps` writes
-  before every OTA flip).
+  before every OTA flip). If that record cannot be written, the applier
+  does not flip. An older applier ignores the failure and flips anyway,
+  so if the record fails on the first hop the box has no recorded
+  target, and a rollback of that first release to the old tree needs
+  local intervention.
 - **Legacy mode**, only while `current` points at a release that
   predates the check. That is the state in which the old engine, which
   stages no signed manifest, is running, so `apply` keeps the old
