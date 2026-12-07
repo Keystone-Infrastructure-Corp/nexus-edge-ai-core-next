@@ -809,9 +809,11 @@ mod tests {
         decode_pred(&pred, 1024, 576, 512, 288, 0.25).unwrap()
     }
 
-    /// A synthetic YOLO26 pre-TopK tensor `[anchors, 4 + 80]`: each entry
-    /// sets one anchor's `x1,y1,x2,y2` box and its `(class, score)` pairs.
-    fn raw(anchors: usize, set: &[(usize, [f32; 4], &[(usize, f32)])]) -> Array2<f32> {
+    /// One anchor of a synthetic tensor: index, `x1,y1,x2,y2`, `(class, score)` pairs.
+    type Anchor<'a> = (usize, [f32; 4], &'a [(usize, f32)]);
+
+    /// A synthetic YOLO26 pre-TopK tensor `[anchors, 4 + 80]`.
+    fn raw(anchors: usize, set: &[Anchor]) -> Array2<f32> {
         let mut pred = Array2::<f32>::zeros((anchors, 84));
         for (a, bbox, scores) in set {
             for (i, v) in bbox.iter().enumerate() {
@@ -849,8 +851,7 @@ mod tests {
             .collect();
         let scores: Vec<[(usize, f32); 1]> =
             (0..400).map(|i| [(0, 0.3 + i as f32 * 0.001)]).collect();
-        let set: Vec<(usize, [f32; 4], &[(usize, f32)])> =
-            (0..400).map(|i| (i, boxes[i], &scores[i][..])).collect();
+        let set: Vec<Anchor> = (0..400).map(|i| (i, boxes[i], &scores[i][..])).collect();
         let dets = decode(raw(400, &set));
         assert_eq!(dets.len(), 300);
         // Anchor 399 scores highest, and its box comes with it.
