@@ -598,7 +598,7 @@ impl RuleEvaluator {
                             ..StaticAlertState::default()
                         };
                     }
-                    if static_alert.emitted {
+                    if static_alert.emitted || no_evidence {
                         continue;
                     }
                     if !matched {
@@ -1985,5 +1985,49 @@ mod tests {
         assert_eq!(frame_alerts(&ev, 1, &[person(1)]), 0);
         assert_eq!(frame_alerts(&ev, 2, &[coasting(1)]), 0);
         assert_eq!(frame_alerts(&ev, 3, &[person(1)]), 0);
+    }
+
+    #[test]
+    fn repeated_and_detector_skipped_frames_do_not_advance_a_parking_episode() {
+        let mut rule = two_frame_rule();
+        rule.predicate.when = "object.label == 'vehicle.car'".into();
+        let mut car = person(10);
+        car.label = "vehicle.car".into();
+        car.attributes.insert(
+            STATIC_ALERT_EPOCH_ATTRIBUTE_KEY.into(),
+            JsonValue::Number(0.into()),
+        );
+        let frame = |ev: &RuleEvaluator, detector_ran: bool, frame_id: FrameId| {
+            ev.evaluate_frame(
+                detector_ran,
+                1,
+                frame_id,
+                Utc::now(),
+                Instant::now(),
+                &"t".into(),
+                100,
+                100,
+                &[],
+                std::slice::from_ref(&car),
+            )
+            .len()
+        };
+        let mut three = rule.clone();
+        three.debounce.consecutive_frames = 3;
+        let ev = RuleEvaluator::new(&unit_rules_cfg(), &[three]).unwrap();
+        assert_eq!(frame(&ev, true, 1), 0);
+        assert_eq!(frame(&ev, true, 1), 0);
+        assert_eq!(frame(&ev, true, 2), 0, "a repeat is not a second frame");
+        assert_eq!(frame(&ev, true, 3), 1);
+
+        // A skipped frame that still carries an eligible object is no evidence.
+        let ev = RuleEvaluator::new(&unit_rules_cfg(), &[rule]).unwrap();
+        assert_eq!(frame(&ev, true, 1), 0);
+        assert_eq!(
+            frame(&ev, false, 2),
+            0,
+            "a skipped frame is not a second frame"
+        );
+        assert_eq!(frame(&ev, true, 3), 1);
     }
 }
