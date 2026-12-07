@@ -74,6 +74,11 @@ pub fn is_object_static(o: &TrackedObject) -> bool {
     )
 }
 
+/// Classified frames a track may be absent before its legacy state is dropped.
+/// ByteTrack emits a lost track every frame until it retires, so absence
+/// already means retired; this is only a margin over `max_lost_frames`.
+pub const DEFAULT_STALE_TRACK_FRAMES: u64 = 600;
+
 /// In-memory per-track state for the suppression FSM.
 #[derive(Debug, Default, Clone)]
 struct PerTrackState {
@@ -109,6 +114,8 @@ struct PerTrackState {
     /// it parks again (#368 review). Only read while the track is not
     /// promoted, so promotion need not clear it.
     departed: bool,
+    /// `frame_tick` of the last frame that carried this track; expiry key.
+    last_seen_tick: u64,
 }
 
 /// Persisted record of a known-static vehicle location for a camera.
@@ -146,6 +153,8 @@ pub struct StaticObjectFilter {
     /// where `parking_lot_mode = false`).
     persistence_path: Option<PathBuf>,
     state_by_track: HashMap<TrackId, PerTrackState>,
+    /// Legacy frames classified so far; ages `state_by_track` entries.
+    frame_tick: u64,
     anchors: Vec<StaticAnchor>,
     /// Phase 8.1 — extra (non-vehicle) lowercased label classes that are
     /// also eligible for static-anchor promotion (equipment: `ladder`,
@@ -236,6 +245,7 @@ impl StaticObjectFilter {
             camera_id,
             persistence_path,
             state_by_track: HashMap::new(),
+            frame_tick: 0,
             anchors,
             extra_anchor_classes: extra_anchor_classes
                 .into_iter()
@@ -402,6 +412,7 @@ impl StaticObjectFilter {
             return;
         }
         self.rate.observe_at(_frame.captured_mono);
+        self.frame_tick += 1;
 
         // Walk the object list, classifying each. Borrow-checker: pull
         // values out before the per-track state borrow.
@@ -434,6 +445,7 @@ impl StaticObjectFilter {
 
             let center = o.bbox.center();
             let state = self.state_by_track.entry(o.track_id).or_default();
+            state.last_seen_tick = self.frame_tick;
 
             // ---- ID-reuse guard ----
             // If the apparent center jumped further than the
@@ -646,6 +658,11 @@ impl StaticObjectFilter {
                 }
             }
         }
+
+        // Forget departed ids, empty frames included; anchors are separate.
+        let tick = self.frame_tick;
+        self.state_by_track
+            .retain(|_, s| tick - s.last_seen_tick <= DEFAULT_STALE_TRACK_FRAMES);
 
         if dirty {
             self.save_registry();
@@ -2823,5 +2840,132 @@ mod tests {
         assert!(!stamped_near_anchor(&v2, 1400.0, 700.0));
         assert!(stamped_near_anchor(&legacy, 400.0, 500.0));
         assert!(stamped_near_anchor(&legacy, 1400.0, 700.0));
+    }
+
+    // ---- BUG-392 / SPEC-116: legacy per-track state is bounded ----
+
+    fn bounded_state_cfg(persistence_enabled: bool) -> StaticObjectConfig {
+        StaticObjectConfig {
+            dwell_frames: Some(3),
+            dwell_secs: 0.0,
+            anchor_persons: false,
+            significant_movement_pixels: 10,
+            significant_movement_frames: 2,
+            movement_ema_alpha: 1.0,
+            match_distance_pixels: 20,
+            track_id_reuse_reset_pixels: 0,
+            anchor_ttl_secs: 0,
+            persistence_enabled,
+        }
+    }
+
+    /// Feed `n` frames (ids from `next`), each carrying `objs(i)`.
+    fn run_frames(
+        f: &mut StaticObjectFilter,
+        next: &mut u64,
+        n: u64,
+        objs: impl Fn(u64) -> Vec<TrackedObject>,
+    ) -> usize {
+        let mut peak = 0;
+        for _ in 0..n {
+            let i = *next;
+            *next += 1;
+            let mut o = objs(i);
+            f.classify(&frame(1, i, i as i64 * 33), &mut o);
+            peak = peak.max(f.state_by_track.len());
+        }
+        peak
+    }
+
+    #[test]
+    fn legacy_parking_state_expires_departed_tracks() {
+        let mut f = StaticObjectFilter::new(bounded_state_cfg(false), 1, None);
+        let mut next = 0;
+        // 1500 vehicles, each a brand-new id seen for one frame.
+        let peak = run_frames(&mut f, &mut next, 1500, |i| {
+            vec![vehicle(i, 100.0 + (i % 50) as f32 * 30.0, 500.0)]
+        });
+        assert!(
+            peak <= DEFAULT_STALE_TRACK_FRAMES as usize + 1,
+            "state must follow recent tracks, not every id ever seen: peak {peak}"
+        );
+        // Empty frames alone expire the rest.
+        run_frames(
+            &mut f,
+            &mut next,
+            DEFAULT_STALE_TRACK_FRAMES + 1,
+            |_| vec![],
+        );
+        assert_eq!(f.state_by_track.len(), 0, "empty frames must expire state");
+        // Ineligible-only frames expire it too.
+        run_frames(&mut f, &mut next, 1, |i| vec![vehicle(i, 100.0, 500.0)]);
+        run_frames(&mut f, &mut next, DEFAULT_STALE_TRACK_FRAMES + 1, |i| {
+            vec![person(1_000_000 + i, 100.0, 500.0)]
+        });
+        assert_eq!(
+            f.state_by_track.len(),
+            0,
+            "ineligible frames must expire state"
+        );
+    }
+
+    #[test]
+    fn legacy_parking_short_gap_preserves_episode() {
+        let mut f = StaticObjectFilter::new(bounded_state_cfg(false), 1, None);
+        let mut next = 0;
+        run_frames(&mut f, &mut next, 4, |_| vec![vehicle(7, 500.0, 500.0)]);
+        assert!(f.state_by_track[&7].static_promoted);
+        // Occluded well inside the horizon.
+        run_frames(&mut f, &mut next, 30, |_| vec![]);
+        let i = next;
+        let mut o = vec![vehicle(7, 500.0, 500.0)];
+        f.classify(&frame(1, i, i as i64 * 33), &mut o);
+        assert!(
+            is_object_static(&o[0]),
+            "returning parked track stays suppressed"
+        );
+        assert_eq!(f.state_by_track[&7].alert_epoch, 0, "same episode");
+    }
+
+    #[test]
+    fn legacy_parking_expired_id_does_not_inherit_parked_state() {
+        let mut f = StaticObjectFilter::new(bounded_state_cfg(false), 1, None);
+        let mut next = 0;
+        run_frames(&mut f, &mut next, 4, |_| vec![vehicle(7, 500.0, 500.0)]);
+        run_frames(
+            &mut f,
+            &mut next,
+            DEFAULT_STALE_TRACK_FRAMES + 1,
+            |_| vec![],
+        );
+        let i = next;
+        let mut o = vec![vehicle(7, 500.0, 500.0)];
+        f.classify(&frame(1, i, i as i64 * 33), &mut o);
+        assert!(!is_object_static(&o[0]), "a reused id starts a fresh dwell");
+    }
+
+    #[test]
+    fn legacy_parking_anchor_outlives_its_departed_track() {
+        let mut f = StaticObjectFilter::new(bounded_state_cfg(true), 1, None);
+        let mut next = 0;
+        run_frames(&mut f, &mut next, 4, |_| vec![vehicle(7, 500.0, 500.0)]);
+        assert_eq!(f.anchors().len(), 1);
+        run_frames(
+            &mut f,
+            &mut next,
+            DEFAULT_STALE_TRACK_FRAMES + 1,
+            |_| vec![],
+        );
+        assert_eq!(f.state_by_track.len(), 0);
+        assert_eq!(
+            f.anchors().len(),
+            1,
+            "expiry must not erase a durable anchor"
+        );
+        // A new id on the anchor is still suppressed by it.
+        let i = next;
+        let mut o = vec![vehicle(99, 500.0, 500.0)];
+        f.classify(&frame(1, i, i as i64 * 33), &mut o);
+        assert!(is_object_static(&o[0]));
     }
 }
