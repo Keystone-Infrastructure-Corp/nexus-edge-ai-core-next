@@ -471,8 +471,11 @@ impl StaticObjectFilter {
                         let next_alert_epoch = state
                             .alert_epoch
                             .saturating_add(u64::from(state.static_promoted));
-                        *state = PerTrackState::default();
-                        state.alert_epoch = next_alert_epoch;
+                        *state = PerTrackState {
+                            alert_epoch: next_alert_epoch,
+                            last_seen_tick: state.last_seen_tick,
+                            ..Default::default()
+                        };
                     }
                 }
             }
@@ -2968,5 +2971,22 @@ mod tests {
         let mut o = vec![vehicle(99, 500.0, 500.0)];
         f.classify(&frame(1, i, i as i64 * 33), &mut o);
         assert!(is_object_static(&o[0]));
+    }
+
+    #[test]
+    fn legacy_parking_id_reuse_reset_after_horizon_keeps_the_track() {
+        let mut cfg = bounded_state_cfg(false);
+        cfg.track_id_reuse_reset_pixels = 60;
+        let mut f = StaticObjectFilter::new(cfg, 1, None);
+        let mut next = 0;
+        run_frames(&mut f, &mut next, DEFAULT_STALE_TRACK_FRAMES + 10, |_| {
+            vec![vehicle(7, 100.0, 500.0)]
+        });
+        // A jump past the reuse step resets the state; the track is present.
+        run_frames(&mut f, &mut next, 1, |_| vec![vehicle(7, 900.0, 500.0)]);
+        assert!(
+            f.state_by_track.contains_key(&7),
+            "a track in the current frame must not expire on its reset frame"
+        );
     }
 }
