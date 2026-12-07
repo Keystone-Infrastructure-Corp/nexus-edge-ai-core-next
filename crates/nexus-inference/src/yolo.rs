@@ -381,7 +381,8 @@ fn decode_pred(
     for row in pred.rows() {
         // [x1, y1, x2, y2, score, class_id] in input-image space.
         let score = row[4];
-        if score < score_threshold {
+        // A NaN score (corrupt accelerator output) is dropped too.
+        if score.is_nan() || score < score_threshold {
             continue;
         }
         let label = match map_coco_to_domain_label(row[5] as i32) {
@@ -883,6 +884,29 @@ mod tests {
     fn unknown_output_layout_is_an_error_not_an_empty_frame() {
         let pred = Array2::<f32>::zeros((10, 85));
         assert!(decode_pred(&pred, 1024, 576, 512, 288, 0.25).is_err());
+    }
+
+    #[test]
+    fn raw_yolo26_nan_score_is_dropped() {
+        let pred = raw(
+            500,
+            &[(5, [10.0, 10.0, 60.0, 60.0], &[(0, f32::NAN), (2, 0.1)])],
+        );
+        assert!(decode(pred).is_empty());
+    }
+
+    #[test]
+    fn raw_yolo26_ties_keep_the_lower_anchor_first() {
+        let boxes: Vec<[f32; 4]> = (0..301)
+            .map(|i| [i as f32, 0.0, i as f32 + 10.0, 10.0])
+            .collect();
+        let score = [(0, 0.5)];
+        let set: Vec<Anchor> = (0..301).map(|i| (i, boxes[i], &score[..])).collect();
+        let dets = decode(raw(301, &set));
+        // Anchor 300 is the one dropped; the rest keep anchor order.
+        assert_eq!(dets.len(), 300);
+        assert_eq!(dets[0].bbox.x1, 0.0);
+        assert_eq!(dets[299].bbox.x1, 598.0);
     }
 
     #[test]
