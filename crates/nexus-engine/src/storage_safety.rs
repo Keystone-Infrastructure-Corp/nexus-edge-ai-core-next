@@ -699,69 +699,92 @@ struct SnapshotSweep {
 }
 
 /// Reclaim alert-snapshot JPEGs whose `events` row no longer exists
-/// (cascade-deleted with their clip). Each call examines up to
-/// [`SNAPSHOT_CHUNKS_PER_STEP`] chunks of [`PRESSURE_RECLAIM_BATCH`]
-/// names in ascending name order, resuming after `cursor` (the last name
-/// examined; empty = start) so a stable prefix of live snapshots cannot
-/// hide a later orphan. Memory stays at one chunk: each chunk is the
-/// smallest names above the cursor, found by streaming the directory.
+/// (cascade-deleted with their clip). Each call makes ONE directory scan
+/// that keeps the [`SNAPSHOT_CHUNKS_PER_STEP`] x [`PRESSURE_RECLAIM_BATCH`]
+/// smallest names above `cursor` (the last name reaped; empty = start),
+/// then checks them in 64-name DB chunks, so a stable prefix of live
+/// snapshots cannot hide a later orphan. Memory stays at that bounded set.
+// shortcut: one O(n) directory scan per step (names only, no stat), so a
+// huge directory costs a readdir per step; upgrade to an on-disk index if
+// snapshot directories reach millions of entries.
 /// A snapshot for a live event, or one younger than
-/// [`SNAPSHOT_PUBLISH_GRACE`] (pending its event row), is never touched;
-/// orphans are re-checked against the DB right before unlink.
+/// [`SNAPSHOT_PUBLISH_GRACE`] (pending its event row), is never touched.
+/// The cursor moves only after a chunk was reaped without error.
 async fn sweep_orphan_snapshots(
     store: &Arc<Store>,
     dir: &Path,
     cursor: &mut String,
 ) -> anyhow::Result<SnapshotSweep> {
-    let batch = PRESSURE_RECLAIM_BATCH as usize;
+    let limit = SNAPSHOT_CHUNKS_PER_STEP * PRESSURE_RECLAIM_BATCH as usize;
+    let Some((names, more)) = scan_snapshot_names(dir, cursor, limit).await? else {
+        cursor.clear();
+        return Ok(SnapshotSweep {
+            reclaimed: 0,
+            complete: true,
+        });
+    };
+    if names.is_empty() {
+        cursor.clear();
+        return Ok(SnapshotSweep {
+            reclaimed: 0,
+            complete: true,
+        });
+    }
+    let names: Vec<String> = names.into_iter().collect();
     let mut reclaimed = 0;
-    for _ in 0..SNAPSHOT_CHUNKS_PER_STEP {
-        let mut names = std::collections::BTreeSet::new();
-        let mut more = false;
-        let mut rd = match tokio::fs::read_dir(dir).await {
-            Ok(rd) => rd,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                cursor.clear();
-                return Ok(SnapshotSweep {
-                    reclaimed,
-                    complete: true,
-                });
-            }
-            Err(e) => return Err(e.into()),
-        };
-        while let Some(entry) = rd.next_entry().await? {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("jpg") {
-                continue;
-            }
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if stem <= cursor.as_str() {
-                continue;
-            }
-            names.insert(stem.to_string());
-            if names.len() > batch {
-                names.pop_last();
-                more = true;
-            }
-        }
-        match names.last() {
-            Some(last) if more => cursor.clone_from(last),
-            _ => cursor.clear(),
-        }
-        reclaimed += reap_orphan_chunk(store, dir, names.into_iter().collect()).await?;
-        if reclaimed > 0 || !more {
+    let mut chunks = names.chunks(PRESSURE_RECLAIM_BATCH as usize).peekable();
+    while let Some(chunk) = chunks.next() {
+        reclaimed += reap_orphan_chunk(store, dir, chunk.to_vec()).await?;
+        let last = chunks.peek().is_none();
+        if last && !more {
+            cursor.clear();
             return Ok(SnapshotSweep {
                 reclaimed,
-                complete: !more,
+                complete: true,
             });
+        }
+        if let Some(name) = chunk.last() {
+            cursor.clone_from(name);
+        }
+        if reclaimed > 0 {
+            break;
         }
     }
     Ok(SnapshotSweep {
         reclaimed,
         complete: false,
     })
+}
+
+/// Stream `dir` once and return the `limit` smallest `.jpg` stems greater
+/// than `cursor`, plus whether more exist. `None` when `dir` is missing.
+async fn scan_snapshot_names(
+    dir: &Path,
+    cursor: &str,
+    limit: usize,
+) -> anyhow::Result<Option<(std::collections::BTreeSet<String>, bool)>> {
+    let mut rd = match tokio::fs::read_dir(dir).await {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let mut names = std::collections::BTreeSet::new();
+    let mut more = false;
+    while let Some(entry) = rd.next_entry().await? {
+        let file_name = entry.file_name();
+        let Some(stem) = file_name.to_str().and_then(|n| n.strip_suffix(".jpg")) else {
+            continue;
+        };
+        if stem <= cursor {
+            continue;
+        }
+        names.insert(stem.to_string());
+        if names.len() > limit {
+            names.pop_last();
+            more = true;
+        }
+    }
+    Ok(Some((names, more)))
 }
 
 /// Delete the orphans among `ids` (snapshot stems in `dir`); returns the
@@ -2353,5 +2376,63 @@ mod tests {
         assert!(sweep_orphan_snapshots(&store, &not_a_dir, &mut cur)
             .await
             .is_err());
+    }
+
+    /// A DB error mid-sweep must not advance the cursor past names that
+    /// were never reaped.
+    #[tokio::test]
+    async fn snapshot_sweep_db_error_leaves_cursor_unmoved() {
+        let (store, dir, _clips_dir) = build_store_with_mixed_clips(1, 0, 0).await;
+        let snaps = dir.path().join("snapshots");
+        tokio::fs::create_dir_all(&snaps).await.unwrap();
+        for _ in 0..200 {
+            tokio::fs::write(snaps.join(format!("{}.jpg", uuid::Uuid::now_v7())), b"x")
+                .await
+                .unwrap();
+        }
+        store.pool().close().await;
+        let mut cursor = String::new();
+        assert!(sweep_orphan_snapshots(&store, &snaps, &mut cursor)
+            .await
+            .is_err());
+        assert!(cursor.is_empty(), "cursor unmoved after a DB error");
+    }
+
+    /// Selection is the smallest names above the cursor regardless of
+    /// directory order (tests-after: the original RED was order-dependent).
+    #[tokio::test]
+    async fn scan_snapshot_names_returns_smallest_above_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in ["e", "b", "d", "a", "c", "f"] {
+            tokio::fs::write(dir.path().join(format!("{n}.jpg")), b"x")
+                .await
+                .unwrap();
+        }
+        tokio::fs::write(dir.path().join("a.txt"), b"x")
+            .await
+            .unwrap();
+        let (names, more) = scan_snapshot_names(dir.path(), "a", 3)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(names.into_iter().collect::<Vec<_>>(), ["b", "c", "d"]);
+        assert!(more);
+        let (names, more) = scan_snapshot_names(dir.path(), "d", 3)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(names.into_iter().collect::<Vec<_>>(), ["e", "f"]);
+        assert!(!more);
+    }
+
+    /// A snapshot that vanishes between scan and stat (concurrent removal
+    /// by the sink dispatcher) is tolerated.
+    #[tokio::test]
+    async fn reap_orphan_chunk_tolerates_vanished_file() {
+        let (store, dir, _clips_dir) = build_store_with_mixed_clips(1, 0, 0).await;
+        let n = reap_orphan_chunk(&store, dir.path(), vec!["gone".into()])
+            .await
+            .unwrap();
+        assert_eq!(n, 0);
     }
 }
