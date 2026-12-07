@@ -6193,7 +6193,9 @@ mod tests {
     /// failing validation: the rule still saves and the step is skipped.
     #[tokio::test]
     async fn validate_rule_warns_on_talk_down_audio_missing_from_the_library() {
-        let (state, ..) = build_test_state(None).await;
+        // Hold the TempDir: dropping it deletes the SQLite file, and a lookup
+        // on a fresh pool connection then errors instead of returning None.
+        let (state, _store, _dir, ..) = build_test_state(None).await;
         let missing = "11111111-2222-4333-8444-555555555555";
         let req = axum::Json(super::ValidateRuleReq {
             when: "object.label == 'person'".into(),
