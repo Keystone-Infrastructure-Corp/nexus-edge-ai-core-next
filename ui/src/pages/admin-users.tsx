@@ -80,6 +80,11 @@ export function AdminUsersPage() {
 
       <Card>
         <CardContent className="p-0">
+          {usersQuery.isError && users ? (
+            <p role="status" className="px-3 py-2 text-xs text-destructive">
+              Could not refresh users; showing the last successful read.
+            </p>
+          ) : null}
           {usersQuery.isLoading ? (
             <div className="space-y-2 p-4">
               {[0, 1, 2].map((i) => (
@@ -97,11 +102,7 @@ export function AdminUsersPage() {
             </div>
           ) : (
             <div className="overflow-x-auto">
-              {usersQuery.isError ? (
-                <p role="status" className="px-3 py-2 text-xs text-destructive">
-                  Could not refresh users; showing the last successful read.
-                </p>
-              ) : null}
+
               <table className="w-full text-sm">
                 <thead className="bg-muted/30 text-xs uppercase text-muted-foreground">
                   <tr>

@@ -100,9 +100,11 @@ export function DashboardPage() {
   const sse = useSSE<AlertEvent & { alerted?: boolean }>({
     url: "/api/v1/stream/events",
     maxBuffer: 20,
+    // Audit-only (alerted=false) and unclassified events are not alerts, and
+    // must not push real ones out of the buffer.
+    accept: (e) => e.alerted === true,
   });
-  // Audit-only (alerted=false) and unclassified events are not alerts.
-  const liveAlerts = sse.events.filter((e) => e.alerted === true);
+  const liveAlerts = sse.events;
 
   // Rolling buffer of CPU/RAM percentages for sparklines.
   const cpuBuf = useRollingBuffer(metricsQuery.data?.cpu.usage_pct ?? null);

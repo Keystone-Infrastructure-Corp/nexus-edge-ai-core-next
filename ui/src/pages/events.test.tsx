@@ -158,4 +158,12 @@ describe("events page live disposition", () => {
     expect(note.closest("[role=status]")).toBeTruthy();
     expect(screen.getByText("kept person")).toBeTruthy();
   });
+
+  it("labels an empty list stale when a refresh fails after a successful empty read", async () => {
+    stubStored([], 1);
+    const client = renderEvents();
+    await screen.findByText(/No events match/);
+    await client.refetchQueries({ queryKey: ["events", "list", 200] });
+    await screen.findByText(/could not refresh events/i);
+  });
 });

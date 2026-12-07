@@ -464,6 +464,38 @@ describe("dashboard readings", () => {
     expect(screen.queryByText("unclassified person")).toBeNull();
   });
 
+  it("keeps a real alert in the buffer through a burst of audit-only events", async () => {
+    const opened: OpenEventSource[] = [];
+    vi.stubGlobal(
+      "EventSource",
+      class extends OpenEventSource {
+        constructor() {
+          super();
+          opened.push(this);
+        }
+      },
+    );
+    stubEngine(healthy);
+    renderDashboard();
+    await screen.findByText("Quiet on the wire");
+    const send = (id: string, label: string, alerted: boolean) =>
+      (opened[0] as unknown as { onmessage: (m: { data: string }) => void }).onmessage({
+        data: JSON.stringify({
+          event_id: id,
+          camera_id: 1,
+          label,
+          severity: "low",
+          captured_at: new Date().toISOString(),
+          alerted,
+        }),
+      });
+    act(() => {
+      send("real", "real alert", true);
+      for (let i = 0; i < 30; i++) send(`audit-${i}`, `audit ${i}`, false);
+    });
+    expect(await screen.findByText("real alert")).toBeTruthy();
+  });
+
   it("does not call the backends unavailable before their request has been sent", async () => {
     // Offline, a query is paused: it has not answered, but it is not loading.
     onlineManager.setOnline(false);

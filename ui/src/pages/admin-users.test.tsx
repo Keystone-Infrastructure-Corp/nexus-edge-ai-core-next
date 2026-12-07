@@ -74,4 +74,12 @@ describe("admin users page reads", () => {
     await waitFor(() => expect(screen.queryByText(/showing the last successful read/i)).toBeNull());
     expect(screen.getByText("alice")).toBeTruthy();
   });
+
+  it("labels an empty list stale when a refresh fails after a successful empty read", async () => {
+    stub([ok({ users: [] }), fail]);
+    const client = renderPage();
+    await screen.findByText("No users.");
+    await client.refetchQueries({ queryKey: ["admin", "users"] });
+    await screen.findByText(/could not refresh users/i);
+  });
 });

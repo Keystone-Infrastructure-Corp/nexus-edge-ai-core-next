@@ -328,6 +328,12 @@ function SinkHealthCard({
           </span>
         </div>
 
+        {failed && data ? (
+          <p role="status" className="text-xs text-destructive">
+            Could not refresh sink health; showing the last successful read.
+          </p>
+        ) : null}
+
         {loading ? (
           <Skeleton className="h-24 w-full" />
         ) : !data ? (
@@ -340,11 +346,7 @@ function SinkHealthCard({
           </p>
         ) : (
           <div className="overflow-x-auto">
-            {failed ? (
-              <p role="status" className="pb-2 text-xs text-destructive">
-                Could not refresh sink health; showing the last successful read.
-              </p>
-            ) : null}
+
             <table className="w-full text-sm">
               <thead className="text-xs uppercase text-muted-foreground">
                 <tr>

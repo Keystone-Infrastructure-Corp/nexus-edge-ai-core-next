@@ -222,6 +222,13 @@ export function EventsPage() {
 
       <Card>
         <CardContent className="p-0">
+          {listQuery.isError && (listQuery.data || filtered.length > 0) ? (
+            <p role="status" className="px-3 py-2 text-xs text-destructive">
+              {listQuery.data
+                ? "Could not refresh events; showing the last successful read."
+                : "Could not load stored events; showing live events only."}
+            </p>
+          ) : null}
           {listQuery.isLoading ? (
             <div className="space-y-2 p-4">
               {[0, 1, 2, 3, 4].map((i) => (
@@ -241,13 +248,7 @@ export function EventsPage() {
             )
           ) : (
             <div className="overflow-x-auto">
-              {listQuery.isError ? (
-                <p role="status" className="px-3 py-2 text-xs text-destructive">
-                  {listQuery.data
-                    ? "Could not refresh events; showing the last successful read."
-                    : "Could not load stored events; showing live events only."}
-                </p>
-              ) : null}
+
               <table className="w-full text-sm">
                 <thead className="bg-muted/30 text-xs uppercase text-muted-foreground">
                   <tr>

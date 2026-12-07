@@ -79,4 +79,12 @@ describe("delivery page sink health reads", () => {
     await client.refetchQueries({ queryKey: ["delivery", "sinks-health"] });
     await waitFor(() => expect(screen.queryByText(/showing the last successful read/i)).toBeNull());
   });
+
+  it("labels an empty result stale when a refresh fails after a successful empty read", async () => {
+    stubHealth([ok({ windows: [], sinks: [] }), fail]);
+    const client = renderPage();
+    await screen.findByText("No sinks configured.");
+    await client.refetchQueries({ queryKey: ["delivery", "sinks-health"] });
+    await screen.findByText(/could not refresh sink health/i);
+  });
 });
