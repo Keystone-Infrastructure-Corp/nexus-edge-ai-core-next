@@ -30,10 +30,18 @@ Each invocation patches the matching `artifacts[].sha256` entry in
 `models/models-manifest.json` so the engine's load-time checksum
 verification (when wired) sees fresh values.
 
+Each export is cut before the YOLO26 selection tail (TopK, Div, Mod,
+Gather) so the engine runs that tail on the CPU (SPEC-118, SPEC-119). The
+script writes a cut file only after it has checked the output shape and
+proved parity with the uncut graph on public sample images.
+
 Outputs:
-    models/yolo26n_512x288.onnx    (1×3×288×512, image input → output0 [1,300,6])
+    models/yolo26n_512x288.onnx    (1×3×288×512, image input → [1,A,84])
     models/yolo26n_1024x576.onnx
     models/yolo26n_1536x864.onnx
+
+where A = W/8·H/8 + W/16·H/16 + W/32·H/32 anchors and each row is
+x1,y1,x2,y2 in input pixels followed by 80 post-sigmoid class scores.
 """
 
 from __future__ import annotations
@@ -42,12 +50,15 @@ import argparse
 import hashlib
 import json
 import os
-import shutil
 import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MODELS_DIR = REPO_ROOT / "models"
+# Pre-TopK tensor [1, A, 4 + 80]: the input of the YOLO26 selection tail.
+CUT_TENSOR = "/model.23/Transpose_output_0"
+MAX_DET = 300
+PARITY_ATOL = 1e-5
 # Native 16:9 ladder: exact 16:9 ∩ stride-32 (W=512k, H=288k). The only
 # family that satisfies both YOLO's multiple-of-32 rule and exact 16:9.
 STATIC_SHAPES = ((512, 288), (1024, 576), (1536, 864))
@@ -111,6 +122,84 @@ def update_manifest_sha(model_id: str, artifact_path: str, new_sha: str) -> None
             print(f"[gen_yolo26n] manifest sha updated → {new_sha[:12]}…")
             return
     print(f"[gen_yolo26n] no manifest entry matched (id={model_id} path={artifact_path})")
+
+
+def anchor_count(w: int, h: int) -> int:
+    """Anchors over the stride 8/16/32 grids."""
+
+    return sum((w // s) * (h // s) for s in (8, 16, 32))
+
+
+def cut_graph(src: Path, dst: Path, tensor: str = CUT_TENSOR) -> None:
+    """Keep the graph input, take `tensor` as the only output."""
+
+    import onnx  # type: ignore
+    from onnx.utils import extract_model  # type: ignore
+
+    inputs = [i.name for i in onnx.load(str(src)).graph.input]
+    extract_model(str(src), str(dst), inputs, [tensor])
+    onnx.checker.check_model(str(dst))
+    print(f"[gen_yolo26n] onnx.checker ok: {dst.name}")
+
+
+def numpy_tail(pre):
+    """The YOLO26 selection tail on one image's [A, 4 + nc] tensor → [MAX_DET, 6].
+
+    Mirrors the end2end graph: top anchors by max class score, then top
+    anchor×class pairs among them, then each pair's box.
+    """
+
+    import numpy as np  # type: ignore
+
+    boxes, scores = pre[:, :4], pre[:, 4:]
+    nc = scores.shape[1]
+    anchors = np.argsort(-scores.max(axis=1), kind="stable")[:MAX_DET]
+    flat = scores[anchors].ravel()
+    pairs = np.argsort(-flat, kind="stable")[:MAX_DET]
+    picked = anchors[pairs // nc]
+    return np.concatenate(
+        [boxes[picked], flat[pairs, None], (pairs % nc)[:, None].astype(np.float32)],
+        axis=1,
+    )
+
+
+def sample_images(w: int, h: int):
+    """Public sample images bundled with ultralytics, as 1×3×H×W RGB in [0, 1]."""
+
+    import cv2  # type: ignore
+    import numpy as np  # type: ignore
+    from ultralytics.utils import ASSETS  # type: ignore
+
+    for name in ("bus.jpg", "zidane.jpg"):
+        bgr = cv2.imread(str(ASSETS / name))
+        if bgr is None:
+            raise FileNotFoundError(ASSETS / name)
+        rgb = cv2.cvtColor(cv2.resize(bgr, (w, h)), cv2.COLOR_BGR2RGB)
+        yield name, (rgb.transpose(2, 0, 1)[None].astype(np.float32) / 255.0)
+
+
+def verify_cut(uncut: Path, cut: Path, *, w: int, h: int, tail=numpy_tail) -> str | None:
+    """Return an error unless the cut output is [1, A, 84] and `tail` of it equals
+    the uncut `output0` within PARITY_ATOL on every sample image."""
+
+    import numpy as np  # type: ignore
+    import onnxruntime as ort  # type: ignore
+
+    want = (1, anchor_count(w, h), 84)
+    providers = ["CPUExecutionProvider"]
+    full = ort.InferenceSession(str(uncut), providers=providers)
+    part = ort.InferenceSession(str(cut), providers=providers)
+    in_name = full.get_inputs()[0].name
+    for name, x in sample_images(w, h):
+        ref = full.run(["output0"], {in_name: x})[0][0]
+        pre = part.run(None, {in_name: x})[0]
+        if pre.shape != want:
+            return f"{w}x{h} cut output shape {pre.shape}, expected {want}"
+        diff = float(np.abs(tail(pre[0]) - ref).max())
+        print(f"[gen_yolo26n] {w}x{h} anchors={want[1]} {name} parity max|Δ|={diff:.3g}")
+        if not diff <= PARITY_ATOL:
+            return f"{w}x{h} parity failed on {name}: max|Δ|={diff:.3g} > {PARITY_ATOL}"
+    return None
 
 
 def main() -> int:
@@ -203,7 +292,7 @@ def export_one(
     output: Path,
     manifest_artifact: str,
 ) -> int:
-    """Run one ultralytics export → copy to `output` → patch manifest sha."""
+    """Run one ultralytics export → cut → verify → replace `output` → patch manifest sha."""
 
     output.parent.mkdir(parents=True, exist_ok=True)
     shape = f"1x3x{h}x{w}"
@@ -232,13 +321,21 @@ def export_one(
     if src is None:
         print(f"[gen_yolo26n] ERROR: exported file not found in {candidates}")
         return 1
-    if src.resolve() != output.resolve():
-        shutil.copy2(src, output)
-        try:
-            os.unlink(src)
-        except OSError:
-            pass
-        print(f"[gen_yolo26n] copied {src} → {output}")
+    # The uncut export is only the parity reference; the cut file replaces
+    # `output` only after both checks pass.
+    tmp = output.with_name(output.stem + ".cut.tmp.onnx")
+    try:
+        cut_graph(src, tmp)
+        error = verify_cut(src, tmp, w=w, h=h)
+        if error:
+            print(f"[gen_yolo26n] ERROR: {error}")
+            return 1
+        os.replace(tmp, output)
+    finally:
+        for p in (src, tmp):
+            if p.resolve() != output.resolve():  # `--output yolo26n.onnx` names the export itself
+                p.unlink(missing_ok=True)
+    print(f"[gen_yolo26n] wrote cut graph {output}")
 
     sha = sha256_file(output)
     print(f"[gen_yolo26n] sha256 {sha}")
