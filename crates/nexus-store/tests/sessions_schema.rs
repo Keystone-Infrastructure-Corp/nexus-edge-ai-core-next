@@ -10,6 +10,8 @@
 //!   `expires_at`.
 //! * `UNIQUE(token_hash)` is enforced and surfaces as
 //!   `SessionsError::TokenHashCollision`.
+//! * `rotate_refresh_token` consumes a live parent once and rolls
+//!   back on a failed successor insert (SPEC-114).
 //! * `mark_refresh_token_rotated` flips `rotated_at`;
 //!   missing-id returns `SessionsError::NotFound`.
 //! * `revoke_chain` revokes every row sharing a `chain_id`
@@ -183,6 +185,88 @@ async fn mark_rotated_missing_id_returns_notfound() {
         .await
         .expect_err("missing id");
     assert!(matches!(err, SessionsError::NotFound(99_999)), "{err:?}");
+}
+
+fn successor<'a>(hash: &'a str, uid: i64, parent: i64) -> NewRefreshToken<'a> {
+    NewRefreshToken {
+        token_hash: hash,
+        user_id: uid,
+        chain_id: "chain-1",
+        parent_id: Some(parent),
+        expires_at: Utc::now() + Duration::days(30),
+        user_agent: None,
+        ip: None,
+    }
+}
+
+// SPEC-114: a parent rotates at most once; a second rotation writes nothing.
+#[tokio::test]
+async fn rotate_consumes_parent_once() {
+    let (store, _tmp) = fresh_store().await;
+    let uid = make_user(&store, "alice", Role::Operator).await;
+    let root = store
+        .insert_refresh_token(NewRefreshToken {
+            parent_id: None,
+            ..successor("h0", uid, 0)
+        })
+        .await
+        .unwrap();
+
+    let now = Utc::now();
+    let next = store
+        .rotate_refresh_token(root.id, now, successor("h1", uid, root.id))
+        .await
+        .unwrap()
+        .expect("live parent rotates");
+    assert_eq!(next.parent_id, Some(root.id));
+    assert!(store
+        .rotate_refresh_token(root.id, now, successor("h2", uid, root.id))
+        .await
+        .unwrap()
+        .is_none());
+    assert!(store
+        .get_refresh_token_by_hash("h2")
+        .await
+        .unwrap()
+        .is_none());
+    let root = store
+        .get_refresh_token_by_hash("h0")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!root.is_live_at(Utc::now()), "rotated → not live");
+    assert!(store
+        .rotate_refresh_token(99_999, now, successor("h3", uid, 99_999))
+        .await
+        .unwrap()
+        .is_none());
+}
+
+// SPEC-114: a failed successor insert rolls the parent's consumption back.
+#[tokio::test]
+async fn rotate_rolls_back_when_successor_insert_fails() {
+    let (store, _tmp) = fresh_store().await;
+    let uid = make_user(&store, "alice", Role::Operator).await;
+    let root = store
+        .insert_refresh_token(NewRefreshToken {
+            parent_id: None,
+            ..successor("h0", uid, 0)
+        })
+        .await
+        .unwrap();
+
+    // Reusing the parent's own hash makes the insert collide.
+    let err = store
+        .rotate_refresh_token(root.id, Utc::now(), successor("h0", uid, root.id))
+        .await
+        .expect_err("collision");
+    assert!(matches!(err, SessionsError::TokenHashCollision), "{err:?}");
+    let root = store
+        .get_refresh_token_by_hash("h0")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(root.is_live_at(Utc::now()), "consumption rolled back");
 }
 
 #[tokio::test]
