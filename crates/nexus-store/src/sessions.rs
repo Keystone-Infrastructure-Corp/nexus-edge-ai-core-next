@@ -179,8 +179,8 @@ impl Store {
         insert_refresh_row(&mut conn, token).await
     }
 
-    /// SPEC-114 — single-use rotation in one `BEGIN IMMEDIATE`
-    /// transaction: consume `parent_id` only if it is still live
+    /// SPEC-114 — single-use rotation in one
+    /// [`Store::begin_tx`] (`BEGIN IMMEDIATE`) transaction: consume `parent_id` only if it is still live
     /// (not rotated, revoked, idle-revoked or expired at `now`),
     /// then insert `successor`. `Ok(None)` means the parent was
     /// no longer live — typically a concurrent use of the same
@@ -193,11 +193,7 @@ impl Store {
         successor: NewRefreshToken<'_>,
     ) -> Result<Option<RefreshToken>, SessionsError> {
         let store = |e: sqlx::Error| SessionsError::Store(e.into());
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(store)?;
+        let mut tx = self.begin_tx().await?;
         let consumed = sqlx::query(
             "UPDATE auth_refresh_tokens \
                 SET rotated_at = ? \

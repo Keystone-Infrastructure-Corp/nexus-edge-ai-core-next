@@ -12,7 +12,8 @@
 //   3. If refresh itself 401s, we clear the session and emit an event
 //      that the AuthProvider picks up to bounce the user to /login.
 //   4. A refresh that completes after logout or a different login is
-//      discarded: it neither restores nor clears the session.
+//      discarded: it neither restores nor clears the session. A 401 for a
+//      request from an ended session is neither refreshed nor retried.
 //
 // Multi-tab: each tab has its own copy of this module and so its own
 // in-flight refresh. Two tabs refreshing the same token are a replay to
@@ -37,7 +38,10 @@ let currentAccessToken: string | null = null;
 let currentRefreshToken: string | null = null;
 let onSessionRotated: ((tokens: TokenResponse) => void) | null = null;
 let onSessionCleared: (() => void) | null = null;
-let pendingRefresh: Promise<boolean> | null = null;
+let pendingRefresh: { token: string | null; result: Promise<boolean> } | null = null;
+// Bumped when logout or another login replaces the session; our own
+// rotation keeps it, so a 401 can tell "same session" from "another one".
+let sessionEpoch = 0;
 
 export function configureClient(opts: {
   accessToken: string | null;
@@ -45,13 +49,13 @@ export function configureClient(opts: {
   onRotate: (tokens: TokenResponse) => void;
   onClear: () => void;
 }) {
-  currentAccessToken = opts.accessToken;
-  currentRefreshToken = opts.refreshToken;
+  setTokens(opts.accessToken, opts.refreshToken);
   onSessionRotated = opts.onRotate;
   onSessionCleared = opts.onClear;
 }
 
 export function setTokens(access: string | null, refresh: string | null) {
+  if (refresh !== currentRefreshToken) sessionEpoch++;
   currentAccessToken = access;
   currentRefreshToken = refresh;
 }
@@ -109,6 +113,7 @@ async function doFetch<T>(path: string, opts: RequestOptions): Promise<T> {
     headers["Content-Type"] = "application/json";
   }
   const sentAccessToken = headers.Authorization ? null : currentAccessToken;
+  const sentEpoch = sessionEpoch;
   if (sentAccessToken) {
     headers.Authorization = `Bearer ${sentAccessToken}`;
   }
@@ -125,7 +130,8 @@ async function doFetch<T>(path: string, opts: RequestOptions): Promise<T> {
     signal: opts.signal,
   });
 
-  if (res.status === 401 && !opts.skipRefresh && currentRefreshToken) {
+  // A 401 from a session that has since ended is not ours to refresh or retry.
+  if (res.status === 401 && !opts.skipRefresh && currentRefreshToken && sentEpoch === sessionEpoch) {
     const replacedSinceSent = sentAccessToken !== null && sentAccessToken !== currentAccessToken;
     const refreshed = replacedSinceSent || (await sharedRefresh());
     if (refreshed) {
@@ -163,10 +169,17 @@ async function doFetch<T>(path: string, opts: RequestOptions): Promise<T> {
 }
 
 function sharedRefresh(): Promise<boolean> {
-  pendingRefresh ??= tryRefresh().finally(() => {
-    pendingRefresh = null;
-  });
-  return pendingRefresh;
+  // Only requests of the same refresh token share; a new session starts its own.
+  if (pendingRefresh?.token !== currentRefreshToken) {
+    const entry = {
+      token: currentRefreshToken,
+      result: tryRefresh().finally(() => {
+        if (pendingRefresh === entry) pendingRefresh = null;
+      }),
+    };
+    pendingRefresh = entry;
+  }
+  return pendingRefresh.result;
 }
 
 async function tryRefresh(): Promise<boolean> {

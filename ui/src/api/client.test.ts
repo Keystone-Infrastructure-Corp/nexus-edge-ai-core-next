@@ -190,4 +190,35 @@ describe("401 refresh", () => {
     expect(onClear).not.toHaveBeenCalled();
     expect(getAccessToken()).toBe("B1");
   });
+
+  it("a new session does not join the old session's pending refresh", async () => {
+    const refresh = hold("refresh");
+    const pa = api.get("/a");
+    await settle();
+    setTokens("B1", "S1"); // another login, whose access token has expired
+    acceptedAccess = "";
+    acceptedRefresh = "S1";
+    const pb = api.get("/b");
+    await settle();
+    refresh.open();
+
+    await expect(pb).resolves.toEqual({ ok: "/api/v1/b" });
+    await expect(pa).rejects.toBeInstanceOf(ApiError);
+    expect(refreshes).toEqual(["R1", "S1"]);
+    expect(onRotate).toHaveBeenCalledTimes(1);
+    expect(getAccessToken()).toBe("A3");
+  });
+
+  it("a late 401 from a previous session is not retried with the new one", async () => {
+    const late = hold("Bearer A1 /api/v1/late");
+    const pLate = api.get("/late");
+    await settle();
+    setTokens("B1", "S1"); // logout, then another user signs in
+    acceptedAccess = "B1";
+    late.open();
+
+    await expect(pLate).rejects.toBeInstanceOf(ApiError);
+    expect(refreshes).toEqual([]);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
 });
