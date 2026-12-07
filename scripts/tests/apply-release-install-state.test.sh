@@ -74,4 +74,10 @@ PATH="$work/bin:$PATH" bash "$applier" reflip B >"$work/log" 2>&1 || fail "refli
 [[ -z "$(rollback_target)" ]] || fail "reflip left a rollback target: $(rollback_target)"
 [[ "$(key channel)" == "beta" ]] || fail "reflip dropped channel"
 
+# 5. The post-health prune also reaps claim dirs an interrupted apply left.
+fixture
+mkdir -p "$NEXUS_PREFIX/.apply.stale1/tree"
+prune B
+[[ ! -e "$NEXUS_PREFIX/.apply.stale1" ]] || fail "prune left a stale claim dir"
+
 echo "apply-release-install-state: ok"

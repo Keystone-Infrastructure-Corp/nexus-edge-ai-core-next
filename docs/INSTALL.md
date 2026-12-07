@@ -1388,28 +1388,36 @@ run by an operator from a release they chose, installs the applier and
 its key; an OTA never writes the key, so no release can vouch for
 itself. Without the key (or with a key, applier or directory that is
 not root-owned or is group/other-writable) the applier refuses every
-`apply` before touching anything, and the engine reports
-`failed:apply_failed`. `reflip` and `prune` need no key, so rollback
-keeps working.
+`apply` before touching anything (exit 3), and the engine reports
+`failed:trust_anchor_unavailable`. `reflip` and `prune` need no key, so
+rollback keeps working.
+
+A replayed older release is still signed with the same key, so `apply`
+accepts it, but it never brings back older root helpers: each helper
+carries a `nexus-helper-epoch` line, and the applier keeps the installed
+helper when the release's copy has a lower epoch than its own or the
+installed one.
 
 An appliance installed before this check first receives the new applier
 through an OTA applied by its **old** applier, which copies it into
 `/usr/local/sbin` without authenticating it. That copy proves nothing,
 and with no key installed the box refuses every later OTA. To bring an
 existing appliance onto the trusted path, an operator re-runs the
-installer from a fresh download of the release (the bootstrap checks
-the tarball's SHA-256; `NEXUS_REQUIRE_SIGNATURE=1` makes `install.sh`
-also require the signed release manifest):
+installer from a fresh download of the release:
 
 ```bash
 curl -fsSL https://github.com/Keystone-Infrastructure-Corp/nexus-edge-ai-core-next/releases/download/vX.Y.Z/bootstrap.sh \
-    | sudo NEXUS_REQUIRE_SIGNATURE=1 bash -s -- --version vX.Y.Z --keep-config
+    | sudo bash -s -- --version vX.Y.Z --keep-config
 ```
 
-Pick a version that is not already under `/opt/nexus/releases/`:
-`install.sh` reuses an existing release directory instead of the
-downloaded tarball. This reinstalls the applier, the deps wrapper and
-the trust key from that release. Do not
+What this run trusts is HTTPS to GitHub: the bootstrap downloads the
+tarball and its SHA-256 sidecar from the release and checks one against
+the other. The `MANIFEST.json` signature check (`NEXUS_REQUIRE_SIGNATURE=1`)
+adds nothing here, because it verifies against a public key shipped
+inside the same release. With `--tarball`, `install.sh` always extracts
+the downloaded tarball, replacing any same-version tree already under
+`/opt/nexus/releases/`, and reinstalls the applier, the deps wrapper and
+the trust key from it. Do not
 run `/opt/nexus/current/scripts/install.sh` for this step: that tree
 arrived through the unauthenticated path. Re-running the installer
 restores the root helpers but cannot prove an appliance whose `nexus`

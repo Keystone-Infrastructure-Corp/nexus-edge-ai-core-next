@@ -317,6 +317,14 @@ Dev/test notes:
   root-owned, or `apply` refuses. `bash
   scripts/tests/apply-release-authenticity.test.sh` needs root on
   Linux (CI runs it with `sudo`; locally use a throwaway container).
+  `apply` exits 3 (`failed:trust_anchor_unavailable`) when the key or a
+  root helper is missing or untrusted.
+- Root helpers carry `# nexus-helper-epoch: N`. `refresh_appliers`
+  never installs a release's helper below the running applier's or the
+  installed helper's epoch, so replaying an older signed release cannot
+  bring back a pre-fix helper. Bump the epoch in
+  `nexus-apply-release`, `nexus-apply-deps` and `nexus-diag` together
+  whenever a change closes a root-helper hole.
 - Crash-loop auto-rollback fires after the **3rd** consecutive
   post-restart version mismatch (`crash_count >= 3`), self-issuing a
   local `handle_rollback` to `previous_good` with `actor_token: None`

@@ -24,7 +24,7 @@ chmod 0755 "$work"
 install -d -m 0755 "$work/sbin" "$work/bin" "$work/src" "$work/keys"
 install -m 0755 "$here/../../deploy/nexus-apply-release" "$work/sbin/nexus-apply-release"
 applier="$work/sbin/nexus-apply-release"
-export NEXUS_PREFIX="$work/opt" NEXUS_CONFIG_DIR="$work/etc"
+export NEXUS_PREFIX="$work/opt" NEXUS_CONFIG_DIR="$work/etc" NEXUS_SBIN_DIR="$work/sbin"
 staging="$NEXUS_PREFIX/staging"
 trust_key="$NEXUS_CONFIG_DIR/release-signing-ed25519-v1.pem"
 effects="$work/side-effects.log"
@@ -58,7 +58,8 @@ make_release() { # <out.tar.gz> <version> <marker>
 }
 
 # A hand-built archive for shapes GNU tar will not create: <out> <spec...>,
-# each spec `file:<name>`, `sym:<name>:<target>` or `hard:<name>:<target>`.
+# each spec `file:<name>[:<octal mode>]`, `sym:<name>:<target>` or
+# `hard:<name>:<target>`.
 make_raw_archive() {
     python3 -I - "$@" <<'PY'
 import io, sys, tarfile
@@ -70,6 +71,7 @@ with tarfile.open(out, "w:gz") as tf:
         if kind == "file":
             data = b"evil\n"
             info.size = len(data)
+            info.mode = int(rest[0], 8) if rest else 0o644
             tf.addfile(info, io.BytesIO(data))
             continue
         info.type = tarfile.SYMTYPE if kind == "sym" else tarfile.LNKTYPE
@@ -114,7 +116,8 @@ stage() { # <tarball> [<manifest> <sig>]
     fi
 }
 
-apply() { PATH="$work/bin:$PATH" bash "$applier" apply "$1" >"$work/log" 2>&1; }
+rc=0
+apply() { rc=0; PATH="$work/bin:$PATH" bash "$applier" apply "$1" >"$work/log" 2>&1 || rc=$?; return "$rc"; }
 
 no_side_effects() { # <case> <version...>
     local name="$1" v
@@ -181,6 +184,7 @@ fixture
 sign "$src/good.json" "$src/other.sig" "$work/keys/other.pem"
 stage "$src/good.tar.gz" "$src/good.json" "$src/other.sig"
 expect_rejected untrusted-key 0.2.0
+[[ "$rc" == 1 ]] || fail "untrusted-key: exit $rc, want 1 (a bad signature is not a missing trust anchor)"
 
 # --- staged input is a symlink (root must not follow it) ----------------------
 fixture
@@ -191,32 +195,36 @@ rm -f "$staging/update.tar.gz"
 ln -s "$work/rootonly/good.tar.gz" "$staging/update.tar.gz"
 expect_rejected staged-symlink 0.2.0
 
-# --- trust-key prerequisites fail closed --------------------------------------
+# --- trust-key prerequisites fail closed, with their own exit code (3) --------
+expect_untrusted() { # <case> <version>: rejected, and with the trust exit code
+    expect_rejected "$@"
+    [[ "$rc" == 3 ]] || fail "$1: exit $rc, want 3 (trust prerequisite)"
+}
 fixture
 rm -f "$trust_key"
 stage "$src/good.tar.gz" "$src/good.json" "$src/good.sig"
-expect_rejected missing-trust-key 0.2.0
+expect_untrusted missing-trust-key 0.2.0
 
 fixture
 chmod 0664 "$trust_key"
 stage "$src/good.tar.gz" "$src/good.json" "$src/good.sig"
-expect_rejected writable-trust-key 0.2.0
+expect_untrusted writable-trust-key 0.2.0
 
 fixture
 mv "$trust_key" "$work/keys/linked.pem"
 ln -s "$work/keys/linked.pem" "$trust_key"
 stage "$src/good.tar.gz" "$src/good.json" "$src/good.sig"
-expect_rejected symlinked-trust-key 0.2.0
+expect_untrusted symlinked-trust-key 0.2.0
 
 fixture
 chown 65534 "$trust_key"
 stage "$src/good.tar.gz" "$src/good.json" "$src/good.sig"
-expect_rejected foreign-owned-trust-key 0.2.0
+expect_untrusted foreign-owned-trust-key 0.2.0
 
 fixture
 chmod 0775 "$applier"
 stage "$src/good.tar.gz" "$src/good.json" "$src/good.sig"
-expect_rejected writable-applier 0.2.0
+expect_untrusted writable-applier 0.2.0
 chmod 0755 "$applier"
 
 # --- signed archives that try to leave releases/<version>/ ---------------------
@@ -236,6 +244,8 @@ escape_case other-release-entry 0.4.0 "file:0.4.0/VERSION" "file:0.1.0/marker"
 escape_case absolute-symlink 0.4.0 "file:0.4.0/VERSION" "sym:0.4.0/out:$work" "file:0.4.0/out/escaped"
 escape_case escaping-symlink 0.4.0 "file:0.4.0/VERSION" "sym:0.4.0/out:../.." "file:0.4.0/out/escaped"
 escape_case escaping-hardlink 0.4.0 "file:0.4.0/VERSION" "hard:0.4.0/h:0.1.0/marker"
+escape_case setuid-entry 0.4.0 "file:0.4.0/VERSION" "file:0.4.0/bin/su:4755"
+escape_case world-writable-entry 0.4.0 "file:0.4.0/VERSION" "file:0.4.0/bin/w:0666"
 
 # --- staged_release_replacement_cannot_change_verified_bytes ------------------
 # An openssl shim swaps the staged archive while the signature is being
@@ -253,6 +263,50 @@ apply 0.2.0 || fail "swap: valid apply failed: $(tr '\n' ' ' < "$work/log")"
 [[ "$(cat "$NEXUS_PREFIX/releases/0.2.0/marker" 2>/dev/null)" == "good" ]] \
     || fail "swap: installed bytes are not the verified ones"
 rm -f "$work/bin/openssl"
+
+# --- older_signed_release_cannot_downgrade_the_root_helpers -------------------
+# Every older release is signed with the same key, so a replayed one must not
+# put back helpers from before a security fix: refresh_appliers refuses any
+# helper whose epoch is below the running applier's or the installed one's.
+make_helper_release() { # <out.tar.gz> <version> <applier source>
+    local d
+    d="$(mktemp -d)"
+    mkdir -p "$d/$2/scripts"
+    printf '%s\n' "$2" > "$d/$2/VERSION"
+    cp "$3" "$d/$2/scripts/nexus-apply-release"
+    printf '#!/bin/sh\necho pre-epoch deps\n' > "$d/$2/scripts/nexus-apply-deps"
+    printf '#!/bin/sh\necho pre-epoch diag\n' > "$d/$2/scripts/nexus-diag"
+    chmod 0755 "$d/$2/scripts/"*
+    tar --owner=0 --group=0 --numeric-owner -C "$d" -czf "$1" "$2"
+    rm -rf "$d"
+}
+signed_stage() { # <tarball> <version>
+    make_manifest "$1.json" "$2" "$(sha256 "$1")"
+    sign "$1.json" "$1.sig"
+    stage "$1" "$1.json" "$1.sig"
+}
+cp "$applier" "$work/current-applier"
+printf '#!/bin/sh\necho pre-epoch applier\n' > "$src/old-applier"
+
+fixture
+make_helper_release "$src/old.tar.gz" 0.0.9 "$src/old-applier"
+signed_stage "$src/old.tar.gz" 0.0.9
+apply 0.0.9 || fail "downgrade: an older signed release must still apply: $(tr '\n' ' ' < "$work/log")"
+cmp -s "$applier" "$work/current-applier" || fail "downgrade: installed applier replaced by a pre-epoch one"
+[[ ! -e "$work/sbin/nexus-apply-deps" ]] || fail "downgrade: pre-epoch nexus-apply-deps installed"
+[[ ! -e "$work/sbin/nexus-diag" ]] || fail "downgrade: pre-epoch nexus-diag installed"
+install -m 0755 "$work/current-applier" "$applier"
+
+# Control: a same-epoch applier fix still reaches the box.
+fixture
+cp "$work/current-applier" "$src/fixed-applier"
+echo '# a same-epoch fix' >> "$src/fixed-applier"
+make_helper_release "$src/fixed.tar.gz" 0.3.0 "$src/fixed-applier"
+signed_stage "$src/fixed.tar.gz" 0.3.0
+apply 0.3.0 || fail "same-epoch: apply failed: $(tr '\n' ' ' < "$work/log")"
+cmp -s "$applier" "$src/fixed-applier" || fail "same-epoch: applier fix not refreshed"
+install -m 0755 "$work/current-applier" "$applier"
+rm -f "$work/sbin/nexus-apply-deps" "$work/sbin/nexus-diag"
 
 # --- valid signed release installs (success path control) ---------------------
 fixture

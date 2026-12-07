@@ -52,6 +52,12 @@
 # failure in any step logs and the script still exits 0 so a core update is
 # NEVER blocked on an optional plugin, log hygiene, or release pruning. The
 # sole non-zero exit is a usage error (bad/missing release dir).
+# nexus-helper-epoch: 1
+# ^ Security epoch of the root helpers. nexus-apply-release never replaces an
+# installed helper with one from a release with a lower (or no) epoch, so a
+# replayed older signed release cannot put back helpers from before a security
+# fix. Bump it in nexus-apply-release, nexus-apply-deps and nexus-diag together
+# whenever a release closes a root-helper hole (SPEC-111).
 set -euo pipefail
 
 log()  { printf 'nexus-apply-deps: %s\n' "$*"; }

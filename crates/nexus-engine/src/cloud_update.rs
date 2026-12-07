@@ -818,12 +818,24 @@ async fn install_release(
         }
         Ok(s) => {
             warn!(code = ?s.code(), "update: `nexus-apply-release apply` exited non-zero");
-            Err("apply_failed")
+            Err(apply_exit_failure(s.code()))
         }
         Err(e) => {
             warn!(error = %e, "update: failed to spawn `nexus-apply-release apply`");
             Err("apply_failed")
         }
+    }
+}
+
+/// The failure code for an applier `apply` that exited non-zero: exit 3 means
+/// its root-owned trust key or helpers are missing or untrusted, which only an
+/// operator install run fixes.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn apply_exit_failure(code: Option<i32>) -> &'static str {
+    if code == Some(3) {
+        "trust_anchor_unavailable"
+    } else {
+        "apply_failed"
     }
 }
 
@@ -1060,6 +1072,16 @@ mod tests {
         p.target_version = "9.9.9".to_string();
         assert!(verify_signature(&p).is_err());
         std::env::remove_var("NEXUS_RELEASE_SIGNING_PUBKEY_PEM");
+    }
+
+    /// The applier exits 3 when its root-owned trust key or helpers are
+    /// missing or untrusted. That needs an operator install run, not a
+    /// retry, so the fleet must be able to tell it apart.
+    #[test]
+    fn a_missing_trust_anchor_is_its_own_failure_code() {
+        assert_eq!(apply_exit_failure(Some(3)), "trust_anchor_unavailable");
+        assert_eq!(apply_exit_failure(Some(1)), "apply_failed");
+        assert_eq!(apply_exit_failure(None), "apply_failed");
     }
 
     #[test]

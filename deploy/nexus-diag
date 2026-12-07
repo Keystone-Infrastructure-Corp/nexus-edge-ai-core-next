@@ -49,6 +49,12 @@
 #
 # Exit codes: 0 success, non-zero on refusal or failure.
 
+# nexus-helper-epoch: 1
+# ^ Security epoch of the root helpers. nexus-apply-release never replaces an
+# installed helper with one from a release with a lower (or no) epoch, so a
+# replayed older signed release cannot put back helpers from before a security
+# fix. Bump it in nexus-apply-release, nexus-apply-deps and nexus-diag together
+# whenever a release closes a root-helper hole (SPEC-111).
 set -euo pipefail
 
 log()  { printf 'nexus-diag: %s\n' "$*"; }

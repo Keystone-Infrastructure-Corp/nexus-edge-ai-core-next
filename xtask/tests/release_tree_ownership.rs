@@ -161,3 +161,43 @@ fn release_ships_the_applier_trust_key_and_only_the_installer_installs_it() {
         "do_apply must authenticate before extracting"
     );
 }
+
+/// SPEC-111 review I1. `install.sh --tarball` used to reuse an existing
+/// `releases/<version>/`, a tree an earlier unauthenticated OTA may have
+/// planted, and install the trust key and root helpers from it. With a tarball
+/// the installer must always extract that tarball.
+#[test]
+fn installer_with_a_tarball_always_extracts_it() {
+    let install = read("scripts/install.sh");
+    let branch = install
+        .split("if [[ -n \"$TARBALL\" ]]; then")
+        .nth(1)
+        .and_then(|rest| rest.split("\nelse\n").next())
+        .expect("install.sh --tarball branch");
+    assert!(
+        branch.contains("tar -xzf \"$TARBALL\""),
+        "the --tarball branch must extract the tarball"
+    );
+    assert!(
+        !branch.contains("re-using, skipping extract"),
+        "the --tarball branch must never install from an existing release dir"
+    );
+}
+
+/// SPEC-111 review C1. The applier refuses a release's helper below its own
+/// epoch, so the three root helpers must declare one and move together.
+#[test]
+fn root_helpers_share_one_security_epoch() {
+    let epoch = |rel: &str| {
+        read(rel)
+            .lines()
+            .find_map(|l| l.strip_prefix("# nexus-helper-epoch: "))
+            .and_then(|n| n.parse::<u32>().ok())
+            .unwrap_or_else(|| panic!("{rel} must declare `# nexus-helper-epoch: N`"))
+    };
+    let applier = epoch("deploy/nexus-apply-release");
+    assert!(applier >= 1, "the SPEC-111 applier is epoch 1 or later");
+    for rel in ["deploy/nexus-apply-deps", "deploy/nexus-diag"] {
+        assert_eq!(epoch(rel), applier, "{rel} must share the applier's epoch");
+    }
+}
