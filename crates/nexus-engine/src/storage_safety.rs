@@ -88,6 +88,11 @@ const PRESSURE_RECLAIM_BATCH: i64 = 64;
 /// memory and DB lookups; the cursor resumes where it stopped.
 const SNAPSHOT_CHUNKS_PER_STEP: usize = 8;
 
+/// Sweeps one ladder step may run while none frees anything and the scan
+/// is incomplete (16 x 512 = 8192 names). Past it the step falls through
+/// to footage so the disk-safety deadline stays bounded.
+const SNAPSHOT_SWEEPS_PER_STEP: usize = 16;
+
 /// A rowless snapshot younger than this is pending publication: the
 /// supervisor writes the JPEG before it commits the `events` row.
 const SNAPSHOT_PUBLISH_GRACE: Duration = Duration::from_secs(120);
@@ -638,15 +643,24 @@ async fn pressure_reclaim(
 
     // Tier 2 — orphaned alert snapshots.
     if let Some(dir) = cfg.snapshots_dir.as_deref() {
-        let sweep = sweep_orphan_snapshots(store, dir, snapshot_cursor).await?;
-        if sweep.reclaimed > 0 {
-            info!(
-                reclaimed = sweep.reclaimed,
-                "pressure: reclaimed orphaned alert snapshots"
-            );
-            return Ok(true);
+        // Keep sweeping from the cursor until something is freed, the scan
+        // wraps, or the budget is spent: footage is evicted only after that.
+        let mut complete = false;
+        for _ in 0..SNAPSHOT_SWEEPS_PER_STEP {
+            let sweep = sweep_orphan_snapshots(store, dir, snapshot_cursor).await?;
+            if sweep.reclaimed > 0 {
+                info!(
+                    reclaimed = sweep.reclaimed,
+                    "pressure: reclaimed orphaned alert snapshots"
+                );
+                return Ok(true);
+            }
+            complete = sweep.complete;
+            if complete {
+                break;
+            }
         }
-        if !sweep.complete {
+        if !complete {
             // Not "nothing to reclaim": the cursor resumes on the next step.
             info!("pressure: snapshot sweep budget spent; resuming next step");
         }
@@ -2434,5 +2448,68 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(n, 0);
+    }
+
+    /// More live snapshots than one sweep's 512-name budget must not push
+    /// the ladder into footage eviction while an orphan is still ahead.
+    #[tokio::test]
+    async fn pressure_reclaim_keeps_sweeping_before_evicting_footage() {
+        use nexus_store::EventStore as _;
+        use nexus_types::{AlertEvent, Artifacts, Severity};
+
+        let (store, dir, clips_dir) = build_store_with_mixed_clips(1, 0, 1).await;
+        let snaps = dir.path().join("snapshots");
+        tokio::fs::create_dir_all(&snaps).await.unwrap();
+        for _ in 0..1100 {
+            let id = uuid::Uuid::now_v7();
+            store
+                .record_event(&AlertEvent {
+                    event_id: id,
+                    camera_id: 1,
+                    rule_id: "r1".into(),
+                    track_id: Some(1),
+                    label: "person".into(),
+                    severity: Severity::High,
+                    bbox: None,
+                    frame_id: 1,
+                    captured_at: chrono::Utc::now(),
+                    trace_id: "t".into(),
+                    artifacts: Artifacts::default(),
+                    context: serde_json::Map::new(),
+                    frame_w: 0,
+                    frame_h: 0,
+                })
+                .await
+                .unwrap();
+            tokio::fs::write(snaps.join(format!("{id}.jpg")), b"x")
+                .await
+                .unwrap();
+        }
+        let orphan = snaps.join(format!("{}.jpg", uuid::Uuid::now_v7()));
+        tokio::fs::write(&orphan, b"x").await.unwrap();
+        age_snapshot(&orphan);
+
+        let cfg = StorageSafetyConfig {
+            clips_dir,
+            snapshots_dir: Some(snaps),
+            low_watermark_pct: 15,
+            panic_watermark_pct: 5,
+            sample_interval: Duration::from_millis(20),
+        };
+        let bus: Arc<dyn Bus> = Arc::new(nexus_bus::BroadcastBus::new(64));
+        assert!(
+            pressure_reclaim(&cfg, &store, &bus, &mut 0usize, &mut String::new())
+                .await
+                .unwrap()
+        );
+        assert!(!orphan.exists(), "orphan reclaimed in the first step");
+        assert!(
+            store
+                .find_hard_evict_candidate(1, Utc::now())
+                .await
+                .unwrap()
+                .is_some(),
+            "no footage evicted while the sweep was incomplete"
+        );
     }
 }
