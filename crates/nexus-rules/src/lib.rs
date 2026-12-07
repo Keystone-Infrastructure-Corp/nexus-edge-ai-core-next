@@ -406,6 +406,38 @@ impl RuleEvaluator {
         camera_zones: &[ZoneConfig],
         objects: impl IntoIterator<Item = &'a TrackedObject, IntoIter: Clone>,
     ) -> Vec<AlertEvent> {
+        self.evaluate_frame(
+            true,
+            camera_id,
+            frame_id,
+            captured_at,
+            captured_mono,
+            trace_id,
+            frame_width,
+            frame_height,
+            camera_zones,
+            objects,
+        )
+    }
+
+    /// [`Self::evaluate`] for a frame whose detector may have been skipped
+    /// (crowd skip policy). `detector_ran == false` means the frame carries no
+    /// detection evidence, so the ordinary debounce streak neither advances nor
+    /// resets, like a frame that never reaches the evaluator.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_frame<'a>(
+        &self,
+        detector_ran: bool,
+        camera_id: CameraId,
+        frame_id: FrameId,
+        captured_at: DateTime<Utc>,
+        captured_mono: Instant,
+        trace_id: &TraceId,
+        frame_width: u32,
+        frame_height: u32,
+        camera_zones: &[ZoneConfig],
+        objects: impl IntoIterator<Item = &'a TrackedObject, IntoIter: Clone>,
+    ) -> Vec<AlertEvent> {
         let rules = self.rules.load();
         let mut out = Vec::new();
         let mut state = self.track_state.lock();
@@ -492,7 +524,11 @@ impl RuleEvaluator {
             // eligible match, a reset on a frame with none. Object order must
             // not matter, so the reset waits until every object is judged.
             let repeated = entry.last_frame == Some(frame_id);
-            entry.last_frame = Some(frame_id);
+            if detector_ran {
+                entry.last_frame = Some(frame_id);
+            }
+            // A repeat or a detector-skipped frame is no new evidence.
+            let no_evidence = repeated || !detector_ran;
             let mut frame_matched = false;
 
             for (o, binding) in objects.iter_mut() {
@@ -577,13 +613,16 @@ impl RuleEvaluator {
                     if !matched {
                         continue;
                     }
-                    if !repeated && !frame_matched {
+                    if !no_evidence && !frame_matched {
                         entry.consecutive_hits = entry.consecutive_hits.saturating_add(1);
                     }
                     frame_matched = true;
                     if entry.consecutive_hits < cfg.debounce.consecutive_frames {
                         continue;
                     }
+                }
+                if repeated {
+                    continue;
                 }
                 let cooldown = Duration::from_millis(cfg.debounce.cooldown_ms);
                 if entry
@@ -642,7 +681,7 @@ impl RuleEvaluator {
                     context,
                 });
             }
-            if !repeated && !frame_matched {
+            if !no_evidence && !frame_matched {
                 entry.consecutive_hits = 0;
             }
         }
@@ -1881,6 +1920,11 @@ mod tests {
         assert_eq!(frame_alerts(&ev, 5, &[person(1)]), 0, "same frame again");
         assert_eq!(frame_alerts(&ev, 5, &[]), 0, "an empty repeat is not a gap");
         assert_eq!(frame_alerts(&ev, 6, &[person(1)]), 1);
+        assert_eq!(
+            frame_alerts(&ev, 6, &[person(1)]),
+            0,
+            "a repeat never emits"
+        );
     }
 
     #[test]
@@ -1908,5 +1952,38 @@ mod tests {
         // A new track id for the same object is inside the cooldown.
         assert_eq!(at(3, &person(9)), 0);
         assert_eq!(at(4, &person(9)), 0);
+    }
+
+    #[test]
+    fn a_detector_skipped_frame_neither_advances_nor_resets_the_streak() {
+        let ev = RuleEvaluator::new(&unit_rules_cfg(), &[two_frame_rule()]).unwrap();
+        let frame = |detector_ran: bool, frame_id: FrameId, objects: &[TrackedObject]| {
+            ev.evaluate_frame(
+                detector_ran,
+                1,
+                frame_id,
+                Utc::now(),
+                Instant::now(),
+                &"t".into(),
+                100,
+                100,
+                &[],
+                objects,
+            )
+            .len()
+        };
+        // Alternate frames skip the detector: the tracker only coasts.
+        assert_eq!(frame(true, 1, &[person(1)]), 0);
+        assert_eq!(frame(false, 2, &[coasting(1)]), 0);
+        assert_eq!(
+            frame(true, 3, &[person(1)]),
+            1,
+            "streak reaches 2 across a skip"
+        );
+        // A coasting-only frame after a real detection still resets.
+        let ev = RuleEvaluator::new(&unit_rules_cfg(), &[two_frame_rule()]).unwrap();
+        assert_eq!(frame_alerts(&ev, 1, &[person(1)]), 0);
+        assert_eq!(frame_alerts(&ev, 2, &[coasting(1)]), 0);
+        assert_eq!(frame_alerts(&ev, 3, &[person(1)]), 0);
     }
 }

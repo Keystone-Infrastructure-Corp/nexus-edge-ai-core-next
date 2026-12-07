@@ -1291,7 +1291,8 @@ async fn run_camera(
 
                 let mut events = {
                     let _g = info_span!("frame.rules").entered();
-                    evaluator.evaluate(
+                    evaluator.evaluate_frame(
+                        !skip_detector,
                         cfg.id,
                         frame_id,
                         frame.captured_at,
