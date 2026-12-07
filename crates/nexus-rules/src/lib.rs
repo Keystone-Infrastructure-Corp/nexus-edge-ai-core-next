@@ -296,6 +296,8 @@ struct StaticAlertState {
 #[derive(Default, Clone)]
 struct TrackState {
     consecutive_hits: u32,
+    /// Frame the streak last saw; a repeat of it is not new evidence.
+    last_frame: Option<FrameId>,
     /// Capture stamp of the frame the last alert fired on.
     last_emitted: Option<Instant>,
     static_alerts: HashMap<u64, StaticAlertState>,
@@ -404,6 +406,38 @@ impl RuleEvaluator {
         camera_zones: &[ZoneConfig],
         objects: impl IntoIterator<Item = &'a TrackedObject, IntoIter: Clone>,
     ) -> Vec<AlertEvent> {
+        self.evaluate_frame(
+            true,
+            camera_id,
+            frame_id,
+            captured_at,
+            captured_mono,
+            trace_id,
+            frame_width,
+            frame_height,
+            camera_zones,
+            objects,
+        )
+    }
+
+    /// [`Self::evaluate`] for a frame whose detector may have been skipped
+    /// (crowd skip policy). `detector_ran == false` means the frame carries no
+    /// detection evidence, so the ordinary debounce streak neither advances nor
+    /// resets, like a frame that never reaches the evaluator.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_frame<'a>(
+        &self,
+        detector_ran: bool,
+        camera_id: CameraId,
+        frame_id: FrameId,
+        captured_at: DateTime<Utc>,
+        captured_mono: Instant,
+        trace_id: &TraceId,
+        frame_width: u32,
+        frame_height: u32,
+        camera_zones: &[ZoneConfig],
+        objects: impl IntoIterator<Item = &'a TrackedObject, IntoIter: Clone>,
+    ) -> Vec<AlertEvent> {
         let rules = self.rules.load();
         let mut out = Vec::new();
         let mut state = self.track_state.lock();
@@ -486,6 +520,16 @@ impl RuleEvaluator {
             entry
                 .static_alerts
                 .retain(|track_id, _| objects.iter().any(|(o, _)| o.track_id == *track_id));
+            // The ordinary streak counts frames: one step per frame with an
+            // eligible match, a reset on a frame with none. Object order must
+            // not matter, so the reset waits until every object is judged.
+            let repeated = entry.last_frame == Some(frame_id);
+            if detector_ran {
+                entry.last_frame = Some(frame_id);
+            }
+            // A repeat or a detector-skipped frame is no new evidence.
+            let no_evidence = repeated || !detector_ran;
+            let mut frame_matched = false;
 
             for (o, binding) in objects.iter_mut() {
                 let o: &TrackedObject = o;
@@ -554,7 +598,7 @@ impl RuleEvaluator {
                             ..StaticAlertState::default()
                         };
                     }
-                    if static_alert.emitted {
+                    if static_alert.emitted || no_evidence {
                         continue;
                     }
                     if !matched {
@@ -567,13 +611,18 @@ impl RuleEvaluator {
                     }
                 } else {
                     if !matched {
-                        entry.consecutive_hits = 0;
                         continue;
                     }
-                    entry.consecutive_hits = entry.consecutive_hits.saturating_add(1);
+                    if !no_evidence && !frame_matched {
+                        entry.consecutive_hits = entry.consecutive_hits.saturating_add(1);
+                    }
+                    frame_matched = true;
                     if entry.consecutive_hits < cfg.debounce.consecutive_frames {
                         continue;
                     }
+                }
+                if repeated {
+                    continue;
                 }
                 let cooldown = Duration::from_millis(cfg.debounce.cooldown_ms);
                 if entry
@@ -631,6 +680,9 @@ impl RuleEvaluator {
                     artifacts: Artifacts::default(),
                     context,
                 });
+            }
+            if !no_evidence && !frame_matched {
+                entry.consecutive_hits = 0;
             }
         }
         out
@@ -1734,5 +1786,248 @@ mod tests {
             vec![("is_a".to_string(), 1), ("is_b".to_string(), 2)],
             "a rule fired on an object whose label it never matched"
         );
+    }
+
+    // -----------------------------------------------------------------
+    // SPEC-113 / BUG-387 — `consecutive_frames` counts consecutive
+    // eligible matching FRAMES, not matching objects.
+    // -----------------------------------------------------------------
+
+    fn two_frame_rule() -> RuleConfig {
+        let mut rule = rule_with_zones(None);
+        rule.debounce.consecutive_frames = 2;
+        rule.debounce.cooldown_ms = 0;
+        rule
+    }
+
+    fn person(track_id: u64) -> TrackedObject {
+        let mut o = obj_at_pixels(10.0, 10.0, 40.0, 40.0);
+        o.track_id = track_id;
+        o
+    }
+
+    fn dog(track_id: u64) -> TrackedObject {
+        let mut o = person(track_id);
+        o.label = "dog".into();
+        o
+    }
+
+    fn coasting(track_id: u64) -> TrackedObject {
+        let mut o = person(track_id);
+        o.detection_bbox = None;
+        o
+    }
+
+    fn frame_alerts(ev: &RuleEvaluator, frame_id: FrameId, objects: &[TrackedObject]) -> usize {
+        ev.evaluate(
+            1,
+            frame_id,
+            Utc::now(),
+            Instant::now(),
+            &"t".into(),
+            100,
+            100,
+            &[],
+            objects,
+        )
+        .len()
+    }
+
+    #[test]
+    fn two_objects_do_not_satisfy_two_frames() {
+        let ev = RuleEvaluator::new(&unit_rules_cfg(), &[two_frame_rule()]).unwrap();
+        assert_eq!(frame_alerts(&ev, 1, &[person(1), person(2)]), 0);
+        assert!(frame_alerts(&ev, 2, &[person(1), person(2)]) > 0);
+    }
+
+    #[test]
+    fn empty_frame_resets_rule_debounce() {
+        let ev = RuleEvaluator::new(&unit_rules_cfg(), &[two_frame_rule()]).unwrap();
+        assert_eq!(frame_alerts(&ev, 1, &[person(1)]), 0);
+        assert_eq!(frame_alerts(&ev, 2, &[]), 0);
+        assert_eq!(frame_alerts(&ev, 3, &[person(1)]), 0, "match/empty/match");
+        assert_eq!(frame_alerts(&ev, 4, &[person(1)]), 1);
+    }
+
+    #[test]
+    fn ineligible_only_frame_resets_rule_debounce() {
+        let mut hidden = person(1);
+        hidden
+            .attributes
+            .insert(STATIC_ATTRIBUTE_KEY.into(), JsonValue::Bool(true));
+        let mut young = person(1);
+        young.age_ms = 0;
+        let mut rule = two_frame_rule();
+        rule.debounce.min_track_age_ms = 500;
+        for (name, gap) in [
+            ("coasting only", coasting(1)),
+            ("static-suppressed only", hidden),
+            ("too young only", young),
+            ("predicate miss only", dog(1)),
+        ] {
+            let ev = RuleEvaluator::new(&unit_rules_cfg(), &[rule.clone()]).unwrap();
+            assert_eq!(frame_alerts(&ev, 1, &[person(1)]), 0, "{name}");
+            assert_eq!(frame_alerts(&ev, 2, &[gap]), 0, "{name}");
+            assert_eq!(frame_alerts(&ev, 3, &[person(1)]), 0, "match/{name}/match");
+        }
+    }
+
+    #[test]
+    fn out_of_zone_only_frame_resets_rule_debounce() {
+        let mut rule = two_frame_rule();
+        rule.gates.zones = Some(vec!["z_topleft".into()]);
+        let ev = RuleEvaluator::new(&unit_rules_cfg(), &[rule]).unwrap();
+        let zones = [top_left_quad_zone()];
+        let alerts = |frame_id: FrameId, o: &TrackedObject| {
+            ev.evaluate(
+                1,
+                frame_id,
+                Utc::now(),
+                Instant::now(),
+                &"t".into(),
+                100,
+                100,
+                &zones,
+                std::slice::from_ref(o),
+            )
+            .len()
+        };
+        let outside = obj_at_pixels(60.0, 60.0, 90.0, 90.0);
+        assert_eq!(alerts(1, &person(1)), 0);
+        assert_eq!(alerts(2, &outside), 0);
+        assert_eq!(alerts(3, &person(1)), 0, "match/out-of-zone/match");
+        assert_eq!(alerts(4, &person(1)), 1);
+    }
+
+    #[test]
+    fn object_order_does_not_change_debounce() {
+        let outcome = |first: [TrackedObject; 2], second: [TrackedObject; 2]| {
+            let ev = RuleEvaluator::new(&unit_rules_cfg(), &[two_frame_rule()]).unwrap();
+            (frame_alerts(&ev, 1, &first), frame_alerts(&ev, 2, &second))
+        };
+        let forward = outcome([person(1), dog(2)], [person(1), dog(2)]);
+        let reversed = outcome([dog(2), person(1)], [dog(2), person(1)]);
+        let mixed = outcome([person(1), dog(2)], [dog(2), person(1)]);
+        assert_eq!(forward, (0, 1));
+        assert_eq!(reversed, forward);
+        assert_eq!(mixed, forward);
+    }
+
+    #[test]
+    fn a_repeated_frame_does_not_advance_the_streak() {
+        let ev = RuleEvaluator::new(&unit_rules_cfg(), &[two_frame_rule()]).unwrap();
+        assert_eq!(frame_alerts(&ev, 5, &[person(1)]), 0);
+        assert_eq!(frame_alerts(&ev, 5, &[person(1)]), 0, "same frame again");
+        assert_eq!(frame_alerts(&ev, 5, &[]), 0, "an empty repeat is not a gap");
+        assert_eq!(frame_alerts(&ev, 6, &[person(1)]), 1);
+        assert_eq!(
+            frame_alerts(&ev, 6, &[person(1)]),
+            0,
+            "a repeat never emits"
+        );
+    }
+
+    #[test]
+    fn cooldown_stays_camera_scoped_across_track_churn_with_frame_debounce() {
+        let mut rule = two_frame_rule();
+        rule.debounce.cooldown_ms = 60_000;
+        let ev = RuleEvaluator::new(&unit_rules_cfg(), &[rule]).unwrap();
+        let now = Instant::now();
+        let at = |frame_id: FrameId, o: &TrackedObject| {
+            ev.evaluate(
+                1,
+                frame_id,
+                Utc::now(),
+                now,
+                &"t".into(),
+                100,
+                100,
+                &[],
+                std::slice::from_ref(o),
+            )
+            .len()
+        };
+        assert_eq!(at(1, &person(1)), 0);
+        assert_eq!(at(2, &person(1)), 1);
+        // A new track id for the same object is inside the cooldown.
+        assert_eq!(at(3, &person(9)), 0);
+        assert_eq!(at(4, &person(9)), 0);
+    }
+
+    #[test]
+    fn a_detector_skipped_frame_neither_advances_nor_resets_the_streak() {
+        let ev = RuleEvaluator::new(&unit_rules_cfg(), &[two_frame_rule()]).unwrap();
+        let frame = |detector_ran: bool, frame_id: FrameId, objects: &[TrackedObject]| {
+            ev.evaluate_frame(
+                detector_ran,
+                1,
+                frame_id,
+                Utc::now(),
+                Instant::now(),
+                &"t".into(),
+                100,
+                100,
+                &[],
+                objects,
+            )
+            .len()
+        };
+        // Alternate frames skip the detector: the tracker only coasts.
+        assert_eq!(frame(true, 1, &[person(1)]), 0);
+        assert_eq!(frame(false, 2, &[coasting(1)]), 0);
+        assert_eq!(
+            frame(true, 3, &[person(1)]),
+            1,
+            "streak reaches 2 across a skip"
+        );
+        // A coasting-only frame after a real detection still resets.
+        let ev = RuleEvaluator::new(&unit_rules_cfg(), &[two_frame_rule()]).unwrap();
+        assert_eq!(frame_alerts(&ev, 1, &[person(1)]), 0);
+        assert_eq!(frame_alerts(&ev, 2, &[coasting(1)]), 0);
+        assert_eq!(frame_alerts(&ev, 3, &[person(1)]), 0);
+    }
+
+    #[test]
+    fn repeated_and_detector_skipped_frames_do_not_advance_a_parking_episode() {
+        let mut rule = two_frame_rule();
+        rule.predicate.when = "object.label == 'vehicle.car'".into();
+        let mut car = person(10);
+        car.label = "vehicle.car".into();
+        car.attributes.insert(
+            STATIC_ALERT_EPOCH_ATTRIBUTE_KEY.into(),
+            JsonValue::Number(0.into()),
+        );
+        let frame = |ev: &RuleEvaluator, detector_ran: bool, frame_id: FrameId| {
+            ev.evaluate_frame(
+                detector_ran,
+                1,
+                frame_id,
+                Utc::now(),
+                Instant::now(),
+                &"t".into(),
+                100,
+                100,
+                &[],
+                std::slice::from_ref(&car),
+            )
+            .len()
+        };
+        let mut three = rule.clone();
+        three.debounce.consecutive_frames = 3;
+        let ev = RuleEvaluator::new(&unit_rules_cfg(), &[three]).unwrap();
+        assert_eq!(frame(&ev, true, 1), 0);
+        assert_eq!(frame(&ev, true, 1), 0);
+        assert_eq!(frame(&ev, true, 2), 0, "a repeat is not a second frame");
+        assert_eq!(frame(&ev, true, 3), 1);
+
+        // A skipped frame that still carries an eligible object is no evidence.
+        let ev = RuleEvaluator::new(&unit_rules_cfg(), &[rule]).unwrap();
+        assert_eq!(frame(&ev, true, 1), 0);
+        assert_eq!(
+            frame(&ev, false, 2),
+            0,
+            "a skipped frame is not a second frame"
+        );
+        assert_eq!(frame(&ev, true, 3), 1);
     }
 }
