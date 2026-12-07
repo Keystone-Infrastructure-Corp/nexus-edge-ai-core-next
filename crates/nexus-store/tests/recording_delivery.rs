@@ -179,7 +179,7 @@ async fn recording_delivery_partitions_match_uploader_selection() {
     let missing_media = closed_clip(&store, 1, at(9, 10, 0), 300, false).await;
     let backoff = closed_clip(&store, 1, at(9, 20, 0), 400, true).await;
     store
-        .record_cold_upload_failure(backoff, now, "boom", Some(now + Duration::hours(1)), false)
+        .record_cold_upload_failure(backoff, now, "boom", now + Duration::hours(1))
         .await
         .unwrap();
     let ready_low = closed_clip(&store, 1, at(9, 30, 0), 1_000, true).await;
@@ -187,7 +187,7 @@ async fn recording_delivery_partitions_match_uploader_selection() {
     assert!(store.bump_clip_priority(ready_unknown, 1).await.unwrap());
     let ready_elapsed = closed_clip(&store, 2, at(9, 50, 0), 2_000, true).await;
     store
-        .record_cold_upload_failure(ready_elapsed, now, "boom", Some(now), false)
+        .record_cold_upload_failure(ready_elapsed, now, "boom", now)
         .await
         .unwrap();
     let open = open_clip(&store, 1, at(11, 59, 0)).await;
@@ -489,7 +489,7 @@ async fn recording_delivery_counts_a_transfer_after_a_pre_transfer_failure_as_re
     cold_backend(&store).await;
     let id = closed_clip(&store, 1, at(10, 0, 0), 1_000, true).await;
     store
-        .record_cold_upload_failure(id, at(10, 1, 0), "exists failed", None, false)
+        .record_cold_upload_failure(id, at(10, 1, 0), "exists failed", at(10, 1, 0))
         .await
         .unwrap();
     store
@@ -521,13 +521,7 @@ async fn recording_delivery_counts_every_retry_attempt_and_failure() {
             .await
             .unwrap();
         store
-            .record_cold_upload_failure(
-                id,
-                at(10, minute, 5),
-                "boom",
-                Some(at(10, minute, 30)),
-                false,
-            )
+            .record_cold_upload_failure(id, at(10, minute, 5), "boom", at(10, minute, 30))
             .await
             .unwrap();
     }
@@ -873,7 +867,7 @@ async fn recording_delivery_keeps_an_ordinary_loss_when_the_upload_fails_after_e
     store.cascade_delete_clip_metadata(id).await.unwrap();
     // The PUT fails; the replicator records it against a row that is gone.
     assert!(store
-        .record_cold_upload_failure(id, Utc::now(), "put failed", None, false)
+        .record_cold_upload_failure(id, Utc::now(), "put failed", Utc::now())
         .await
         .is_err());
     drop(in_flight);

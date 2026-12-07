@@ -9,9 +9,11 @@
 //! * `record_cold_upload_failure` with a FUTURE `cold_next_attempt_at`
 //!   gates the clip out of the pending working set; a PAST value
 //!   re-admits it; `cold_attempts` increments on every call.
-//! * `record_cold_upload_failure(.., quarantined = true)` and
-//!   `quarantine_clip` both drop the clip from the pending set AND
-//!   from `cold_replica_stats().pending_count` permanently.
+//! * `quarantine_clip` drops the clip from the pending set AND from
+//!   `cold_replica_stats().pending_count` permanently; repeated
+//!   `record_cold_upload_failure` calls never quarantine (BUG-395).
+//! * Migration 0043 requeues retry-exhausted and unknown-reason rows
+//!   and keeps oversize and damaged-layout rows quarantined.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::PathBuf;
@@ -113,7 +115,7 @@ async fn backoff_gate_excludes_then_readmits_pending_clip() {
     // Fail with a FUTURE next-attempt → gated out; attempts -> 1.
     let now = Utc::now();
     store
-        .record_cold_upload_failure(id, now, "boom", Some(now + Duration::hours(1)), false)
+        .record_cold_upload_failure(id, now, "boom", now + Duration::hours(1))
         .await
         .unwrap();
     let pending = store.clips_pending_cold_upload(10, None).await.unwrap();
@@ -133,7 +135,7 @@ async fn backoff_gate_excludes_then_readmits_pending_clip() {
     // Backoff elapsed (PAST next-attempt) → eligible again; attempts -> 2.
     let now2 = Utc::now();
     store
-        .record_cold_upload_failure(id, now2, "boom2", Some(now2 - Duration::hours(1)), false)
+        .record_cold_upload_failure(id, now2, "boom2", now2 - Duration::hours(1))
         .await
         .unwrap();
     let pending = store.clips_pending_cold_upload(10, None).await.unwrap();
@@ -186,7 +188,7 @@ async fn quarantine_removes_clip_from_pending_and_stats() {
 }
 
 #[tokio::test]
-async fn record_failure_with_quarantine_flag_excludes_clip() {
+async fn repeated_failures_never_quarantine_a_clip() {
     let (store, _dir) = fresh_store().await;
     store
         .upsert_camera(&sample_camera(1, "front"))
@@ -195,21 +197,103 @@ async fn record_failure_with_quarantine_flag_excludes_clip() {
     let id = insert_pending_clip(&store, 1, Utc::now() - Duration::minutes(5)).await;
 
     let now = Utc::now();
-    store
-        .record_cold_upload_failure(id, now, "max attempts reached", None, true)
-        .await
-        .unwrap();
+    for _ in 0..10 {
+        store
+            .record_cold_upload_failure(id, now, "backend down", now - Duration::minutes(1))
+            .await
+            .unwrap();
+    }
 
     let pending = store.clips_pending_cold_upload(10, None).await.unwrap();
-    assert!(pending.is_empty(), "quarantined clip must be excluded");
-
+    assert!(pending.iter().any(|c| c.id == id), "still retryable");
     let row = store.get_clip(id).await.unwrap().unwrap();
-    assert!(row.cold_quarantined);
-    assert_eq!(row.cold_attempts, 1);
+    assert!(!row.cold_quarantined);
+    assert_eq!(row.cold_attempts, 10);
+    assert!(store
+        .find_largest_quarantined_hot_clip()
+        .await
+        .unwrap()
+        .is_none());
+}
+
+/// Migration 0043 requeues quarantined rows that are not provably bad
+/// media (retry-exhausted, unknown reason) and leaves oversize and
+/// damaged-layout rows quarantined. Nothing is deleted.
+#[tokio::test]
+async fn migration_0043_requeues_only_rows_not_proven_bad() {
+    let (store, _dir) = fresh_store().await;
+    store
+        .upsert_camera(&sample_camera(1, "front"))
+        .await
+        .unwrap();
+    let mut ids = Vec::new();
+    for (n, (attempts, reason)) in [
+        (8, "backend: injected put failure"),
+        (
+            0,
+            "size 3000000000 bytes exceeds cold-upload ceiling 2000000 bytes",
+        ),
+        (0, "clip layout: box after moov is not moof"),
+        (3, "something written by hand"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id =
+            insert_pending_clip(&store, 1, Utc::now() - Duration::minutes(10 - n as i64)).await;
+        sqlx::query(
+            "UPDATE motion_clips
+                SET cold_quarantined = 1, cold_attempts = ?, cold_last_error = ?,
+                    cold_next_attempt_at = NULL
+              WHERE id = ?",
+        )
+        .bind(attempts)
+        .bind(reason)
+        .bind(id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        ids.push(id);
+    }
+    assert!(store
+        .clips_pending_cold_upload(10, None)
+        .await
+        .unwrap()
+        .is_empty());
+
+    sqlx::query(include_str!(
+        "../migrations/0043_requeue_retry_exhausted_clips.sql"
+    ))
+    .execute(store.pool())
+    .await
+    .unwrap();
+
+    let quarantined = |id: i64| {
+        let store = &store;
+        async move { store.get_clip(id).await.unwrap().unwrap() }
+    };
+    let exhausted = quarantined(ids[0]).await;
     assert!(
-        row.cold_next_attempt_at.is_none(),
-        "a quarantined clip has no scheduled next attempt"
+        !exhausted.cold_quarantined,
+        "retry-exhausted row is requeued"
     );
+    assert_eq!(exhausted.cold_attempts, 8, "attempt history is kept");
+    assert!(exhausted.cold_next_attempt_at.is_none(), "due at once");
+    assert!(quarantined(ids[1]).await.cold_quarantined, "oversize stays");
+    assert!(quarantined(ids[2]).await.cold_quarantined, "damaged stays");
+    assert!(
+        !quarantined(ids[3]).await.cold_quarantined,
+        "an unknown reason is not assumed corrupt"
+    );
+    let pending: Vec<i64> = store
+        .clips_pending_cold_upload(10, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(pending, vec![ids[0], ids[3]]);
+    assert_eq!(store.cold_replica_stats().await.unwrap().pending_count, 2);
 }
 
 #[tokio::test]
