@@ -113,37 +113,35 @@ fn tts_payload_drops_macos_metadata() {
     }
 }
 
-/// SPEC-111. The applier refuses every `apply` without its root-owned trust
-/// key, so the release must ship it and only the installer may install it.
+/// SPEC-111. The root applier is the trust anchor: it embeds the release
+/// public key, so an existing appliance needs no key file and no installer
+/// run. That key must stay the one the engine embeds and the cloud signs for.
 #[test]
-fn release_ships_the_applier_trust_key_and_only_the_installer_installs_it() {
-    let key = "release-signing-ed25519-v1.pem";
-    let wf = read(".github/workflows/release.yml");
-    assert!(
-        wf.contains(&format!("cp deploy/{key} \\\n"))
-            && wf.contains(&format!("\"$R/etc-templates/{key}\"")),
-        "release.yml must ship deploy/{key} under etc-templates/"
-    );
-    let common = read("scripts/lib/install-common.sh");
-    assert!(
-        common.contains("install -o root -g root -m 0644 \"$src\" \"$target\"")
-            && common.contains(&format!("local target=\"$NEXUS_CONFIG_DIR/{key}\"")),
-        "install-common.sh must install the key root-owned into the config dir"
-    );
-    assert!(
-        read("scripts/install.sh").contains("install_release_trust_key \"$RELEASE_DIR\""),
-        "install.sh must install the trust key"
-    );
+fn the_applier_embeds_the_release_key_the_engine_uses() {
+    let key = read("deploy/release-signing-ed25519-v1.pem");
     let applier = read("deploy/nexus-apply-release");
-    assert!(
-        applier.contains(&format!("trust_key=\"$config_dir/{key}\"")),
-        "the applier must read the key the installer writes"
+    let begin = "-----BEGIN PUBLIC KEY-----";
+    let end = "-----END PUBLIC KEY-----";
+    assert_eq!(
+        applier.matches(begin).count(),
+        1,
+        "the applier must embed exactly one public key"
     );
-    // The applier verifies with the key but never writes it.
+    let embedded = applier
+        .split(begin)
+        .nth(1)
+        .and_then(|rest| rest.split(end).next())
+        .map(|body| format!("{begin}{body}{end}"))
+        .expect("embedded key");
+    assert_eq!(
+        embedded,
+        key.trim(),
+        "deploy/nexus-apply-release must embed deploy/release-signing-ed25519-v1.pem"
+    );
     assert!(
-        !applier.lines().any(|l| l.contains("$trust_key")
-            && (l.contains("install ") || l.contains("cp ") || l.contains("mv "))),
-        "the applier must never install or replace its own trust key"
+        read("crates/nexus-engine/src/cloud_update.rs")
+            .contains("include_str!(\"../../../deploy/release-signing-ed25519-v1.pem\")"),
+        "the engine must embed deploy/release-signing-ed25519-v1.pem"
     );
     let apply = applier
         .split("do_apply() {")

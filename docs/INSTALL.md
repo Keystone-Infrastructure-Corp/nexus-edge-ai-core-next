@@ -1363,9 +1363,8 @@ the cloud:
    ([/etc/sudoers.d/nexus-update](../deploy/sudoers.d/nexus-update)).
    The applier trusts nothing the engine staged: it copies the staged
    files into a root-only directory, re-verifies the Ed25519 signature
-   with its own root-owned key
-   (`/etc/nexus/release-signing-ed25519-v1.pem`), checks the signed
-   version and SHA-256 against this apply and every archive entry
+   with the release key embedded in the applier itself, checks the
+   signed version and SHA-256 against this apply and every archive entry
    against the release root, and only then extracts the release into
    `/opt/nexus/releases/<version>/`, flips `/opt/nexus/current` and
    restarts `nexus-engine`. The restart sends `SIGTERM`; the systemd unit's `TimeoutStopSec=30s`
@@ -1383,47 +1382,50 @@ round-trip required. The cloud can also request a rollback
 explicitly via `update_rollback`; both paths reuse the same
 locally-cached, already-verified previous release (no re-download).
 
-**The applier's trust key and existing appliances.** Only `install.sh`,
-run by an operator from a release they chose, installs the applier and
-its key; an OTA never writes the key, so no release can vouch for
-itself. Without the key (or with a key, applier or directory that is
-not root-owned or is group/other-writable) the applier refuses every
-`apply` before touching anything (exit 3), and the engine reports
-`failed:trust_anchor_unavailable`. `reflip` and `prune` need no key, so
-rollback keeps working.
+**The applier's trust anchor and existing appliances.** The release
+public key is embedded in the root-owned applier
+(`/usr/local/sbin/nexus-apply-release`), so the applier is the trust
+anchor and no key file is installed. If the applier, its directory,
+`/opt/nexus`, `releases/` or `nexus-apply-deps` is not root-owned, is a
+link, or is group/other-writable, the applier refuses every `apply`
+before touching anything (exit 3), and the engine reports
+`failed:trust_anchor_unavailable`.
 
-A replayed older release is still signed with the same key, so `apply`
-accepts it, but it never brings back older root helpers: each helper
-carries a `nexus-helper-epoch` line, and the applier keeps the installed
-helper when the release's copy has a lower epoch than its own or the
-installed one.
+Existing appliances need **no installer run**. The first release that
+carries the new applier reaches a box through its old applier, which
+copies the new applier into `/usr/local/sbin` without authenticating it,
+exactly as every earlier applier fix arrived. That one hop is no less
+trusted than today's OTA. From then on the applier decides from the
+root-owned `current` link:
 
-An appliance installed before this check first receives the new applier
-through an OTA applied by its **old** applier, which copies it into
-`/usr/local/sbin` without authenticating it. That copy proves nothing,
-and with no key installed the box refuses every later OTA. To bring an
-existing appliance onto the trusted path, an operator re-runs the
-installer from a fresh download of the release:
+- **Strict mode**, whenever `current` points at a release whose applier
+  carries `nexus-helper-epoch` 1 or higher, or when `current` is
+  anything unexpected. `apply` authenticates the staged release against
+  the embedded key and refuses a release that predates this check, so
+  a replayed older signed release cannot reopen the hole. `reflip` to a
+  pre-check release is refused unless it is the recorded rollback
+  target (`previous_good_version` in the root-owned
+  `/etc/nexus/install-state.json`, which `nexus-apply-deps` writes
+  before every OTA flip).
+- **Legacy mode**, only while `current` points at a release that
+  predates the check. That is the state in which the old engine, which
+  stages no signed manifest, is running, so `apply` keeps the old
+  unauthenticated behaviour and a box rolled back during the transition
+  can still take its next OTA.
 
-```bash
-curl -fsSL https://github.com/Keystone-Infrastructure-Corp/nexus-edge-ai-core-next/releases/download/vX.Y.Z/bootstrap.sh \
-    | sudo bash -s -- --version vX.Y.Z --keep-config
-```
+The residual window: while `current` is a pre-check release, `apply` is
+as unauthenticated as before. While the pre-check release is still on
+disk as the recorded rollback target, a compromised `nexus` account
+can `reflip` to it and reach legacy mode. That exception closes when
+the next OTA apply records a newer rollback target, and the post-health
+prune after it removes the old tree. A rotation of the signing key ships the new key
+inside an applier refreshed by a release signed with the old one.
 
-What this run trusts is HTTPS to GitHub: the bootstrap downloads the
-tarball and its SHA-256 sidecar from the release and checks one against
-the other. The `MANIFEST.json` signature check (`NEXUS_REQUIRE_SIGNATURE=1`)
-adds nothing here, because it verifies against a public key shipped
-inside the same release. With `--tarball`, `install.sh` always extracts
-the downloaded tarball, replacing any same-version tree already under
-`/opt/nexus/releases/`, and reinstalls the applier, the deps wrapper and
-the trust key from it. Do not
-run `/opt/nexus/current/scripts/install.sh` for this step: that tree
-arrived through the unauthenticated path. Re-running the installer
-restores the root helpers but cannot prove an appliance whose `nexus`
-account was already compromised is otherwise clean. Rotating the
-signing key likewise needs this installer run on every appliance
-before the cloud signs with the new key.
+A replayed older release that has the check is still signed with the
+same key, so `apply` accepts it, but it never brings back older root
+helpers: each helper carries a `nexus-helper-epoch` line, and the
+applier keeps the installed helper when the release's copy has a lower
+epoch than its own or the installed one.
 
 **Prerequisites / notes:**
 

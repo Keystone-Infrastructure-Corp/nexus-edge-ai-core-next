@@ -296,7 +296,8 @@ if [[ -n "$TARBALL" ]]; then
     chmod 0755 "$tmpdir"
     # Never install from a tree already on disk: an OTA applied by an
     # older applier may have put it there unauthenticated, and this run
-    # installs the root helpers and the OTA trust key from it (SPEC-111).
+    # installs the root helpers, which hold the OTA release key, from it
+    # (SPEC-111).
     if [[ -e "$RELEASE_DIR" || -L "$RELEASE_DIR" ]]; then
         log "replacing existing $RELEASE_DIR with the tarball's contents"
         replaced="$(mktemp -d -p "$NEXUS_PREFIX/releases" .replaced.XXXXXX)"
@@ -461,7 +462,6 @@ install_apply_deps_wrapper "$RELEASE_DIR"
 # lets the sudoers grant stay a frozen, argv-independent wildcard.
 
 install_apply_release_wrapper "$RELEASE_DIR"
-install_release_trust_key "$RELEASE_DIR"
 
 # --- Remote-support diagnostic wrapper (ADR-066) ------------------------------
 # Root-owned wrapper (/usr/local/sbin/nexus-diag) — the ONE command the support

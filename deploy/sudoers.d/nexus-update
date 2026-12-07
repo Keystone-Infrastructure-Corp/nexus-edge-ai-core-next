@@ -47,7 +47,8 @@
 # the tarball with its signed manifest. Because `nexus` can also call the
 # wrapper directly, the wrapper trusts none of that: it claims the staged files
 # into a root-only dir and re-verifies the signature, version, digest and every
-# archive entry against the root-owned /etc/nexus key before acting (SPEC-111).
+# archive entry against the release key embedded in the wrapper itself before
+# acting (SPEC-111).
 #
 # Install:
 #   sudo install -m 0440 -o root -g root deploy/sudoers.d/nexus-update \

@@ -62,11 +62,11 @@ use uuid::Uuid;
 /// deployment. Rotate via the docs/cloud-console signing-key runbook
 /// (bump `signing_key_id` + ship a new edge release with the new key).
 ///
-/// `scripts/install.sh` installs this same file root-owned as the trust
-/// anchor of the privileged applier, which re-verifies the staged manifest
-/// (SPEC-111). An OTA never replaces that copy, so a rotation also needs an
-/// operator install run on every appliance before the cloud signs with the
-/// new key.
+/// The root-owned applier `deploy/nexus-apply-release` embeds this same key
+/// and re-verifies the staged manifest with it (SPEC-111); xtask
+/// `release_tree_ownership` keeps the two equal. A rotation ships both in a
+/// release signed with the old key, whose verified applier refresh brings the
+/// new key to every appliance before the cloud signs with it.
 const NEXUS_RELEASE_SIGNING_PUBKEY_V1: &str =
     include_str!("../../../deploy/release-signing-ed25519-v1.pem");
 
@@ -828,8 +828,8 @@ async fn install_release(
 }
 
 /// The failure code for an applier `apply` that exited non-zero: exit 3 means
-/// its root-owned trust key or helpers are missing or untrusted, which only an
-/// operator install run fixes.
+/// the applier or another root helper is untrusted, which only an operator
+/// install run fixes.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn apply_exit_failure(code: Option<i32>) -> &'static str {
     if code == Some(3) {
@@ -1074,8 +1074,7 @@ mod tests {
         std::env::remove_var("NEXUS_RELEASE_SIGNING_PUBKEY_PEM");
     }
 
-    /// The applier exits 3 when its root-owned trust key or helpers are
-    /// missing or untrusted. That needs an operator install run, not a
+    /// The applier exits 3 when it or another root helper is untrusted. That needs an operator install run, not a
     /// retry, so the fleet must be able to tell it apart.
     #[test]
     fn a_missing_trust_anchor_is_its_own_failure_code() {

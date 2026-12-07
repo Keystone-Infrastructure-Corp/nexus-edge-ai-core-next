@@ -41,6 +41,13 @@
 #                 target — so the keep set is {new, previous_good}. It ALWAYS
 #                 keeps the `current` target and fail-closes (deletes nothing)
 #                 on an empty keep set.
+#   5. rollback   with --no-prune (an OTA apply), records the outgoing
+#                 `current` as install-state.json's previous_good_version and
+#                 the incoming release as current_version. The applier's strict
+#                 mode reflips to a pre-SPEC-111 tree only when it is this
+#                 root-recorded target, and the OTA that first ships SPEC-111 is
+#                 applied by an older applier that runs this wrapper (refreshed
+#                 from the release) but records nothing itself.
 #
 # Every action is fixed, audited root code HERE — the signed release supplies
 # only DATA (apt list, journald config, which dirs exist), never new privileged
@@ -83,13 +90,18 @@ fi
 # (…/opt/nexus/releases/<version>). sudo authorises this wrapper ONLY with a
 # /opt/nexus/releases/* argument, so these resolve to the real tree:
 #   releases_dir = …/opt/nexus/releases     current_link = …/opt/nexus/current
-# NEXUS_JOURNALD_DIR is overridable ONLY for offline tests (a direct, non-sudo
-# invocation); under the real OTA sudo scrubs the environment, so production
-# always uses the real /etc path.
+# NEXUS_JOURNALD_DIR and NEXUS_CONFIG_DIR are overridable ONLY for offline
+# tests (a direct, non-sudo invocation); under the real OTA sudo scrubs the
+# environment, and they are dropped here whenever SUDO_USER is set, so
+# production always uses the real /etc paths.
+if [[ -n "${SUDO_USER:-}" ]]; then
+    unset NEXUS_JOURNALD_DIR NEXUS_CONFIG_DIR
+fi
 releases_dir="$(dirname "$release_dir")"
 prefix="$(dirname "$releases_dir")"
 current_link="$prefix/current"
 journald_dir="${NEXUS_JOURNALD_DIR:-/etc/systemd/journald.conf.d}"
+config_dir="${NEXUS_CONFIG_DIR:-/etc/nexus}"
 
 # Hard allowlist for apt. A package is installable iff this returns 0.
 # `gstreamer1.0-*` covers any current or future GStreamer plugin (the common
@@ -276,6 +288,44 @@ prune_old_releases() {
     return 0
 }
 
+# ---- 5. Record the rollback target (SPEC-111) --------------------------------
+# Runs before the applier flips `current`, so `current` is still the outgoing
+# release. Rewrites install-state.json whole, keeping its other keys, mode and
+# owner, the way nexus-apply-release's record_install_state does.
+record_rollback_target() {
+    local state="$config_dir/install-state.json" newv curv=""
+    [[ -d "$config_dir" ]] || return 0
+    newv="$(basename "$release_dir")"
+    if [[ -L "$current_link" ]]; then
+        curv="$(basename "$(readlink -f "$current_link" 2>/dev/null || true)")"
+    fi
+    [[ "$curv" != "$newv" && -d "$releases_dir/$curv" ]] || curv=""
+    if python3 -I -c '
+import json, os, sys
+path, cur, prev = sys.argv[1:4]
+state, st = {}, None
+if os.path.exists(path):
+    with open(path) as f:
+        state = json.load(f)
+    st = os.stat(path)
+state["current_version"] = cur
+state["previous_good_version"] = prev or None
+tmp = path + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(state, f, indent=2, sort_keys=True)
+    f.write("\n")
+if st:
+    os.chmod(tmp, st.st_mode & 0o7777)
+    os.chown(tmp, st.st_uid, st.st_gid)
+os.replace(tmp, path)
+' "$state" "$newv" "$curv"; then
+        log "install-state: current $newv, previous_good ${curv:-none}"
+    else
+        warn "could not record the rollback target in $state"
+    fi
+    return 0
+}
+
 # Every step is best-effort and fail-open: a core update is NEVER blocked on
 # optional plugins, log hygiene, journal-group membership, or release pruning.
 apply_apt_deps
@@ -285,5 +335,6 @@ if (( prune_enabled )); then
     prune_old_releases
 else
     log "--no-prune: skipping release pruning (deferred to post-health prune)"
+    record_rollback_target
 fi
 exit 0

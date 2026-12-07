@@ -5,11 +5,12 @@
 # otherwise stage any archive and have root extract it and run helpers from it.
 #
 # Runs the real applier as root against a temp prefix and config dir, with the
-# staged inputs owned by an unprivileged uid (the nexus account's role). Every
-# rejected case must leave no side effect: no extracted tree, `current`
-# unchanged, no restart. systemd-run/systemctl are stubbed. Linux only, as
-# root (CI runs it under sudo; locally use a throwaway container), and never
-# on a host with an installed applier.
+# staged inputs owned by an unprivileged uid (the nexus account's role). The
+# release key is embedded in the applier, so the fixture applier carries a test
+# key in its place. Every rejected case must leave no side effect: no extracted
+# tree, `current` unchanged, no restart. systemd-run/systemctl are stubbed.
+# Linux only, as root (CI runs it under sudo; locally use a throwaway
+# container), and never on a host with an installed applier.
 set -euo pipefail
 
 [[ "$(uname -s)" == "Linux" && "$EUID" -eq 0 ]] \
@@ -25,12 +26,12 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 chmod 0755 "$work"
-install -d -m 0755 "$work/sbin" "$work/bin" "$work/src" "$work/keys"
-install -m 0755 "$here/../../deploy/nexus-apply-release" "$work/sbin/nexus-apply-release"
+install -d -m 0755 "$work/sbin" "$work/bin" "$work/src" "$work/keys" "$work/journald"
 applier="$work/sbin/nexus-apply-release"
 export NEXUS_PREFIX="$work/opt" NEXUS_CONFIG_DIR="$work/etc" NEXUS_SBIN_DIR="$work/sbin"
+export NEXUS_JOURNALD_DIR="$work/journald"
 staging="$NEXUS_PREFIX/staging"
-trust_key="$NEXUS_CONFIG_DIR/release-signing-ed25519-v1.pem"
+state="$NEXUS_CONFIG_DIR/install-state.json"
 effects="$work/side-effects.log"
 real_openssl="$(command -v openssl)"
 
@@ -46,12 +47,30 @@ openssl genpkey -algorithm ed25519 -out "$work/keys/signing.pem" 2>/dev/null
 openssl genpkey -algorithm ed25519 -out "$work/keys/other.pem" 2>/dev/null
 openssl pkey -in "$work/keys/signing.pem" -pubout -out "$work/keys/signing.pub.pem"
 
+# The SPEC-111 applier with the test key in place of the embedded release key.
+spec111="$work/spec111-applier"
+python3 -I - "$here/../../deploy/nexus-apply-release" "$work/keys/signing.pub.pem" "$spec111" <<'PY'
+import re, sys
+src, key, out = sys.argv[1:]
+pem = open(key).read().strip()
+text, n = re.subn(r"-----BEGIN PUBLIC KEY-----\n.*?\n-----END PUBLIC KEY-----",
+                  lambda m: pem, open(src).read(), flags=re.S)
+if n != 1:
+    sys.exit("the applier must embed exactly one PEM public key")
+open(out, "w").write(text)
+PY
+chmod 0755 "$spec111"
+# A pre-SPEC-111 applier: no nexus-helper-epoch line.
+printf '#!/bin/sh\necho pre-epoch applier\n' > "$work/old-applier"
+
 # A release tree <version>/ with a marker naming its flavour, packed like
-# release.yml does (single bare-version top-level dir).
-make_release() { # <out.tar.gz> <version> <marker>
+# release.yml does (single bare-version top-level dir). It carries the SPEC-111
+# applier unless another one is named.
+make_release() { # <out.tar.gz> <version> <marker> [<applier>]
     local d
     d="$(mktemp -d)"
-    mkdir -p "$d/$2/bin" "$d/$2/lib"
+    mkdir -p "$d/$2/bin" "$d/$2/lib" "$d/$2/scripts"
+    install -m 0755 "${4:-$spec111}" "$d/$2/scripts/nexus-apply-release"
     printf '%s\n' "$2" > "$d/$2/VERSION"
     printf '%s\n' "$3" > "$d/$2/marker"
     printf '#!/bin/sh\necho %s\n' "$3" > "$d/$2/bin/nexus-engine"
@@ -99,16 +118,27 @@ sign() { # <manifest> <out.sig> [<key>]  -> base64 signature, as the payload car
     base64 -w0 "$1.bin" > "$2"
 }
 
-# Fresh prefix: release 0.1.0 is current and the rollback target; the trust key
-# is root-owned 0644 in the config dir.
-fixture() {
+# A release tree already on disk, carrying the given applier.
+tree() { # <version> <applier>
+    install -d -m 0755 "$NEXUS_PREFIX/releases/$1/scripts"
+    install -m 0755 "$2" "$NEXUS_PREFIX/releases/$1/scripts/nexus-apply-release"
+}
+
+# Fresh prefix: release 0.1.0 is current and the rollback target, a SPEC-111
+# tree (strict mode) or, with `legacy`, a pre-SPEC-111 one. No key file exists
+# anywhere: the applier embeds it. install-state.json is root-owned, as the
+# installer writes it. Only the SPEC-111 applier is installed.
+fixture() { # [legacy]
     rm -rf "$NEXUS_PREFIX" "$NEXUS_CONFIG_DIR" "$effects"
     install -d -m 0755 "$NEXUS_PREFIX" "$NEXUS_PREFIX/releases" "$NEXUS_CONFIG_DIR"
     install -d -m 0750 -o 65534 -g 65534 "$staging"
-    mkdir -p "$NEXUS_PREFIX/releases/0.1.0"
+    if [[ "${1:-}" == legacy ]]; then tree 0.1.0 "$work/old-applier"; else tree 0.1.0 "$spec111"; fi
     printf 'rollback target\n' > "$NEXUS_PREFIX/releases/0.1.0/marker"
     ln -s "$NEXUS_PREFIX/releases/0.1.0" "$NEXUS_PREFIX/current"
-    install -m 0644 "$work/keys/signing.pub.pem" "$trust_key"
+    printf '{"current_version": "0.1.0", "previous_good_version": null}\n' > "$state"
+    chmod 0644 "$state"
+    install -m 0755 "$spec111" "$applier"
+    rm -f "$work/sbin/nexus-apply-deps" "$work/sbin/nexus-diag"
 }
 
 # Stage as the service account would: files owned by the unprivileged uid.
@@ -122,6 +152,12 @@ stage() { # <tarball> [<manifest> <sig>]
 
 rc=0
 apply() { rc=0; PATH="$work/bin:$PATH" bash "$applier" apply "$1" >"$work/log" 2>&1 || rc=$?; return "$rc"; }
+reflip() { rc=0; PATH="$work/bin:$PATH" bash "$applier" reflip "$1" >"$work/log" 2>&1 || rc=$?; return "$rc"; }
+prune() { rc=0; PATH="$work/bin:$PATH" bash "$applier" prune "$1" >"$work/log" 2>&1 || rc=$?; return "$rc"; }
+current_is() { [[ "$(readlink "$NEXUS_PREFIX/current")" == "$NEXUS_PREFIX/releases/$1" ]]; }
+recorded_previous_good() {
+    python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("previous_good_version") or "")' "$state"
+}
 
 no_side_effects() { # <case> <version...>
     local name="$1" v
@@ -199,49 +235,27 @@ rm -f "$staging/update.tar.gz"
 ln -s "$work/rootonly/good.tar.gz" "$staging/update.tar.gz"
 expect_rejected staged-symlink 0.2.0
 
-# --- trust-key prerequisites fail closed, with their own exit code (3) --------
+# --- helper prerequisites fail closed, with their own exit code (3) -----------
+# The applier holds the release key, so it is the trust anchor.
 expect_untrusted() { # <case> <version>: rejected, and with the trust exit code
     expect_rejected "$@"
     [[ "$rc" == 3 ]] || fail "$1: exit $rc, want 3 (trust prerequisite)"
 }
 fixture
-rm -f "$trust_key"
-stage "$src/good.tar.gz" "$src/good.json" "$src/good.sig"
-expect_untrusted missing-trust-key 0.2.0
-
-fixture
-chmod 0664 "$trust_key"
-stage "$src/good.tar.gz" "$src/good.json" "$src/good.sig"
-expect_untrusted writable-trust-key 0.2.0
-
-fixture
-mv "$trust_key" "$work/keys/linked.pem"
-ln -s "$work/keys/linked.pem" "$trust_key"
-stage "$src/good.tar.gz" "$src/good.json" "$src/good.sig"
-expect_untrusted symlinked-trust-key 0.2.0
-
-fixture
-chown 65534 "$trust_key"
-stage "$src/good.tar.gz" "$src/good.json" "$src/good.sig"
-expect_untrusted foreign-owned-trust-key 0.2.0
-
-fixture
 chmod 0775 "$applier"
 stage "$src/good.tar.gz" "$src/good.json" "$src/good.sig"
 expect_untrusted writable-applier 0.2.0
-chmod 0755 "$applier"
 
 # The deps wrapper runs as root after verification; it must be trusted too.
 fixture
 install -m 0775 /dev/null "$work/sbin/nexus-apply-deps"
 stage "$src/good.tar.gz" "$src/good.json" "$src/good.sig"
 expect_untrusted writable-deps-wrapper 0.2.0
-rm -f "$work/sbin/nexus-apply-deps"
 
 # The helper dir is trusted even when the applier runs from elsewhere.
 fixture
 install -d -m 0755 "$work/alt"
-install -m 0755 "$applier" "$work/alt/nexus-apply-release"
+install -m 0755 "$spec111" "$work/alt/nexus-apply-release"
 chmod 0775 "$work/sbin"
 stage "$src/good.tar.gz" "$src/good.json" "$src/good.sig"
 saved_applier="$applier"
@@ -316,41 +330,147 @@ signed_stage() { # <tarball> <version>
     sign "$1.json" "$1.sig"
     stage "$1" "$1.json" "$1.sig"
 }
-cp "$applier" "$work/current-applier"
-printf '#!/bin/sh\necho pre-epoch applier\n' > "$src/old-applier"
+make_helper_release "$src/old.tar.gz" 0.0.9 "$work/old-applier"
 
-fixture
-make_helper_release "$src/old.tar.gz" 0.0.9 "$src/old-applier"
+# In legacy mode (`current` predates SPEC-111) an older release still applies,
+# but its helpers do not. Strict mode refuses it outright (below).
+fixture legacy
 signed_stage "$src/old.tar.gz" 0.0.9
-apply 0.0.9 || fail "downgrade: an older signed release must still apply: $(tr '\n' ' ' < "$work/log")"
-cmp -s "$applier" "$work/current-applier" || fail "downgrade: installed applier replaced by a pre-epoch one"
+apply 0.0.9 || fail "downgrade: an older release must still apply in legacy mode: $(tr '\n' ' ' < "$work/log")"
+cmp -s "$applier" "$spec111" || fail "downgrade: installed applier replaced by a pre-epoch one"
 [[ ! -e "$work/sbin/nexus-apply-deps" ]] || fail "downgrade: pre-epoch nexus-apply-deps installed"
 [[ ! -e "$work/sbin/nexus-diag" ]] || fail "downgrade: pre-epoch nexus-diag installed"
-install -m 0755 "$work/current-applier" "$applier"
 
 # A malformed epoch counts as below the floor, never as a pass: `08` is not
 # valid bash arithmetic and a 20-digit value overflows.
 for bad in 08 99999999999999999999; do
-    fixture
     printf '#!/bin/sh\n# nexus-helper-epoch: %s\necho malformed\n' "$bad" > "$src/bad-applier"
     make_helper_release "$src/bad.tar.gz" 0.0.8 "$src/bad-applier"
+    fixture legacy
     signed_stage "$src/bad.tar.gz" 0.0.8
     apply 0.0.8 || fail "epoch $bad: apply failed: $(tr '\n' ' ' < "$work/log")"
-    cmp -s "$applier" "$work/current-applier" || fail "epoch $bad: installed applier replaced"
-    install -m 0755 "$work/current-applier" "$applier"
-    rm -f "$work/sbin/nexus-apply-deps" "$work/sbin/nexus-diag"
+    cmp -s "$applier" "$spec111" || fail "epoch $bad: installed applier replaced"
+    # In strict mode a malformed epoch is below 1, so the release is refused.
+    fixture
+    signed_stage "$src/bad.tar.gz" 0.0.8
+    expect_rejected "strict-epoch-$bad" 0.0.8
 done
 
 # Control: a same-epoch applier fix still reaches the box.
 fixture
-cp "$work/current-applier" "$src/fixed-applier"
+cp "$spec111" "$src/fixed-applier"
 echo '# a same-epoch fix' >> "$src/fixed-applier"
 make_helper_release "$src/fixed.tar.gz" 0.3.0 "$src/fixed-applier"
 signed_stage "$src/fixed.tar.gz" 0.3.0
 apply 0.3.0 || fail "same-epoch: apply failed: $(tr '\n' ' ' < "$work/log")"
 cmp -s "$applier" "$src/fixed-applier" || fail "same-epoch: applier fix not refreshed"
-install -m 0755 "$work/current-applier" "$applier"
-rm -f "$work/sbin/nexus-apply-deps" "$work/sbin/nexus-diag"
+
+# --- strict_apply_refuses_a_pre_spec111_target --------------------------------
+# A replayed older release is still signed, but once `current` is SPEC-111
+# aware it would put back an engine that stages no manifest: refused before
+# any side effect.
+fixture
+signed_stage "$src/old.tar.gz" 0.0.9
+expect_rejected strict-pre-spec111-target 0.0.9
+cmp -s "$applier" "$spec111" || fail "strict-pre-spec111-target: installed applier replaced"
+
+# --- strict mode is the default on anything ambiguous -------------------------
+# `current` pointing outside releases/ (or not a link) is never legacy: an
+# unsigned apply stays refused.
+fixture
+install -d -m 0755 "$work/elsewhere"
+ln -sfn "$work/elsewhere" "$NEXUS_PREFIX/current"
+stage "$src/good.tar.gz"
+apply 0.2.0 && fail "ambiguous-current: unsigned apply accepted: $(tr '\n' ' ' < "$work/log")"
+[[ ! -e "$NEXUS_PREFIX/releases/0.2.0" && ! -s "$effects" ]] || fail "ambiguous-current: side effect"
+
+# --- strict_reflip_only_to_the_recorded_rollback_target -----------------------
+# A pre-SPEC-111 tree still on disk that is not the root-recorded rollback
+# target must not become `current` again: that would reopen legacy mode.
+fixture
+tree 0.0.5 "$work/old-applier"
+reflip 0.0.5 && fail "strict-reflip: reflip to a pre-SPEC-111 non-target accepted"
+current_is 0.1.0 || fail "strict-reflip: current moved to $(readlink "$NEXUS_PREFIX/current")"
+[[ ! -s "$effects" ]] || fail "strict-reflip: restart requested"
+# The same tree named by an untrusted (group-writable) state file: refused.
+fixture
+tree 0.0.5 "$work/old-applier"
+printf '{"current_version": "0.1.0", "previous_good_version": "0.0.5"}\n' > "$state"
+chmod 0664 "$state"
+reflip 0.0.5 && fail "strict-reflip: an untrusted install-state named the target"
+current_is 0.1.0 || fail "strict-reflip-untrusted: current moved"
+# Control: reflips between SPEC-111 trees are unchanged.
+fixture
+tree 0.1.1 "$spec111"
+reflip 0.1.1 || fail "strict-reflip: SPEC-111 reflip refused: $(tr '\n' ' ' < "$work/log")"
+current_is 0.1.1 || fail "strict-reflip: SPEC-111 reflip did not flip"
+
+# A strict prune cannot name a lingering pre-SPEC-111 tree as the rollback
+# target, so it cannot be reflipped to afterwards.
+fixture
+tree 0.0.5 "$work/old-applier"
+prune 0.0.5 || fail "strict-prune: exited $rc"
+[[ ! -e "$NEXUS_PREFIX/releases/0.0.5" ]] || fail "strict-prune: kept a pre-SPEC-111 non-target"
+[[ "$(recorded_previous_good)" != 0.0.5 ]] || fail "strict-prune: recorded 0.0.5 as previous_good"
+
+# --- existing appliance: old applier -> first SPEC-111 release -> next OTA ----
+# A pre-SPEC-111 applier, modelled on its `apply`: it extracts the staged
+# archive unauthenticated, refreshes the root helpers from it, runs the deps
+# wrapper before the flip, then flips `current`. The engine it serves stages
+# no manifest.
+cat > "$work/pre-spec111-applier" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+v="$2" p="$NEXUS_PREFIX" s="$NEXUS_SBIN_DIR"
+tar --no-same-owner -xzf "$p/staging/update.tar.gz" -C "$p/releases"
+for n in nexus-apply-release nexus-apply-deps nexus-diag; do
+    [[ -r "$p/releases/$v/scripts/$n" ]] || continue
+    cp "$p/releases/$v/scripts/$n" "$s/.$n.new" && chmod 0755 "$s/.$n.new" && mv -f "$s/.$n.new" "$s/$n"
+done
+[[ -x "$s/nexus-apply-deps" ]] && "$s/nexus-apply-deps" "$p/releases/$v" --no-prune
+ln -sfn "$p/releases/$v" "$p/current"
+EOF
+make_release "$src/first.tar.gz" 0.5.0 first
+# The first SPEC-111 release carries the real deps wrapper too.
+d="$(mktemp -d)"
+tar -xzf "$src/first.tar.gz" -C "$d"
+install -m 0755 "$here/../../deploy/nexus-apply-deps" "$d/0.5.0/scripts/nexus-apply-deps"
+tar --owner=0 --group=0 --numeric-owner -C "$d" -czf "$src/first.tar.gz" 0.5.0
+rm -rf "$d"
+make_release "$src/next.tar.gz" 0.6.0 next
+
+transition() { # leaves current -> 0.5.0, applied by the pre-SPEC-111 applier
+    fixture legacy
+    install -m 0755 "$work/pre-spec111-applier" "$applier"
+    stage "$src/first.tar.gz"
+    PATH="$work/bin:$PATH" bash "$applier" apply 0.5.0 >"$work/log" 2>&1 \
+        || fail "transition: old applier failed: $(tr '\n' ' ' < "$work/log")"
+}
+transition
+cmp -s "$applier" "$spec111" || fail "transition: the SPEC-111 applier was not installed by the OTA"
+current_is 0.5.0 || fail "transition: current not flipped to the first SPEC-111 release"
+[[ "$(recorded_previous_good)" == 0.1.0 ]] \
+    || fail "transition: rollback target not recorded before the flip (got '$(recorded_previous_good)')"
+[[ -z "$(find "$NEXUS_CONFIG_DIR" "$NEXUS_PREFIX" -name '*.pem' -print -quit)" ]] \
+    || fail "transition: a key file exists; the applier must not need one"
+# The next OTA is staged by the first SPEC-111 engine (signed) and
+# authenticated by the key embedded in the refreshed applier.
+stage "$src/next.tar.gz"
+apply 0.6.0 && fail "next-ota: unsigned apply accepted after the transition"
+signed_stage "$src/next.tar.gz" 0.6.0
+apply 0.6.0 || fail "next-ota: signed apply failed: $(tr '\n' ' ' < "$work/log")"
+current_is 0.6.0 || fail "next-ota: current not flipped"
+
+# --- crash-loop rollback of the first SPEC-111 release, then a forward OTA ----
+transition
+: > "$effects"
+reflip 0.1.0 || fail "crash-loop: reflip to the recorded rollback target refused: $(tr '\n' ' ' < "$work/log")"
+current_is 0.1.0 || fail "crash-loop: current not back on 0.1.0"
+# Back on the pre-SPEC-111 engine, which stages only the archive.
+rm -f "$staging"/update.*
+stage "$src/next.tar.gz"
+apply 0.6.0 || fail "crash-loop: the next forward OTA failed: $(tr '\n' ' ' < "$work/log")"
+current_is 0.6.0 || fail "crash-loop: forward OTA did not flip"
 
 # --- valid signed release installs (success path control) ---------------------
 fixture

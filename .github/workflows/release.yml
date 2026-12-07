@@ -722,11 +722,6 @@ jobs:
           # already-deployed box, so it reaches the fleet over the air.
           cp deploy/sudoers.d/nexus-diag \
              "$R/etc-templates/sudoers.d/nexus-diag"
-          # SPEC-111 — the root-owned trust anchor nexus-apply-release
-          # verifies each staged OTA release against. Only scripts/install.sh
-          # installs it (to /etc/nexus); an OTA never replaces it.
-          cp deploy/release-signing-ed25519-v1.pem \
-             "$R/etc-templates/release-signing-ed25519-v1.pem"
 
           cp scripts/install.sh   "$R/scripts/"
           cp scripts/uninstall.sh "$R/scripts/"

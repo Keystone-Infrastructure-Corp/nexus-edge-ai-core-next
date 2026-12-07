@@ -3403,20 +3403,6 @@ install_apply_deps_wrapper() {
     log "installed OTA runtime-dep wrapper: $target"
 }
 
-# SPEC-111. Install the trust anchor nexus-apply-release verifies every staged
-# OTA release against (root:root 0644). Only this operator-run installer writes
-# it, from the release the operator chose; an OTA never does, so no release can
-# vouch for itself. Without it the applier refuses every `apply` (fail-closed).
-install_release_trust_key() {
-    local release_dir="$1"
-    local src="$release_dir/etc-templates/release-signing-ed25519-v1.pem"
-    local target="$NEXUS_CONFIG_DIR/release-signing-ed25519-v1.pem"
-
-    [[ -r "$src" ]] || die "OTA release trust key not in release ($src); OTA apply would refuse every update"
-    install -o root -g root -m 0644 "$src" "$target"
-    log "installed OTA release trust key: $target"
-}
-
 # Phase 9 (M_OTA, frozen-privilege refactor). Install the pinned, root-owned
 # SINGLE OTA applier to /usr/local/sbin/nexus-apply-release (root:root 0755) —
 # OUTSIDE the OTA-writable /opt/nexus tree. This is the ONE command the

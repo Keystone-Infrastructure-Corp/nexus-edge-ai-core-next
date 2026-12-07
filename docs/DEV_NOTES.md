@@ -309,16 +309,25 @@ Dev/test notes:
   `signature_invalid`. To exercise the full path locally, override
   with a test key via `NEXUS_RELEASE_SIGNING_PUBKEY_PEM`.
 - The applier re-verifies the staged manifest itself (SPEC-111)
-  against `/etc/nexus/release-signing-ed25519-v1.pem`, which only
-  `install.sh` installs from
+  against the release key embedded in `deploy/nexus-apply-release`,
+  which must equal
   [`deploy/release-signing-ed25519-v1.pem`](../deploy/release-signing-ed25519-v1.pem)
-  (the engine embeds the same file). A test key set through
-  `NEXUS_RELEASE_SIGNING_PUBKEY_PEM` must also be installed there,
-  root-owned, or `apply` refuses. `bash
-  scripts/tests/apply-release-authenticity.test.sh` needs root on
-  Linux (CI runs it with `sudo`; locally use a throwaway container).
-  `apply` exits 3 (`failed:trust_anchor_unavailable`) when the key or a
-  root helper is missing or untrusted.
+  (the engine embeds the same file; xtask `release_tree_ownership`
+  checks both). No key file is installed. A test key set through
+  `NEXUS_RELEASE_SIGNING_PUBKEY_PEM` is not accepted by the applier, so
+  `apply` refuses such a release while `current` is SPEC-111 aware.
+  `bash scripts/tests/apply-release-authenticity.test.sh` needs root on
+  Linux (CI runs it with `sudo`; locally use a throwaway container) and
+  substitutes a test key into its copy of the applier. `apply` exits 3
+  (`failed:trust_anchor_unavailable`) when the applier or a root helper
+  is untrusted.
+- Strict or legacy mode is read from `current`: strict when the tree it
+  points at has an applier with `nexus-helper-epoch` 1 or higher, or on
+  anything ambiguous; legacy (no authentication, as before SPEC-111)
+  only for a root-owned pre-SPEC-111 tree. Strict `apply` refuses a
+  pre-SPEC-111 target; strict `reflip` and `prune` accept a
+  pre-SPEC-111 tree only as install-state's `previous_good_version`,
+  which `nexus-apply-deps` records before every OTA flip.
 - Root helpers carry `# nexus-helper-epoch: N`. `refresh_appliers`
   never installs a release's helper below the running applier's or the
   installed helper's epoch, so replaying an older signed release cannot

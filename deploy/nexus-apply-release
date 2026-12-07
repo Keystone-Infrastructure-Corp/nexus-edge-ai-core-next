@@ -33,10 +33,12 @@
 # MODES (arg1 is a fixed subcommand — the sudoers `*` matches it plus the
 # version, but this script validates both strictly before doing anything):
 #
-#   apply  <version>   Full OTA apply. Authenticate the staged tarball
+#   apply  <version>   Full OTA apply. In strict mode (see current_mode)
+#                      authenticate the staged tarball
 #                      (/opt/nexus/staging/update.tar.gz) against its
-#                      staged signed manifest and the root-owned key
-#                      (claim_verified_release), extract the verified copy
+#                      staged signed manifest and the release key embedded
+#                      below, and refuse a pre-SPEC-111 target
+#                      (claim_verified_release); extract the claimed copy
 #                      into /opt/nexus/releases, verify releases/<version>/
 #                      materialised, apply the release's privileged root-side
 #                      bits (apt deps + journald cap, via nexus-apply-deps,
@@ -48,6 +50,8 @@
 #   reflip <version>   Rollback / re-point only. The release is already on disk
 #                      and was Ed25519-verified at its original apply; flip
 #                      `current` back to it and restart. No tarball, no deps.
+#                      In strict mode a pre-SPEC-111 tree is refused unless it
+#                      is the root-recorded rollback target (rollback_allowed).
 #
 #   prune  <version>   Reap stale release trees under /opt/nexus/releases,
 #                      keeping ONLY the `current` target and <version>. Run by
@@ -91,8 +95,8 @@
 # taking a filename. Argv stays free of separators and the sudoers grant stays
 # a simple, frozen wildcard.
 #
-# EXIT CODES. `apply` exits 3 when its root-owned trust key or helpers are
-# missing or untrusted (an operator must re-run install.sh; the engine reports
+# EXIT CODES. `apply` exits 3 when this applier, its dir or another root
+# helper is untrusted (an operator must re-run install.sh; the engine reports
 # `trust_anchor_unavailable`). `apply`/`reflip` return NON-ZERO on any hard failure (extract,
 # missing release dir, symlink flip, or restart) so the engine can report a
 # real terminal `failed` and roll back. The apt/journald sub-steps and `prune`
@@ -135,10 +139,15 @@ apply_deps="$sbin_dir/nexus-apply-deps"
 # Holds install-state.json, which `install.sh --rollback` reads. Same
 # test-only override rule as NEXUS_PREFIX.
 config_dir="${NEXUS_CONFIG_DIR:-/etc/nexus}"
-# The root-owned trust anchor `apply` verifies the staged manifest against.
-# Only scripts/install.sh writes it, never an OTA: a release must not vouch for
-# itself (SPEC-111).
-trust_key="$config_dir/release-signing-ed25519-v1.pem"
+# The release key `apply` verifies the staged manifest against (SPEC-111).
+# This root-owned file is the trust anchor, so an OTA alone brings it to an
+# existing box and no key file is needed. It equals
+# deploy/release-signing-ed25519-v1.pem, which the engine embeds too (xtask
+# release_tree_ownership guards both). A verified release that refreshes this
+# applier is how the key rotates.
+release_pubkey='-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAN+D4ubLSbOUPt1muO03GRn4nD5OHpsUthVxR2W449OY=
+-----END PUBLIC KEY-----'
 
 # Remote-shell (admin-granted support access) layout. `state_dir` is the
 # engine-writable tree the unprivileged `nexus` user stages handoff files in;
@@ -278,10 +287,9 @@ run_on_host_mounts() {
 # only installed by scripts/install.sh. That means a bug fixed in either script
 # could NEVER reach an already-installed box over the air — every fix required
 # a manual re-run of the installer per site. Refreshing them here closes that
-# gap without widening the trust boundary: claim_verified_release has already
-# authenticated these exact bytes against the root-owned key, and we were about
-# to execute that same tree as root anyway. The trust key itself is never
-# refreshed from a release.
+# gap without widening the trust boundary: in strict mode
+# claim_verified_release has already authenticated these exact bytes against
+# the embedded key, and we were about to execute that same tree as root anyway.
 #
 # The copy is an atomic rename, NOT an in-place write: this script is currently
 # executing and bash reads it incrementally by file offset, so truncating the
@@ -406,14 +414,77 @@ restore_systemd_unit() {
     return 0
 }
 
+# ---- strict vs legacy mode (SPEC-111) ----------------------------------------
+# A pre-SPEC-111 engine stages no signed manifest. So `apply` authenticates
+# whenever `current` is SPEC-111 aware (strict) and keeps the old behaviour only
+# while `current` still points at a pre-SPEC-111 tree (legacy): that is how the
+# first SPEC-111 release reaches an existing box through its old applier, and
+# how a box rolled back during the transition takes its next OTA. `current`
+# and every release tree are root-owned (callers chown the trees first), so the
+# mode is a fact only root controls. Anything ambiguous counts as strict.
+
+# The helper epoch of the applier inside a release tree: 0 for a tree without
+# one, -1 when the tree or that file is a link, not ours or world-writable.
+tree_epoch() {
+    local dir="$1" p
+    [[ -d "$dir" && ! -L "$dir" ]] || { printf -- '-1'; return; }
+    for p in "$dir" "$dir/scripts" "$dir/scripts/nexus-apply-release"; do
+        [[ -e "$p" || -L "$p" ]] || { printf '0'; return; }
+        if [[ -L "$p" || ! -O "$p" || -n "$(find "$p" -maxdepth 0 -perm -0002)" ]]; then
+            printf -- '-1'
+            return
+        fi
+    done
+    helper_epoch "$dir/scripts/nexus-apply-release"
+}
+
+current_mode() {
+    local target name
+    target="$(readlink "$current_link" 2>/dev/null)" || { echo strict; return; }
+    name="${target#"$releases_dir"/}"
+    if [[ "$target" == "$releases_dir/$name" && "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ \
+        && "$name" != *..* && "$(tree_epoch "$target")" == 0 ]]; then
+        echo legacy
+    else
+        echo strict
+    fi
+}
+
+# previous_good_version from the root-owned install-state.json, or nothing when
+# the file or its dir is a link, not ours or group/other-writable.
+recorded_rollback_target() {
+    python3 -I - "$config_dir" <<'PY' 2>/dev/null || true
+import json, os, stat, sys
+path = os.path.join(sys.argv[1], "install-state.json")
+for p in (sys.argv[1], path):
+    st = os.lstat(p)
+    if stat.S_ISLNK(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o022:
+        sys.exit(1)
+with open(path) as f:
+    prev = json.load(f).get("previous_good_version")
+print(prev if isinstance(prev, str) else "")
+PY
+}
+
+# May `current` point at releases/<name>? A SPEC-111-aware tree always, any
+# tree in legacy mode. In strict mode a pre-SPEC-111 tree only when it is the
+# root-recorded rollback target, so the crash-loop rollback of the first
+# SPEC-111 release still works and nothing else reopens legacy mode.
+rollback_allowed() {
+    (( $(tree_epoch "$releases_dir/$1") >= 1 )) && return 0
+    [[ "$(current_mode)" == legacy ]] && return 0
+    [[ -n "$1" && "$1" == "$(recorded_rollback_target)" ]]
+}
+
 # ---- release authentication (BUG-394) ---------------------------------------
 # The engine verifies the signed manifest as `nexus`, but sudo lets `nexus`
 # call us directly, so nothing it staged is trusted here. Before ANY privileged
 # side effect: check our own trust prerequisites, copy the staged inputs into a
 # root-only dir without following links (the engine can rewrite staging at any
-# moment), verify the Ed25519 signature over the canonical manifest bytes with
-# the root-owned key, require the manifest's version and artifact SHA-256 to
-# match this apply and the claimed copy, and vet every archive entry. Only the
+# moment), and vet every archive entry. In strict mode also verify the Ed25519
+# signature over the canonical manifest bytes with the embedded key, require
+# the manifest's version and artifact SHA-256 to match this apply and the
+# claimed copy, and refuse a release whose applier predates SPEC-111. Only the
 # claimed copy is extracted afterwards.
 claim_dir=""
 claimed_tarball=""
@@ -421,26 +492,28 @@ auth_failed() {
     printf 'nexus-apply-release: ERROR: release %s failed authentication; nothing was changed\n' "$version" >&2
     exit $(( $1 == 3 ? 3 : 1 ))
 }
-claim_verified_release() {
+claim_verified_release() { # <strict|legacy>
     claim_dir="$(mktemp -d -p "$prefix" .apply.XXXXXX)" \
         || die "could not create a root-only claim dir under $prefix"
     trap 'rm -rf "$claim_dir"' EXIT
+    printf '%s\n' "$release_pubkey" > "$claim_dir/release-key.pem"
     # The deps wrapper is optional, but when present it runs as root.
     local trusted=("$0" "$(dirname "$0")" "$sbin_dir" "$prefix" "$releases_dir")
     [[ -e "$apply_deps" || -L "$apply_deps" ]] && trusted+=("$apply_deps")
-    python3 -I - "$version" "$staging_dir" "$claim_dir" "$trust_key" "$(dirname "$trust_key")" \
-        "${trusted[@]}" <<'PY' || auth_failed $?
-import base64, hashlib, json, os, stat, subprocess, sys, tarfile
+    python3 -I - "$version" "$staging_dir" "$claim_dir" "$1" "${trusted[@]}" <<'PY' || auth_failed $?
+import base64, hashlib, json, os, re, stat, subprocess, sys, tarfile
 
-version, staging, claim, key, *trusted = sys.argv[1:]
-trusted = [key, *trusted]
+version, staging, claim, mode, *trusted = sys.argv[1:]
+strict = mode != "legacy"
+key = os.path.join(claim, "release-key.pem")
 
 def die(msg, code=1):
     print(f"nexus-apply-release: ERROR: {msg}", file=sys.stderr)
     sys.exit(code)
 
-# Trust material and the dirs we write through: no links, owned by us (root
-# under sudo), writable by nobody else. Exit 3: only install.sh can fix it.
+# This applier (it holds the key) and the dirs and helpers we write through
+# or run: no links, owned by us (root under sudo), writable by nobody else.
+# Exit 3: only install.sh can fix it.
 for path in trusted:
     try:
         st = os.lstat(path)
@@ -471,40 +544,51 @@ def claim_file(name, limit):
                     small.append(chunk)
     return (b"".join(small) if limit else None), digest.hexdigest()
 
-manifest, _ = claim_file("update.manifest.json", 64 << 10)
-signature, _ = claim_file("update.manifest.sig", 4 << 10)
+if strict:
+    manifest, _ = claim_file("update.manifest.json", 64 << 10)
+    signature, _ = claim_file("update.manifest.sig", 4 << 10)
 _, artifact_sha256 = claim_file("update.tar.gz", 0)
 
-try:
-    sig = base64.b64decode(signature.strip(), validate=True)
-except ValueError:
-    die("staged signature is not base64")
-sig_path = os.path.join(claim, "manifest.sig.bin")
-with open(sig_path, "wb") as f:
-    f.write(sig)
-# Ed25519 over the raw canonical bytes, the same openssl call install.sh uses.
-verify = subprocess.run(
-    ["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", key, "-rawin",
-     "-in", os.path.join(claim, "update.manifest.json"), "-sigfile", sig_path],
-    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-if verify.returncode != 0:
-    die("manifest signature does not verify against the root-owned release key")
+if strict:
+    try:
+        sig = base64.b64decode(signature.strip(), validate=True)
+    except ValueError:
+        die("staged signature is not base64")
+    sig_path = os.path.join(claim, "manifest.sig.bin")
+    with open(sig_path, "wb") as f:
+        f.write(sig)
+    # Ed25519 over the raw canonical bytes, the same openssl call install.sh uses.
+    verify = subprocess.run(
+        ["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", key, "-rawin",
+         "-in", os.path.join(claim, "update.manifest.json"), "-sigfile", sig_path],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if verify.returncode != 0:
+        die("manifest signature does not verify against the embedded release key")
 
-# Signed, so the orchestrator wrote it; still insist on the canonical v1
-# contract of cloud_update::canonical_bytes before reading fields from it.
-fields = json.loads(manifest)
-v1 = {"artifact_sha256", "artifact_url", "channel", "max_wire_v",
-      "min_engine_version_to_apply", "min_wire_v", "version"}
-if (not isinstance(fields, dict) or set(fields) != v1
-        or json.dumps(fields, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode() != manifest):
-    die("manifest is not the canonical v1 manifest")
-if fields["version"] != version:
-    die(f"manifest is signed for version {fields['version']!r}, not {version!r}")
-if not isinstance(fields["artifact_sha256"], str) or fields["artifact_sha256"].strip().lower() != artifact_sha256:
-    die("staged archive does not match the signed artifact_sha256")
+    # Signed, so the orchestrator wrote it; still insist on the canonical v1
+    # contract of cloud_update::canonical_bytes before reading fields from it.
+    fields = json.loads(manifest)
+    v1 = {"artifact_sha256", "artifact_url", "channel", "max_wire_v",
+          "min_engine_version_to_apply", "min_wire_v", "version"}
+    if (not isinstance(fields, dict) or set(fields) != v1
+            or json.dumps(fields, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode() != manifest):
+        die("manifest is not the canonical v1 manifest")
+    if fields["version"] != version:
+        die(f"manifest is signed for version {fields['version']!r}, not {version!r}")
+    if not isinstance(fields["artifact_sha256"], str) or fields["artifact_sha256"].strip().lower() != artifact_sha256:
+        die("staged archive does not match the signed artifact_sha256")
+
+# The helper_epoch rule of the bash side: 0 without the line, -1 if malformed.
+def helper_epoch(data):
+    for line in data.split(b"\n"):
+        if line.startswith(b"# nexus-helper-epoch:"):
+            m = re.fullmatch(rb"# nexus-helper-epoch: (0|[1-9][0-9]{0,8})", line)
+            return int(m.group(1)) if m else -1
+    return 0
 
 # Every entry stays inside <version>/: relative, no `..`, links that only
 # descend from their own directory, nothing but files, dirs and links.
+applier = None
 with tarfile.open(os.path.join(claim, "update.tar.gz"), "r:gz") as tf:
     for m in tf:
         name = m.name.rstrip("/")
@@ -521,16 +605,29 @@ with tarfile.open(os.path.join(claim, "update.tar.gz"), "r:gz") as tf:
             die(f"archive entry {m.name!r} is not a file, directory or link")
         elif m.mode & 0o6002:
             die(f"archive entry {m.name!r} is setuid, setgid or world-writable")
+        if name == f"{version}/scripts/nexus-apply-release":
+            applier = m  # tar extracts the last of duplicate names
+    # Strict mode never goes back to an engine that stages no manifest.
+    epoch = helper_epoch(tf.extractfile(applier).read()) if applier is not None and applier.isreg() else 0
+    if strict and epoch < 1:
+        die(f"release {version} predates SPEC-111 (applier epoch {epoch}); refusing it while current is SPEC-111 aware")
 PY
     claimed_tarball="$claim_dir/update.tar.gz"
-    log "authenticated release $version (signed manifest, artifact sha256, archive entries)"
+    if [[ "$1" == legacy ]]; then
+        log "legacy mode: current predates SPEC-111, so release $version is not authenticated (archive entries vetted)"
+    else
+        log "authenticated release $version (signed manifest, artifact sha256, archive entries)"
+    fi
 }
 
 do_apply() {
     validate_version
     resolve_release_path
     install -d -m 0755 "$releases_dir" 2>/dev/null || true
-    claim_verified_release
+    # Take back trees older appliers extracted with the archive's owners
+    # before reading the mode from them; -h so a planted link is not followed.
+    chown -hR root:root "$releases_dir" || die "could not chown $releases_dir to root"
+    claim_verified_release "$(current_mode)"
 
     # Extract the claimed copy into a fresh root-only dir, then move the tree
     # into place (as install.sh does), so nothing already on disk can redirect
@@ -586,6 +683,9 @@ do_reflip() {
     validate_version
     resolve_release_path
     [[ -d "$release_path" ]] || die "rollback target not on disk: $release_path"
+    chown -hR root:root "$releases_dir" 2>/dev/null || warn "could not chown $releases_dir to root"
+    rollback_allowed "$version" \
+        || die "refusing to reflip to $version: it predates SPEC-111 and is not the recorded rollback target"
     restore_systemd_unit
     flip_and_restart
     # No prune follows a rollback, so record the release now current here.
@@ -618,7 +718,8 @@ do_prune() {
     chown -hR root:root "$releases_dir" || warn "could not chown $releases_dir to root"
     declare -A keep=()
     local curv dir name removed=0
-    [[ -d "$releases_dir/$version" ]] && keep["$version"]=1
+    # A tree `current` may not be reflipped to is not kept as a rollback target.
+    [[ -d "$releases_dir/$version" ]] && rollback_allowed "$version" && keep["$version"]=1
     if [[ -L "$current_link" ]]; then
         curv="$(basename "$(readlink -f "$current_link" 2>/dev/null || true)")"
         [[ -n "$curv" && -d "$releases_dir/$curv" ]] && keep["$curv"]=1
