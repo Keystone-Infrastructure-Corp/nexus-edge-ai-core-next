@@ -1,0 +1,25 @@
+name: gate-evidence
+description: Upload one gate-result artifact named by the required context (SPEC-099 Phase 2). Call as the last step with if always().
+inputs:
+  context:
+    description: The job's rendered required-status-check context
+    required: true
+  status:
+    description: The job status (job.status)
+    required: true
+runs:
+  using: composite
+  steps:
+    - id: evidence
+      shell: sh
+      env:
+        CONTEXT: ${{ inputs.context }}
+        STATUS: ${{ inputs.status }}
+        # GITHUB_SHA is the synthetic merge commit on pull_request.
+        GATE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+      run: sh "$GITHUB_ACTION_PATH/../../scripts/gate-evidence.sh" "$CONTEXT" "$STATUS"
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: ${{ steps.evidence.outputs.name }}
+        path: ${{ steps.evidence.outputs.path }}
+        retention-days: 7
