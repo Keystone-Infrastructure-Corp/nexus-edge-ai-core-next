@@ -367,6 +367,34 @@ signed_stage "$src/fixed.tar.gz" 0.3.0
 apply 0.3.0 || fail "same-epoch: apply failed: $(tr '\n' ' ' < "$work/log")"
 cmp -s "$applier" "$src/fixed-applier" || fail "same-epoch: applier fix not refreshed"
 
+# --- sandboxed_refresh_reaches_a_read_only_sbin_dir (BUG-386) -----------------
+# The engine runs the applier under ProtectSystem=full: the sbin dir is
+# read-only to it and only systemd-run reaches the host mounts. Reproduce that
+# with a private mount namespace whose sbin dir is a read-only bind, and a
+# systemd-run that runs its command back in this script's namespace.
+fixture
+signed_stage "$src/fixed.tar.gz" 0.3.0
+install -d -m 0755 "$work/host-bin"
+cat > "$work/host-bin/systemd-run" <<EOF
+#!/bin/bash
+echo "systemd-run \$*" >> "$effects"
+while [[ "\${1:-}" == --* ]]; do
+    case "\$1" in --setenv=*) export "\${1#--setenv=}" ;; esac
+    shift
+done
+exec nsenter --mount=/proc/$$/ns/mnt -- "\$@"
+EOF
+chmod 0755 "$work/host-bin/systemd-run"
+rc=0
+PATH="$work/host-bin:$work/bin:$PATH" unshare --mount --propagation private bash -c \
+    'mount --bind "$1" "$1" && mount -o remount,ro,bind "$1" && exec bash "$2" apply 0.3.0' \
+    _ "$work/sbin" "$applier" >"$work/log" 2>&1 || rc=$?
+(( rc == 0 )) || fail "read-only sbin: apply failed: $(tr '\n' ' ' < "$work/log")"
+cmp -s "$applier" "$src/fixed-applier" \
+    || fail "read-only sbin: applier fix not refreshed: $(grep -m1 'refresh' "$work/log" || true)"
+[[ "$(stat -c '%u %a' "$applier")" == "0 755" ]] || fail "read-only sbin: refreshed applier not root 0755"
+[[ -z "$(find "$work/sbin" -name '.nexus-*' -print -quit)" ]] || fail "read-only sbin: staging file left behind"
+
 # --- strict_apply_refuses_a_pre_spec111_target --------------------------------
 # A replayed older release is still signed, but once `current` is SPEC-111
 # aware it would put back an engine that stages no manifest: refused before
