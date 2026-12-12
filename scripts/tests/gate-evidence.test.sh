@@ -27,6 +27,6 @@ check "failure status is recorded" "$(grep -c '"status":"failure"' "$tmp/$name.j
 run 'a"b' success; check "quote refused" "$rc" 1
 run 'a\b' success; check "backslash refused" "$rc" 1
 run "x" 'su"c'; check "quote in status refused" "$rc" 1
-run "x" success ""; check "empty head refused" "$rc" 1
+run "x" success ""; check "empty head refused (any nonzero; dash exits 2)" "$([ "$rc" -ne 0 ] && echo nonzero)" nonzero
 
 exit "$fail"
