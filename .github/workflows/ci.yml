@@ -55,6 +55,7 @@ jobs:
           bash scripts/tests/apply-release-install-state.test.sh
           sudo bash scripts/tests/apply-release-authenticity.test.sh
           sudo bash scripts/tests/install-release-tarball.test.sh
+          bash scripts/tests/gate-evidence.test.sh
       - name: Gate evidence
         if: always()
         uses: ./.github/actions/gate-evidence
