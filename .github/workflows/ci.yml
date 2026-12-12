@@ -55,6 +55,13 @@ jobs:
           bash scripts/tests/apply-release-install-state.test.sh
           sudo bash scripts/tests/apply-release-authenticity.test.sh
           sudo bash scripts/tests/install-release-tarball.test.sh
+          bash scripts/tests/gate-evidence.test.sh
+      - name: Gate evidence
+        if: always()
+        uses: ./.github/actions/gate-evidence
+        with:
+          context: rust (fmt --check)
+          status: ${{ job.status }}
 
   # ---------------------------------------------------------------------
   # Rust workspace (default features only — no GStreamer, no ORT system libs).
@@ -142,6 +149,12 @@ jobs:
 
       - name: cargo xtask check-span-cardinality
         run: cargo xtask check-span-cardinality
+      - name: Gate evidence
+        if: always()
+        uses: ./.github/actions/gate-evidence
+        with:
+          context: rust (check / clippy / test)
+          status: ${{ job.status }}
 
   # ---------------------------------------------------------------------
   # ts-rs roundtrip — running `cargo test -p nexus-types --features ts`
@@ -173,6 +186,12 @@ jobs:
             echo "Run: cargo test -p nexus-types --features ts && git add ui/src/api/types/"
             exit 1
           fi
+      - name: Gate evidence
+        if: always()
+        uses: ./.github/actions/gate-evidence
+        with:
+          context: rust (nexus-types ts feature)
+          status: ${{ job.status }}
 
   # ---------------------------------------------------------------------
   # UI — lint, vitest, TypeScript typecheck + production build. Uploads dist/ so the
@@ -214,6 +233,12 @@ jobs:
           path: ui/dist
           if-no-files-found: error
           retention-days: 14
+      - name: Gate evidence
+        if: always()
+        uses: ./.github/actions/gate-evidence
+        with:
+          context: ui (lint / test / typecheck / build)
+          status: ${{ job.status }}
 
   # ---------------------------------------------------------------------
   # UI end-to-end — the Playwright suite under ui/e2e/. Always on: BUG-264
@@ -278,6 +303,12 @@ jobs:
             ui/test-results
           if-no-files-found: warn
           retention-days: 14
+      - name: Gate evidence
+        if: always()
+        uses: ./.github/actions/gate-evidence
+        with:
+          context: ui (playwright e2e)
+          status: ${{ job.status }}
 
   # ---------------------------------------------------------------------
   # Optional: build with the heavy `gstreamer` + `ort` features enabled.
