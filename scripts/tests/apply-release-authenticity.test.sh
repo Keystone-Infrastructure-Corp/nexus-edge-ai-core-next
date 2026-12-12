@@ -378,6 +378,8 @@ install -d -m 0755 "$work/host-bin"
 cat > "$work/host-bin/systemd-run" <<EOF
 #!/bin/bash
 echo "systemd-run \$*" >> "$effects"
+# Real systemd-run may expand these in its argv.
+for a in "\$@"; do [[ "\$a" == *[\\\$%]* ]] && { echo "systemd-run would expand: \$a" >&2; exit 99; }; done
 while [[ "\${1:-}" == --* ]]; do
     case "\$1" in --setenv=*) export "\${1#--setenv=}" ;; esac
     shift
