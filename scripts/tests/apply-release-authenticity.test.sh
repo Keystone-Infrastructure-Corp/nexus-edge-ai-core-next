@@ -397,6 +397,12 @@ cmp -s "$applier" "$src/fixed-applier" \
 [[ "$(stat -c '%u %a' "$applier")" == "0 755" ]] || fail "read-only sbin: refreshed applier not root 0755"
 [[ -z "$(find "$work/sbin" -name '.nexus-*' -print -quit)" ]] || fail "read-only sbin: staging file left behind"
 
+# Cores still running a pre-BUG-386 applier stage inside the sandbox; they can
+# take this fix by OTA only because every applier since #254 installs the
+# release's unit on the host mounts, and that unit makes the sbin dir writable.
+grep -qE '^ReadWritePaths=.*[ =]-?/usr/local/sbin( |$)' "$here/../../deploy/systemd/nexus-engine.service" \
+    || fail "engine unit: ReadWritePaths lacks /usr/local/sbin, so old appliers cannot refresh by OTA"
+
 # --- strict_apply_refuses_a_pre_spec111_target --------------------------------
 # A replayed older release is still signed, but once `current` is SPEC-111
 # aware it would put back an engine that stages no manifest: refused before

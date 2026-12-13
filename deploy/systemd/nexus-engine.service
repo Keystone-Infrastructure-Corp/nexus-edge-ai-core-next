@@ -179,7 +179,12 @@ NoNewPrivileges=false
 # in-process before the privileged tar runs.
 ProtectSystem=full
 ProtectHome=true
-ReadWritePaths=/var/lib/nexus /opt/nexus /tmp
+# /usr/local/sbin is mount-writable only so the sudo'd applier can refresh
+# the root helpers there from a verified release (BUG-386); it stays
+# root:root 0755, so the engine itself still cannot write it. Every applier
+# since #254 installs this unit on the host mounts, so the OTA alone fixes
+# the helper refresh on cores still running an old applier. `-`: optional.
+ReadWritePaths=/var/lib/nexus /opt/nexus /tmp -/usr/local/sbin
 PrivateTmp=true
 ProtectKernelTunables=true
 ProtectControlGroups=true
