@@ -1,0 +1,2075 @@
+{
+  "edge_commit": null,
+  "extractor": {
+    "name": "graphify",
+    "settings": [
+      "--code-only"
+    ],
+    "version": "0.9.70"
+  },
+  "outputs": [
+    {
+      "path": "graphify-out/graph.json",
+      "sha256": "0cba698bdddc6ec19dbcb00793748a391a13369b511db968c452ac599d63448e"
+    }
+  ],
+  "schema_version": 1,
+  "source": {
+    "files": [
+      {
+        "path": ".agents/skills/impeccable/scripts/live-browser-dom.js",
+        "sha256": "24f09f2597b9b55a1e2c4acd2ae5c95db5c8615cfc20aa07d1a3950538ad5c4a"
+      },
+      {
+        "path": ".agents/skills/impeccable/scripts/live-browser-ignores.js",
+        "sha256": "c1cb6877ca99a0c1b38ba0c7d59f32702d3022f6821d8045f7133f7c40b6362f"
+      },
+      {
+        "path": ".agents/skills/impeccable/scripts/live-browser-session.js",
+        "sha256": "42831c3cd874346d8e7f120808d91e6ed3cda5c3eca6eefd76b126659536bc87"
+      },
+      {
+        "path": ".agents/skills/impeccable/scripts/live-browser.js",
+        "sha256": "d7f1ee3fdfc423e90268e9c666dce61b2180b62431dbb6ecfc48bca65398a1f8"
+      },
+      {
+        "path": ".agents/skills/impeccable/scripts/modern-screenshot.umd.js",
+        "sha256": "bb36665889124a0b6e15f16045265737449c3bdcf2712cdb08af3cfa01563e2b"
+      },
+      {
+        "path": ".github/factory/test-workflows.sh",
+        "sha256": "7345d95bf17a3704ebb90181b04291bdd2e635d80a910cc0b8ec890fdcc25ed5"
+      },
+      {
+        "path": ".github/scripts/gate-evidence.sh",
+        "sha256": "edbdeebe5d1d1a36fa3194487e567c5e3b7f77e65351d0da691c4ea06a012602"
+      },
+      {
+        "path": "crates/nexus-bus/src/lib.rs",
+        "sha256": "3f27b8d736cfc54d2c1cc1f327f644e7409cafd45c32dcc2c91781b49ddc556f"
+      },
+      {
+        "path": "crates/nexus-cloud-client/src/actor_token.rs",
+        "sha256": "21b5137d3c88a8d0ea0d3fdf658557684098e581da4ecd1db954c0abe751594e"
+      },
+      {
+        "path": "crates/nexus-cloud-client/src/csr.rs",
+        "sha256": "b8ca14e91716e0e068fa4127e870b34e7f2ff7083471b9c7c6cb2bcd05a6a557"
+      },
+      {
+        "path": "crates/nexus-cloud-client/src/dispatcher.rs",
+        "sha256": "55d8a6d54051990ff34c27ca714a76d70e55ed4506da33adf3c59915b939c91e"
+      },
+      {
+        "path": "crates/nexus-cloud-client/src/enrollment.rs",
+        "sha256": "d5d8bb2c0cb076c6b9c7c6bbb4371163af2d740965693c0ab880624c8578f4c2"
+      },
+      {
+        "path": "crates/nexus-cloud-client/src/entitlements.rs",
+        "sha256": "6ba57d4cacd6f038ebc6271bb4e887329b04131919018f53808a5993a425bc7d"
+      },
+      {
+        "path": "crates/nexus-cloud-client/src/error.rs",
+        "sha256": "6f02c142af71b01544df08c77b041bdd3d086f9c9e116fff4b4e4f822752c1b4"
+      },
+      {
+        "path": "crates/nexus-cloud-client/src/jti_cache.rs",
+        "sha256": "422db7977672201d7717144fbb672d6dd0cfcd5bd647877ad4e747eb3bab12e3"
+      },
+      {
+        "path": "crates/nexus-cloud-client/src/lib.rs",
+        "sha256": "214c12c2ad67f878655c5147fbeeb10bfcd2705ebe8b3d5e5e116340ecc76888"
+      },
+      {
+        "path": "crates/nexus-cloud-client/src/outbox.rs",
+        "sha256": "139c4bed116e8de4d845e994c8a33f3e0adfc7b3119f4284c62f760ef68a73ad"
+      },
+      {
+        "path": "crates/nexus-cloud-client/src/response_cache.rs",
+        "sha256": "f07560182ece764a980a26a8e716d8bd0d4ed482b53b148a544df90c1b576161"
+      },
+      {
+        "path": "crates/nexus-cloud-client/src/shell.rs",
+        "sha256": "021dad299340685614733a072ed65086b19131c0297cfef359aeb858d55e9446"
+      },
+      {
+        "path": "crates/nexus-cloud-client/src/sink.rs",
+        "sha256": "47dbe29cf75a477214e68c81d86fc9dc7eacc0d820b93076a94da7199736c220"
+      },
+      {
+        "path": "crates/nexus-cloud-client/src/trace_layer.rs",
+        "sha256": "371473b7e3478f8ead30902d9c6373e1cc445b4bec5a49c40dab363968c89c11"
+      },
+      {
+        "path": "crates/nexus-cloud-client/src/trace_uploader.rs",
+        "sha256": "e7635ec7062f7ceeb6ac33c8a7f7c0833c4377d7f3ee594a4e25ab43c71c56b8"
+      },
+      {
+        "path": "crates/nexus-cloud-client/src/tunnel.rs",
+        "sha256": "1d486823a99e4164cabdd167bc33b857d4fbd19ff21ead8193cd97ae36a3f80c"
+      },
+      {
+        "path": "crates/nexus-cloud-client/tests/actor_token.rs",
+        "sha256": "ba45edc8e09365df6658a8af709a686662ed69317f2d438904818a5a89adf1d0"
+      },
+      {
+        "path": "crates/nexus-cloud-client/tests/dispatch_envelope.rs",
+        "sha256": "dcbfc4eb2d0ea1bcfd4df3b2a499b9ea4889d421aeb2af94b811e07208114935"
+      },
+      {
+        "path": "crates/nexus-cloud-client/tests/enrollment_client_http.rs",
+        "sha256": "ba715741467b3480d1156663f23de971027637cffcfab161eb0f27220e699869"
+      },
+      {
+        "path": "crates/nexus-cloud-client/tests/replay_request_id.rs",
+        "sha256": "3a9b158af1fea7ad4ac8e18650c46580112af592fbfecfeb95cd63ec91a255d3"
+      },
+      {
+        "path": "crates/nexus-cloud-client/tests/response_cache_replay.rs",
+        "sha256": "7d587ecb042c18fb4dbde1798bf709314f17c6e446ab68287d58630663131e5f"
+      },
+      {
+        "path": "crates/nexus-cloud-client/tests/shell_actor_token.rs",
+        "sha256": "cef921b363faf410ffca61d7c965fe85099db4d968dea945fcf5015cec73dc39"
+      },
+      {
+        "path": "crates/nexus-cloud-protocol/src/lib.rs",
+        "sha256": "9baa52ac2b9dd329c22e38d0e6e88b60ab66bdb8c34b9c38aead18d1403f0552"
+      },
+      {
+        "path": "crates/nexus-cloud-protocol/src/v1.rs",
+        "sha256": "ddac70e1ed1228d74bbf3e1eb50bb5e3514e83af415f3af0e06660bf44c4a91c"
+      },
+      {
+        "path": "crates/nexus-config/src/auth.rs",
+        "sha256": "9e6c07cb60c0a5d9b086e6e8a7227e05c83c09a5b11f74606370b0ebb4127c31"
+      },
+      {
+        "path": "crates/nexus-config/src/bus.rs",
+        "sha256": "e1ca5fc2e438ce9d8fa8146d9c85f0b5cd9b10f12edbe649b32cdef11b345bff"
+      },
+      {
+        "path": "crates/nexus-config/src/camera_update.rs",
+        "sha256": "a884b461a62e7497d7f83d4dc0498d37a7a2aded5c7d3711dc9f5b25724cafca"
+      },
+      {
+        "path": "crates/nexus-config/src/cameras.rs",
+        "sha256": "f64935571d03eec60f7b0ee85afc69a3264ed6240b989332fc3a6bfde44fa91b"
+      },
+      {
+        "path": "crates/nexus-config/src/clips.rs",
+        "sha256": "e705ef111db24e4e8f298f850356810c85bbb0a99c3192b9c7af75b005797b8e"
+      },
+      {
+        "path": "crates/nexus-config/src/hw_decode.rs",
+        "sha256": "7a886773e5a2c4ec8063e34d6fb1655bf432d77d82b3fb56173657f2cc113cbc"
+      },
+      {
+        "path": "crates/nexus-config/src/inference.rs",
+        "sha256": "6d369fb928dec7413030b0f28025c15036d4e7f592e2e2f378d5a502ebb44276"
+      },
+      {
+        "path": "crates/nexus-config/src/lan_proxy.rs",
+        "sha256": "83ac063ad69e150ed50c2f2cf61eeef45302da49d3a9fefb4bb82a27f3d25fb7"
+      },
+      {
+        "path": "crates/nexus-config/src/lib.rs",
+        "sha256": "e5f4f73fb18588fb79376b537889f6cc496a382006663fd8e8b4e41eed536da7"
+      },
+      {
+        "path": "crates/nexus-config/src/reid.rs",
+        "sha256": "bc86ca353664e28a07802135375005c9c68538cfe0a5280a0430d98d757368bc"
+      },
+      {
+        "path": "crates/nexus-config/src/remote_shell.rs",
+        "sha256": "12c21ab6c2a4de8899ac996d0b9cc9e4fb8a3cee497a0a4230cf2362f9156173"
+      },
+      {
+        "path": "crates/nexus-config/src/rules.rs",
+        "sha256": "427c2bde217c245b4aa3b317589bde9ab51f2aecc410d16506eb059aa8784d08"
+      },
+      {
+        "path": "crates/nexus-config/src/runtime.rs",
+        "sha256": "e5d48dd3e320a2d0b66fd1aee123a978dadc2f326ca20adaeff6dbe7ccaf7a7f"
+      },
+      {
+        "path": "crates/nexus-config/src/runtime_auth.rs",
+        "sha256": "1703013428201f0c5c146f968d43b630e596d405629c3213bec243e19fa53654"
+      },
+      {
+        "path": "crates/nexus-config/src/server.rs",
+        "sha256": "a408193b1d3ae54f8350046acb8ece8201286243ee6ff64e125ddbf8c7d38c04"
+      },
+      {
+        "path": "crates/nexus-config/src/sinks.rs",
+        "sha256": "b391a5987b57e5284ff3b3b985613a2985b0f34cb4c67d3b75199b88f3242e9c"
+      },
+      {
+        "path": "crates/nexus-config/src/speakers.rs",
+        "sha256": "6a8eb11872f6ce58de8bde9b318b0ed308b3866f0baee2039b574361c54fce86"
+      },
+      {
+        "path": "crates/nexus-config/src/static_filter.rs",
+        "sha256": "84ac094dbc6b3c39a533b668c46c5717e1765939001258b3d601a44023f95cf6"
+      },
+      {
+        "path": "crates/nexus-config/src/store.rs",
+        "sha256": "49bfa17fd535bf5eb0b09769c58a8d92ee4285309e488af1492afad68da881ef"
+      },
+      {
+        "path": "crates/nexus-config/src/telemetry.rs",
+        "sha256": "e7e832437f1b4a7f24c2767db1a7c393a18d557dc73b8f9b762764bd9c86146c"
+      },
+      {
+        "path": "crates/nexus-config/src/tests.rs",
+        "sha256": "81f56384331f60cb6b5246e2f87b580b72d50614712d0fd0c71c2bb4066cfdc9"
+      },
+      {
+        "path": "crates/nexus-config/src/tracker.rs",
+        "sha256": "82c89cc68c821d53838ed9e2b96edbccf39755454f799f42badf41a09fc9cfe3"
+      },
+      {
+        "path": "crates/nexus-engine/build.rs",
+        "sha256": "18d65793b10ba73fd4cde9adccf1045c374cc8d772071c27b5cc089ee88e390b"
+      },
+      {
+        "path": "crates/nexus-engine/src/admin_auth.rs",
+        "sha256": "47c6ff545aa933f111df6de649bb13a713b56d1ab00b16a398bf9370cbc63f01"
+      },
+      {
+        "path": "crates/nexus-engine/src/admin_cli.rs",
+        "sha256": "3679db3f835fc62af30dff163c296bce62264fcc746c69b57eaf52ea41c8d168"
+      },
+      {
+        "path": "crates/nexus-engine/src/admin_cloud.rs",
+        "sha256": "ca47f1e036fb543c70532da233a2b03e2276f0b7ddc19c07ecea4d23179e592a"
+      },
+      {
+        "path": "crates/nexus-engine/src/admin_network.rs",
+        "sha256": "47c892ebf8e38fd14bf3e9b8b420792887b03915af58b6e4a4125871088c0901"
+      },
+      {
+        "path": "crates/nexus-engine/src/admin_runtime.rs",
+        "sha256": "e680fdb26bc3ecb04adf67cdef68e76098a8fe0c3cd4d62aea0abe39d08e81e2"
+      },
+      {
+        "path": "crates/nexus-engine/src/alert_clip_evict.rs",
+        "sha256": "992dbd3f1847416895e06ed354fd32ad6c9667b2ac190bbaf79c849572c381c4"
+      },
+      {
+        "path": "crates/nexus-engine/src/alert_clip_gate.rs",
+        "sha256": "bd1c644f71d631123e7bc88371565d6133b29e11efbdce0fbc6474682f8ebd42"
+      },
+      {
+        "path": "crates/nexus-engine/src/api.rs",
+        "sha256": "d8bb7ec6a9be248e2a98f728568271737f65256cf6859ecec0a9dc9d1828c51e"
+      },
+      {
+        "path": "crates/nexus-engine/src/api/clips.rs",
+        "sha256": "48daa76a85ad41ef153b05b163598a31b85080b5cdc4dbda56f7613614b036d7"
+      },
+      {
+        "path": "crates/nexus-engine/src/api/oauth.rs",
+        "sha256": "8bdeaae46462a7c668f78e5903fd42c1f7994c54dece300d2151eacb5ed088e7"
+      },
+      {
+        "path": "crates/nexus-engine/src/audit_retention.rs",
+        "sha256": "7bdedd58240e6d2cb3eb30dc069b3c875f848b8838f46d30abd94bc9b1559d70"
+      },
+      {
+        "path": "crates/nexus-engine/src/auth/admin_audit.rs",
+        "sha256": "21e77f5dd861142f2698534ed735aa3dd6bd644a629939872d7670ba59b71e1f"
+      },
+      {
+        "path": "crates/nexus-engine/src/auth/audit_admin.rs",
+        "sha256": "b8a827d92c71b7aa761757cce167c69f0127d9c528fc72b6622ca82627ddf943"
+      },
+      {
+        "path": "crates/nexus-engine/src/auth/bootstrap.rs",
+        "sha256": "646ee458c2b8b7bd27b93e1011fea8343bca7601711964489f27e54e5b248b4e"
+      },
+      {
+        "path": "crates/nexus-engine/src/auth/lockout.rs",
+        "sha256": "bc24d067612f2e531cd48ce33a9818ecbee8d299883a9572d86cb21a41f019f7"
+      },
+      {
+        "path": "crates/nexus-engine/src/auth/login.rs",
+        "sha256": "20787cc8c63887e3f1ba07aec9fc89ad26f53ad00c09629635f8e93d6fbd76d0"
+      },
+      {
+        "path": "crates/nexus-engine/src/auth/mod.rs",
+        "sha256": "01f8ee259d1a5177c8959109909698c7ef9e2aaf9ef0cbaf995c9ff512ea0d35"
+      },
+      {
+        "path": "crates/nexus-engine/src/auth/oidc.rs",
+        "sha256": "a4fd56646aca62f36965d2dce10edd7fd255b99243aa391b83b23c3809713918"
+      },
+      {
+        "path": "crates/nexus-engine/src/auth/oidc_login.rs",
+        "sha256": "88f5067ee0db33491284954d4610c06cbfc322b04b7771797fcbec3c6f3cd13e"
+      },
+      {
+        "path": "crates/nexus-engine/src/auth/oidc_role_map.rs",
+        "sha256": "cbd679a844ebb3600135f8b4276a6f98d78f082c1d76faceada1959d68cae6c4"
+      },
+      {
+        "path": "crates/nexus-engine/src/auth/passwords.rs",
+        "sha256": "e2af3e150c621b06b0ff47bb11b08c427745599420dbff81fa4d75141a785d50"
+      },
+      {
+        "path": "crates/nexus-engine/src/auth/require_role.rs",
+        "sha256": "2d3f907f06903f988d8a8dd486bb05c7ddf750521289bad933b18ff05793fe1c"
+      },
+      {
+        "path": "crates/nexus-engine/src/auth/sessions.rs",
+        "sha256": "6e053f966c5fb372cde8475b75e6f1e41b0ef6aa444f4880bccec29dbc5b25c8"
+      },
+      {
+        "path": "crates/nexus-engine/src/auth/users_admin.rs",
+        "sha256": "2e39229164cc195249ba39f88446e40ac69023fda8c56c71846cfea57a207f04"
+      },
+      {
+        "path": "crates/nexus-engine/src/auth_bootstrap.rs",
+        "sha256": "6167099396e2442d06797b96bba87975edf52d2f615a4ca61da253d0e0dbc81a"
+      },
+      {
+        "path": "crates/nexus-engine/src/bin/doctor.rs",
+        "sha256": "8407e82d5e7290130908c6a9d8d2f2eeacf4b0863c4224524fe35a9cc7fdba30"
+      },
+      {
+        "path": "crates/nexus-engine/src/bin/nexus_netd.rs",
+        "sha256": "55e7cca24f5d02bf8f10f132e64a0aa32f8bb504701c74cfe6b3809f0357844c"
+      },
+      {
+        "path": "crates/nexus-engine/src/camera_reprobe.rs",
+        "sha256": "cc0e37fa2a5dc0d84ad5d4d031478fcbd4d56dc282993cb9259e64f3acc6c931"
+      },
+      {
+        "path": "crates/nexus-engine/src/cel_check.rs",
+        "sha256": "be0acba3ed4f730bf27355921a2cf2f2de661da7ef3469f826f733e42e1c6543"
+      },
+      {
+        "path": "crates/nexus-engine/src/cloud_alert_sink.rs",
+        "sha256": "6715aef095d2a7988f9e7004ae4e2e5d4f55a566df1e534078703c8134225dcb"
+      },
+      {
+        "path": "crates/nexus-engine/src/cloud_audit.rs",
+        "sha256": "f3c04650e894554df929a4e3d7045c73274d0edf83dcf90f5a591aca01926895"
+      },
+      {
+        "path": "crates/nexus-engine/src/cloud_enroll.rs",
+        "sha256": "e36cef9a4d9f2c3e7f2131dc7d2285b5271b0f3ac2a04b880b5e0e3848bd154b"
+      },
+      {
+        "path": "crates/nexus-engine/src/cloud_liveness.rs",
+        "sha256": "075a0cbf7fde13f103c3e183b2ce5a606874556cc56d6a268bec8f3c036516af"
+      },
+      {
+        "path": "crates/nexus-engine/src/cloud_sighting.rs",
+        "sha256": "bef6edf108bb12dfb60ec6fe1e6963efc7f6f71c5c5ea757b6cd60b72c5418fa"
+      },
+      {
+        "path": "crates/nexus-engine/src/cloud_tunnel.rs",
+        "sha256": "412e85e692c7ff910ed95ffa5cdc3f115c6fde385321a84d598886ebbfdc5617"
+      },
+      {
+        "path": "crates/nexus-engine/src/cloud_update.rs",
+        "sha256": "3c6fa79b862a6949f215820d589c4afce5aa9527ca6ae3bcb80ca9e6deec4f19"
+      },
+      {
+        "path": "crates/nexus-engine/src/cold_read_cache.rs",
+        "sha256": "645517645e8aaff22014c1e7801fc23f8c222610e36c1a0a72d443fbe6619ab0"
+      },
+      {
+        "path": "crates/nexus-engine/src/cold_replicator.rs",
+        "sha256": "80383cc1c4ee0b2e040dfce45051238b821b11d599dfd8754ccb6d12f0743772"
+      },
+      {
+        "path": "crates/nexus-engine/src/decode_verdict.rs",
+        "sha256": "682932234b526c46b75bd299149603eb7a09d0409ead514de6d89ec8f89bd744"
+      },
+      {
+        "path": "crates/nexus-engine/src/delivery_reload.rs",
+        "sha256": "94316b2d1dc8570d048edda00e1401050f33e30091e37fe4ab5a0c226f26d245"
+      },
+      {
+        "path": "crates/nexus-engine/src/device_control.rs",
+        "sha256": "c3d34bf9e8bf622a9ada4539081d2fa38a0ac3cf24ea316aea855b44d5aeb7f3"
+      },
+      {
+        "path": "crates/nexus-engine/src/device_control/device.rs",
+        "sha256": "a8ffd0811d429a739dec9669022ca4f1656e5ab273a3ad64976c07f98fcda2de"
+      },
+      {
+        "path": "crates/nexus-engine/src/device_control/deviceio.rs",
+        "sha256": "6badeef9c25ea733beee2e5e5ff21fdf0c2ee777645e0e25de178a96a3af86d2"
+      },
+      {
+        "path": "crates/nexus-engine/src/device_control/encoder.rs",
+        "sha256": "26fe88214e0c0c3be7eb4bfae7cc540440b6efa3ffdd43d2f52537c9b4fca8fd"
+      },
+      {
+        "path": "crates/nexus-engine/src/device_control/firmware.rs",
+        "sha256": "853fe44905e096c52dc926bfdbdffe7169bef87bce9da552a60cad8ca4cec049"
+      },
+      {
+        "path": "crates/nexus-engine/src/device_control/imaging.rs",
+        "sha256": "287ae672cb0ab61bd434c390367bfda2dedcf359145121da1d347c418f876377"
+      },
+      {
+        "path": "crates/nexus-engine/src/device_control/media.rs",
+        "sha256": "38a3937bb6dbde83ef7f754b29decc94ff90d7acb61c44a3a70bfb2700a6a648"
+      },
+      {
+        "path": "crates/nexus-engine/src/device_control/network.rs",
+        "sha256": "0407eb9040e390f5417a46aa9eec720e591b0daf12276ab7598d5c8a56d6a164"
+      },
+      {
+        "path": "crates/nexus-engine/src/device_control/ptz.rs",
+        "sha256": "218318f53f92c65b840d7a830ccf54745c144f9684c263f35c4136be1f70b4a9"
+      },
+      {
+        "path": "crates/nexus-engine/src/device_control/snapshot.rs",
+        "sha256": "0fdcae6581ae18dc1f9415347cfa986464f2af45e6cba6ea87e604caa5ad7f36"
+      },
+      {
+        "path": "crates/nexus-engine/src/device_control/soap.rs",
+        "sha256": "2c8fe66e03798f70a9fe99e974ee0562481950343b88f8339e257c43f9cee6ab"
+      },
+      {
+        "path": "crates/nexus-engine/src/device_control/speakers.rs",
+        "sha256": "5a810cc1683b3e09a9b169653c2007c71b97cac3da029a3c96b8f2d293ec79b6"
+      },
+      {
+        "path": "crates/nexus-engine/src/diag_collect.rs",
+        "sha256": "c1c1f8a2b7507d5709d49aea23f1057edf3d663626ed92f8093c428d14990db0"
+      },
+      {
+        "path": "crates/nexus-engine/src/diag_export.rs",
+        "sha256": "5aea937d0cd8492ff48ab07b5aa993955eb4ed85d3e823f6fbed3d5e9197fbb5"
+      },
+      {
+        "path": "crates/nexus-engine/src/discovery/analysis_pick.rs",
+        "sha256": "9fd4e0760283fb8dc4971e0c5cc2b24e90ca65d48aa2d26c0c9b1e8c29f27758"
+      },
+      {
+        "path": "crates/nexus-engine/src/discovery/mod.rs",
+        "sha256": "c4d7f98a29631a286df6b35ddd51e6979bd5a4a28974b94c9a7c04cf99fb13d0"
+      },
+      {
+        "path": "crates/nexus-engine/src/discovery/onvif.rs",
+        "sha256": "87d439e21dfc41a2cc9aa4f5318ab041b3bf01c9ff56429a9f78b4a08d7c6d18"
+      },
+      {
+        "path": "crates/nexus-engine/src/discovery/onvif_device.rs",
+        "sha256": "69fcd190c3dff36486578d013d7307d7404436ed1748a7e19a1e2aa5395273eb"
+      },
+      {
+        "path": "crates/nexus-engine/src/discovery/onvif_deviceio.rs",
+        "sha256": "4151bc1f3c006e41874861a1b8670b998c84e88fba6c4134721f55866937b8e9"
+      },
+      {
+        "path": "crates/nexus-engine/src/discovery/onvif_encoder.rs",
+        "sha256": "c55c087d975edccfa208819471b6f490421cb4700c16694f90e290926c4e6d07"
+      },
+      {
+        "path": "crates/nexus-engine/src/discovery/onvif_firmware.rs",
+        "sha256": "b1791163add8eaaef8a9e5cc0f8ea92ea1ff9a82bcd0de222f0cf7d12f5f9cd4"
+      },
+      {
+        "path": "crates/nexus-engine/src/discovery/onvif_imaging.rs",
+        "sha256": "479ea09c8f03692f77312d0460dc900d99df80c10cd68128c0c318de4201cc30"
+      },
+      {
+        "path": "crates/nexus-engine/src/discovery/onvif_media.rs",
+        "sha256": "3665771d0cc0ab672d59ebc3a620dd59d87720ab9be0225cfe61ea6ee0ee3312"
+      },
+      {
+        "path": "crates/nexus-engine/src/discovery/onvif_network.rs",
+        "sha256": "f7e97b1da2a93404be332dd7df7f1c4ba2d3dd6a9bb34555b750fe1d77cc145e"
+      },
+      {
+        "path": "crates/nexus-engine/src/discovery/onvif_ptz.rs",
+        "sha256": "88ddb0eed83ee0abc57bb522c9c58d7d9b34bac179fc5bf62f2d96b8e24e7e20"
+      },
+      {
+        "path": "crates/nexus-engine/src/discovery/onvif_snapshot.rs",
+        "sha256": "d7c5e99feef7db2de63de3daa0c291002ff68de2fa6e2b333ab06db28da76bf0"
+      },
+      {
+        "path": "crates/nexus-engine/src/discovery/onvif_soap.rs",
+        "sha256": "d2f67a1379e37bf6d618e8b27134409d1d35b8d27f38ec28c98eb11ca73ed2ec"
+      },
+      {
+        "path": "crates/nexus-engine/src/discovery/rtsp_probe.rs",
+        "sha256": "d6340085cb9029cbd4f3a0699c299f6137afd3a97dac617d5d8761172fc004ed"
+      },
+      {
+        "path": "crates/nexus-engine/src/discovery/scan.rs",
+        "sha256": "9a65d894d699d9d1ea57c0f25f74749e4a10bb48c02042f2dd817dce3e2dbc85"
+      },
+      {
+        "path": "crates/nexus-engine/src/engine_rpc.rs",
+        "sha256": "2829267d6f040e7c55ecec9ed46c0f94a1f67603897cdda01032ca21fc91dd65"
+      },
+      {
+        "path": "crates/nexus-engine/src/entity_local_persist.rs",
+        "sha256": "c7a83b385e47686323f805de19636458527cea4c925de17d05743eb92da50892"
+      },
+      {
+        "path": "crates/nexus-engine/src/fd_limit.rs",
+        "sha256": "9a674ceed61e94087391344ea06f3b60d8fc0d0024054356684d92f9f561a259"
+      },
+      {
+        "path": "crates/nexus-engine/src/fleet_apply.rs",
+        "sha256": "a730a4be879fd44634fe49d35642fa790adae3f7a53f9230f7f793be31a2a59d"
+      },
+      {
+        "path": "crates/nexus-engine/src/fleet_hash.rs",
+        "sha256": "2717b9e69b89a69a34b5be143de459cd023f97ca47b1707ad2fc5cadbc6e7caf"
+      },
+      {
+        "path": "crates/nexus-engine/src/fs_posture.rs",
+        "sha256": "124e957772b50e2c93ee5fe8b22c412336624362817ac858d612668bda06338d"
+      },
+      {
+        "path": "crates/nexus-engine/src/gpu.rs",
+        "sha256": "c33c8021064342087b85786cbdf53b6cb6be9aa1b96eb674d6f6ffece10d3b60"
+      },
+      {
+        "path": "crates/nexus-engine/src/hailo.rs",
+        "sha256": "54a2ae3a458e967983ebc06d9106234c8617cc24dc6eaa9c908dbe4148d27a20"
+      },
+      {
+        "path": "crates/nexus-engine/src/lan_proxy.rs",
+        "sha256": "21b29fa213c0921e77a10251d655b7d96eb3974631f3275cdbd172936364a83a"
+      },
+      {
+        "path": "crates/nexus-engine/src/live_view.rs",
+        "sha256": "570a1906d46c4b235efa070adc39605cf58d748a0a8abd162cb0add42a5a672a"
+      },
+      {
+        "path": "crates/nexus-engine/src/main.rs",
+        "sha256": "59804e8d08e0d4d0ed2be3e10a759505f3cfc44ba7031c36fd2eef838db2bc1e"
+      },
+      {
+        "path": "crates/nexus-engine/src/model_catalog_publish.rs",
+        "sha256": "37502cdbba5cd32616e79493eeef9cace2e8b1c207025f074337dd591f6af487"
+      },
+      {
+        "path": "crates/nexus-engine/src/models_catalog.rs",
+        "sha256": "c3e2ae4f6ce69afe9a1fe00f32f839997768c2b274fafad6f90d8f003b2c2f79"
+      },
+      {
+        "path": "crates/nexus-engine/src/network/apply.rs",
+        "sha256": "f88e904337730a42a01facc5304768da910a1898fa6a26f5684a69dea40ab5b3"
+      },
+      {
+        "path": "crates/nexus-engine/src/network/enumerate.rs",
+        "sha256": "ed405be777a5464361f45a59ec5601f2756ea9445ed7bf40617d92baf5fb308a"
+      },
+      {
+        "path": "crates/nexus-engine/src/network/mod.rs",
+        "sha256": "aa51949ce1732d91ea569217d432e79708ea5f6aaca3269b75b3abe5735e5a20"
+      },
+      {
+        "path": "crates/nexus-engine/src/network/plan.rs",
+        "sha256": "c641005af5ca86d70f08900136659dd3e36e181d8c405992f0b9197ef76a2479"
+      },
+      {
+        "path": "crates/nexus-engine/src/network/roles.rs",
+        "sha256": "32cb9c482a8e029397cf878a31354349691ee04adaf395cfb73ce519c9e04959"
+      },
+      {
+        "path": "crates/nexus-engine/src/npu.rs",
+        "sha256": "4c3aa8ea0044a7b45b6451f86e5077e33843bd9c9e514c3c2a24dd04c151dede"
+      },
+      {
+        "path": "crates/nexus-engine/src/oauth_sessions.rs",
+        "sha256": "f7aafa36b85dc2990d892f412e58be080f49e2f6473ca0263252e7620d7b2c4e"
+      },
+      {
+        "path": "crates/nexus-engine/src/ov_prewarm.rs",
+        "sha256": "561eeb0cd7d2a37b0c61e30c97445ce10f2ac4c1168c2032aa0002642e5c07dd"
+      },
+      {
+        "path": "crates/nexus-engine/src/proc_metrics.rs",
+        "sha256": "69514af2f1fcd5a3151dfeacb016ee26bb49a90c0be7fd2f8188a193d91fa18e"
+      },
+      {
+        "path": "crates/nexus-engine/src/reconciler.rs",
+        "sha256": "5b53a99a5ca6fb030cd648b91c722fd56e5d41804d5e85d10d3c87e4f71081ae"
+      },
+      {
+        "path": "crates/nexus-engine/src/remote_shell.rs",
+        "sha256": "6825df83674c07c5bc87ec95a7d86e8aec17a9f830183f254e7aba66f2706fcb"
+      },
+      {
+        "path": "crates/nexus-engine/src/retention.rs",
+        "sha256": "4ff759bc220f698f711589d9838fa0c2146a264ea6dd88cbc34ec0c14becf1e4"
+      },
+      {
+        "path": "crates/nexus-engine/src/roster.rs",
+        "sha256": "b4890496496115b70b621f455b4a85c8210eb328bb204f0e12283d5e85eff318"
+      },
+      {
+        "path": "crates/nexus-engine/src/setup.rs",
+        "sha256": "10badd5f1cff816bd5cd827b318397902acb4161e2145f6ba9e419a67cb473c8"
+      },
+      {
+        "path": "crates/nexus-engine/src/sink_router.rs",
+        "sha256": "53cb2957a62b9902b5c0d9faca5d9f1bd9d9c74150a5f7bc0d34457b6d1fea37"
+      },
+      {
+        "path": "crates/nexus-engine/src/sinks_reload.rs",
+        "sha256": "15c5c3643e771d857ba0bd21e12cda8b3fc48250c9ce0a9d18b420377f443095"
+      },
+      {
+        "path": "crates/nexus-engine/src/speakers_admin.rs",
+        "sha256": "ce548195b6488549449131591b1ced1ebefb13d477aa16f5e443406f7cef574b"
+      },
+      {
+        "path": "crates/nexus-engine/src/ssh_ca.rs",
+        "sha256": "d0d4278577c0b24abab4d447687df4320293bb926b26cfb0712e6ad2efef2120"
+      },
+      {
+        "path": "crates/nexus-engine/src/state_hashes.rs",
+        "sha256": "92aa5c190d1183ad66576fda88646075b8da8556dfc296f1e540957cf93cfb0c"
+      },
+      {
+        "path": "crates/nexus-engine/src/storage_safety.rs",
+        "sha256": "bcd741b9172e61165c36aa4f5834c1637d08ad1499655644d937572a1055deb0"
+      },
+      {
+        "path": "crates/nexus-engine/src/system_metrics.rs",
+        "sha256": "3fa42bd563d28d914adadcb2fc5801d2c709868ee5a0b90869c18c635032c638"
+      },
+      {
+        "path": "crates/nexus-engine/src/talkdown/clip.rs",
+        "sha256": "c14c00adc1803fc4eb4bec50b538c7527fbea3c8220ac400ba854a5e78aad442"
+      },
+      {
+        "path": "crates/nexus-engine/src/talkdown/g711.rs",
+        "sha256": "db8b8b9621634e669cd1aab57fd3d88f0698d01c7ec1de07362cb1efdaaf4516"
+      },
+      {
+        "path": "crates/nexus-engine/src/talkdown/health.rs",
+        "sha256": "da8b85a391f876990f9c2dac1ef4aba0a4a108aacff6ad0c58731bc4db294b97"
+      },
+      {
+        "path": "crates/nexus-engine/src/talkdown/library.rs",
+        "sha256": "fb262de3f3b74735aaf8249d18ccb8497470944f334f4c2c5fabbaad2867c47b"
+      },
+      {
+        "path": "crates/nexus-engine/src/talkdown/live.rs",
+        "sha256": "263620f63862aea679775023f54edcabd9e76daca31a8600ef5a5d85711e5579"
+      },
+      {
+        "path": "crates/nexus-engine/src/talkdown/mod.rs",
+        "sha256": "766094727ef07a42bd2d2a2a68c16c0d1b177b6a8cb26dd18d8dad1f855fa96e"
+      },
+      {
+        "path": "crates/nexus-engine/src/talkdown/responder.rs",
+        "sha256": "7d14d5d3115cf36e0e6abb2250a32296646b95f55a509687747a5c9e77972e7c"
+      },
+      {
+        "path": "crates/nexus-engine/src/talkdown/session.rs",
+        "sha256": "54f3fc59dfa9a265b1181d2bab2cf4e5e53c9dfcebca58c8b9680f3a50b3d9ee"
+      },
+      {
+        "path": "crates/nexus-engine/src/talkdown/sip.rs",
+        "sha256": "cd7708219494d30fcf82595ca78c1be2091583205cd19380dcaad7f795dfa360"
+      },
+      {
+        "path": "crates/nexus-engine/src/talkdown/tts.rs",
+        "sha256": "dfd9d1cc01b666f3193c04a9f921c8a8196af0d1a58afddfba5dc5b5dcb57df1"
+      },
+      {
+        "path": "crates/nexus-engine/src/test_inject.rs",
+        "sha256": "5612dd5c3aec2a71f8ded34e0e7987bee672308999cff9eab28dfcbf54c15cca"
+      },
+      {
+        "path": "crates/nexus-engine/src/time_sync.rs",
+        "sha256": "7db7a29d93acfddab37086f901453e00021731fd2567cea8366bd5d16fc195d3"
+      },
+      {
+        "path": "crates/nexus-engine/src/tls.rs",
+        "sha256": "a78081323f77c034409ae9df4a7486558a05cbbbf05a70b59cc0006e9dc63197"
+      },
+      {
+        "path": "crates/nexus-engine/src/usb_watch.rs",
+        "sha256": "1b8319449145e874f77a483d29dcb9076be536aa1e15e3094cd2120b80db753e"
+      },
+      {
+        "path": "crates/nexus-engine/src/visual_prompts_admin.rs",
+        "sha256": "87f2a127a97c97c481a0e428fd863fec4c8121b8ece46f5859e609a00a46047f"
+      },
+      {
+        "path": "crates/nexus-engine/src/webrtc_bridge.rs",
+        "sha256": "f87e308069d49028d77630d922ae98b091f68e3ade8569c2ee26267147045c0b"
+      },
+      {
+        "path": "crates/nexus-engine/tests/boot_unreadable_camera.rs",
+        "sha256": "7d7a6fc048bea41b7876ef32b95f6b0086001f4a0dff6ab9bf6e2a985b10fd80"
+      },
+      {
+        "path": "crates/nexus-engine/tests/cel_check_child.rs",
+        "sha256": "20ce99884784944fa358a2d85dc54adb4dba1192743862ab895c709165d52406"
+      },
+      {
+        "path": "crates/nexus-engine/tests/fixtures/fake-tts.sh",
+        "sha256": "a30200ce84ed1be0e365a11858f7fa21dea9f16e8abb2db61f6dd8d8777fcc9f"
+      },
+      {
+        "path": "crates/nexus-hailo-backend/build.rs",
+        "sha256": "ebb9eab5bf6baab005302b25df37f1a995b922d19249f426712adbe8e79608a4"
+      },
+      {
+        "path": "crates/nexus-hailo-backend/src/bin/nexus-hailo-probe.rs",
+        "sha256": "8cec08ad5488afbe846e0db6e9063f35499791124d2ec8d889b54f695a829144"
+      },
+      {
+        "path": "crates/nexus-hailo-backend/src/decode.rs",
+        "sha256": "bb8705422d821028baeaea064b232c497dc90d7df63f37c1352d552d4e3a56d9"
+      },
+      {
+        "path": "crates/nexus-hailo-backend/src/error.rs",
+        "sha256": "5cee8a89f33ac41594f63419f86b22384989ac53ba52b942ef05610ad07918d6"
+      },
+      {
+        "path": "crates/nexus-hailo-backend/src/ffi.rs",
+        "sha256": "0d5b73051bdc7b68044d65fe5a5329ef46ec6ab7ee18a1653e7b180eb610ff41"
+      },
+      {
+        "path": "crates/nexus-hailo-backend/src/ident.rs",
+        "sha256": "8f92ed0e6b2b25a9a082f28bf535fc71cb74bb803add078a227c3c8c1c89cafc"
+      },
+      {
+        "path": "crates/nexus-hailo-backend/src/imp.rs",
+        "sha256": "6e324b085be58d4695a53461d902aee10406434e7deedaa7afd8420969e9dccf"
+      },
+      {
+        "path": "crates/nexus-hailo-backend/src/lib.rs",
+        "sha256": "0aa1aea7a5c98726da47c0fe33e678a751134d01fbf455395cbc860100d8a4c1"
+      },
+      {
+        "path": "crates/nexus-hailo-backend/src/stub.rs",
+        "sha256": "f6edd7dc063a5751ed293cc7864011e155457409efdc78b162805c2e485ce15a"
+      },
+      {
+        "path": "crates/nexus-inference/src/backends.rs",
+        "sha256": "d43eed25481f0d17198329502a0d7330be72d09322440e2857c78d459750f2ee"
+      },
+      {
+        "path": "crates/nexus-inference/src/bin/nexus-inference-worker.rs",
+        "sha256": "a88cbbc9c6fb28c289660bcd2eb923cc6b755eee46911a5c384deaa7f2c3fc17"
+      },
+      {
+        "path": "crates/nexus-inference/src/caps.rs",
+        "sha256": "7d189246dc666b20d21f3373f3594f97a1bb1c6ceeb449cce293a222e860b9f1"
+      },
+      {
+        "path": "crates/nexus-inference/src/detectors.rs",
+        "sha256": "613a545e9a0a3e8af40c945354a66e402dfc387f2dc23cc363d8629c829494dc"
+      },
+      {
+        "path": "crates/nexus-inference/src/encoder.rs",
+        "sha256": "e00351ab05c9a95aa3e430885bd10c54ff141a0dbb4fc12e144687766e701a55"
+      },
+      {
+        "path": "crates/nexus-inference/src/ensemble.rs",
+        "sha256": "d0d33eb10395901fa4896ea5f87d4fa2f646c7b0dfb7f2114d1c9b16da2164d1"
+      },
+      {
+        "path": "crates/nexus-inference/src/execution_providers.rs",
+        "sha256": "7f4ed0a22b6963d2edb0ea6dd93c4e06bd7e776a66a997d3df74ce1151217ed7"
+      },
+      {
+        "path": "crates/nexus-inference/src/hailo_probe.rs",
+        "sha256": "31863f99385bf97ca3c009a9e4ba7a1251fda633e5257803da19d491825c5462"
+      },
+      {
+        "path": "crates/nexus-inference/src/hailo_yolo.rs",
+        "sha256": "681ed5227cb7a90d5285de9af1f8c3ddf9eb8864fc689076704ab328a0972a3a"
+      },
+      {
+        "path": "crates/nexus-inference/src/health.rs",
+        "sha256": "331cf0b2dba88ffd5d2d2e9c00dc9f20ec3378cf5e8b5adebb19557bac8e9fa6"
+      },
+      {
+        "path": "crates/nexus-inference/src/lib.rs",
+        "sha256": "c55d8b6666afad38f2ddfbc9def8c4b3b034906510978bcf3f5812f22a3a2118"
+      },
+      {
+        "path": "crates/nexus-inference/src/nms.rs",
+        "sha256": "bb49be7eeb45f323f5b225e99c7a04fba93a69fc73b89a8be5f39fbb1d9e32cd"
+      },
+      {
+        "path": "crates/nexus-inference/src/pool.rs",
+        "sha256": "2c84b721231083203453432ac85c436ee689474ab72077ba873c80ad3f74ce07"
+      },
+      {
+        "path": "crates/nexus-inference/src/router.rs",
+        "sha256": "8ef95b98aba3553540d95524a1a0095572eb5c596d860cdd526edddece60be3f"
+      },
+      {
+        "path": "crates/nexus-inference/src/session_tuning.rs",
+        "sha256": "3cef46667d651dc376759276116535f0816a36d1ea02ee47265fc2bf691008a6"
+      },
+      {
+        "path": "crates/nexus-inference/src/visual_prompts.rs",
+        "sha256": "3272689a4b078c988d94b9d705bf7b34716619804ab45b3ca879cc021c925196"
+      },
+      {
+        "path": "crates/nexus-inference/src/visual_store_sqlite.rs",
+        "sha256": "6573ecd8500c8b801d7a44a2e7330279c674ea9c5d54658907789bc426d3fe94"
+      },
+      {
+        "path": "crates/nexus-inference/src/worker_proto.rs",
+        "sha256": "c970e362e739350e82391b2e93622253bf9310207be0b238c0dae8ad03456fd0"
+      },
+      {
+        "path": "crates/nexus-inference/src/yolo.rs",
+        "sha256": "10b8a8b328b5b903f823d256e04fe3b28136f0b4500f6736c2b123a6f261c905"
+      },
+      {
+        "path": "crates/nexus-inference/src/yolo_world.rs",
+        "sha256": "4ed4453295bb20a68e367396ae8e232951b902813e1fc3a06a91e8e78cf04171"
+      },
+      {
+        "path": "crates/nexus-inference/src/yoloe.rs",
+        "sha256": "bab7ec44edd16abc866eaa307cdb227fd82ce851b52d977c411e5873c3cd4c41"
+      },
+      {
+        "path": "crates/nexus-inference/src/yoloe_promptfree.rs",
+        "sha256": "5fa39d5d0b7a2aeb24ff4debf42b9eb2421c78f28e76c6f5f6c60337134ba341"
+      },
+      {
+        "path": "crates/nexus-inference/src/yoloe_visual.rs",
+        "sha256": "7f71c6d6d46dc57211f47b34f1be5ad6573d21d7f3eb11364807b1cb962f25cd"
+      },
+      {
+        "path": "crates/nexus-inference/tests/detect_crop_parity.rs",
+        "sha256": "d62d95a1c1cdc503c4eb0ed2b738729345cbb1e2dedb5407ec251a6d56464b68"
+      },
+      {
+        "path": "crates/nexus-inference/tests/detector_never_fabricates.rs",
+        "sha256": "ced91181fef740de5450e56e6b0a3e8a07182676142d0a54a7c27c8f3ff6a03a"
+      },
+      {
+        "path": "crates/nexus-inference/tests/ensemble_scenario.rs",
+        "sha256": "17cccbf134d2451f1d6c0415adc6da6bd675ea09f465a8b147acdf51acfaa76f"
+      },
+      {
+        "path": "crates/nexus-inference/tests/pack_core_smoke.rs",
+        "sha256": "3d37f173a5bcc90ba22cf1b5d65d6e2284bd8ad3b49568094fd566b9b4adcab4"
+      },
+      {
+        "path": "crates/nexus-inference/tests/rect_shape_postprocess.rs",
+        "sha256": "d4ce71218caad905cdb5c0612eba115d818e984653ef8ce2abf0a5f762a734a0"
+      },
+      {
+        "path": "crates/nexus-inference/tests/visual_prompt_e2e.rs",
+        "sha256": "984f331d85bee704e45e68ed9d200434f0a5d13a939146f8f282a163e076462a"
+      },
+      {
+        "path": "crates/nexus-inference/tests/worker_process.rs",
+        "sha256": "3e95c0af7cc9e64a4a8753398c07c2741a551f9a86df10d03b7ff04407753a88"
+      },
+      {
+        "path": "crates/nexus-inference/tests/yolo_smoke.rs",
+        "sha256": "25c08fd8058baa9454ddfd2c5c07990f939df2be08a2d1ba3f8de541c6ebf6bf"
+      },
+      {
+        "path": "crates/nexus-inference/tests/yolo_world_smoke.rs",
+        "sha256": "acafa0c8676a63a2f17ddaba2a7be90fd42c875da5d8ae8860a6b23f9ebd2737"
+      },
+      {
+        "path": "crates/nexus-inference/tests/yoloe_promptfree_dispatch.rs",
+        "sha256": "72f8129aed6b427cf7cd022e8c0718615e4a41829e74661e9c407f3396910298"
+      },
+      {
+        "path": "crates/nexus-inference/tests/yoloe_smoke.rs",
+        "sha256": "df0c02019ef85194b7ad8d1f251e0b1fcf7bd802077dab9a62dea16d0458d2c2"
+      },
+      {
+        "path": "crates/nexus-pipeline/src/alert_clip.rs",
+        "sha256": "f2487791b26c66cd941a1ec8231425ac263a03b44ccb5e43d0e89143f90a2e3a"
+      },
+      {
+        "path": "crates/nexus-pipeline/src/cache.rs",
+        "sha256": "7a12a3bfdc97b479a92dbd4104cb882e23c9a590b5db7af9b65fb801a5b2f464"
+      },
+      {
+        "path": "crates/nexus-pipeline/src/crowd_hysteresis.rs",
+        "sha256": "7899ddeb8d7155583a4b741dcfcc6a0822d16bc45ade068f3234f37c43ae4c8c"
+      },
+      {
+        "path": "crates/nexus-pipeline/src/decode.rs",
+        "sha256": "3b70ddabd89983a26834e3944d0f27ee3e8121ef4bdc6ebdf701e89c729687b0"
+      },
+      {
+        "path": "crates/nexus-pipeline/src/entity_sighting.rs",
+        "sha256": "e981ff86a359bd2ef9461d17d3ac33b584266987e871894767984d7dda155163"
+      },
+      {
+        "path": "crates/nexus-pipeline/src/gate.rs",
+        "sha256": "86f140519f3104ea9341d1fd667f33e09688234295b5fd991d5bf8f36e3bac92"
+      },
+      {
+        "path": "crates/nexus-pipeline/src/gst_clip_recorder.rs",
+        "sha256": "d6a129b7ecebf93825f8ee31de98fa59df6816e35edfd2953e1469114c58ccc1"
+      },
+      {
+        "path": "crates/nexus-pipeline/src/jpeg.rs",
+        "sha256": "922c705fea309e634f8b71266ded8c0fd84b4364b37da67b405b90bdb2284fac"
+      },
+      {
+        "path": "crates/nexus-pipeline/src/lib.rs",
+        "sha256": "cf5027de60d4bf9080519774156d6c5c64f02b5a8ec3d9202ce87b81d023c6cd"
+      },
+      {
+        "path": "crates/nexus-pipeline/src/moq_publish.rs",
+        "sha256": "daae3f28ea9170c22c469a2582da37507b5b41b07dd529fd8b60077e2fcdf228"
+      },
+      {
+        "path": "crates/nexus-pipeline/src/overlay.rs",
+        "sha256": "dcd6143fe4520faeb03ec38ce33e53c6e15fd6bebbad8a8680db71c358a5760a"
+      },
+      {
+        "path": "crates/nexus-pipeline/src/param_sets.rs",
+        "sha256": "f3614d32a778ead87c227732f977387011300be44dc12b2904612feb42f81639"
+      },
+      {
+        "path": "crates/nexus-pipeline/src/post_roll.rs",
+        "sha256": "13439a65d7973dc7cbd5f70c9531ac55302187cee0f3aa698516c3a01b9e0ff3"
+      },
+      {
+        "path": "crates/nexus-pipeline/src/preroll.rs",
+        "sha256": "001f2567b99b7bb7f65b11c810a73280066066be3a3c334503d46fb7656e0317"
+      },
+      {
+        "path": "crates/nexus-pipeline/src/preroll_ingester.rs",
+        "sha256": "f27b77bd92d503ef90f5dc284a019ab81249b196d564cc04070ec4e95c72d63f"
+      },
+      {
+        "path": "crates/nexus-pipeline/src/recorder.rs",
+        "sha256": "a172f2dd2ad7fee70de29640efbd9e6ab37dfba41a4112555ff1ba40ea787d91"
+      },
+      {
+        "path": "crates/nexus-pipeline/src/recording_activity.rs",
+        "sha256": "c03b508f6b4c3477a3a622da0608aa5718e0fadef40dd0d75b66535d736b80db"
+      },
+      {
+        "path": "crates/nexus-pipeline/src/recording_controller.rs",
+        "sha256": "db91d8991c6d670c38dffb3ab096e5f1c32d9d908d92b48e1f1154550957f5e6"
+      },
+      {
+        "path": "crates/nexus-pipeline/src/recording_diagnostics.rs",
+        "sha256": "910d564fb08073607919329f8f013f739d51a985ba37df06025fcc76b310fe95"
+      },
+      {
+        "path": "crates/nexus-pipeline/src/recording_health.rs",
+        "sha256": "c44c7bc15f0270f0f0aa12f09e7847bb8e902902390d4ce0fb8c55da0476fa2f"
+      },
+      {
+        "path": "crates/nexus-pipeline/src/sink_router.rs",
+        "sha256": "2c92688c770d1d8e9995b9d61424a0c980ae48b08d296a0a5b8a7287d6135681"
+      },
+      {
+        "path": "crates/nexus-pipeline/src/skip_policy.rs",
+        "sha256": "ffae69791089323a22e7aa41729e4597b42f31f6ad931b489ec7a41c70b8faad"
+      },
+      {
+        "path": "crates/nexus-pipeline/src/source.rs",
+        "sha256": "1d74d831c700f4beb496dd5e6e6501a402645f411f763d1d58f0d84e8f6b5bdb"
+      },
+      {
+        "path": "crates/nexus-pipeline/src/static_clear.rs",
+        "sha256": "4d2a14017a73b5a02b9158ff2d9016c1606606c5bb34d1529588bcfcdd6f9d43"
+      },
+      {
+        "path": "crates/nexus-pipeline/src/stats.rs",
+        "sha256": "9942e118d0bf6c7991d9653772e0489990d55bc2643cf9e7af7d9e3fc426b706"
+      },
+      {
+        "path": "crates/nexus-pipeline/src/supervisor.rs",
+        "sha256": "a1edadafcc97eac4b726012de19b8c4c1776bbdd6f89231f0ace0f7c99ee17ce"
+      },
+      {
+        "path": "crates/nexus-pipeline/src/talkdown_rx.rs",
+        "sha256": "d8db59cc470605754509e2d198da126fe4385884b719fb821c8b61d729ca4d88"
+      },
+      {
+        "path": "crates/nexus-pipeline/src/teardown.rs",
+        "sha256": "88e033f72de78539555ad4b7fc2483e69b3c20fc33ed9a87ab8eff5e082e33c7"
+      },
+      {
+        "path": "crates/nexus-pipeline/src/thumbnail.rs",
+        "sha256": "37ba444d343ad2fd4b61dab20eb816c6758ab13b88bde553e828d84c309625fd"
+      },
+      {
+        "path": "crates/nexus-pipeline/src/tile.rs",
+        "sha256": "5b2929d6d0aed2b5bd23240d7b112b809dd8c9f63b4ca7636a910b0e8b2e3d3a"
+      },
+      {
+        "path": "crates/nexus-pipeline/src/tile_executor.rs",
+        "sha256": "fe23d6a2ab8ad2b85ea5e9791cf11df1290bd11441cb8b3a747d9e929319bd1e"
+      },
+      {
+        "path": "crates/nexus-pipeline/src/webrtc.rs",
+        "sha256": "3bb01c1ab07b5b3b65c4e5f07584db3004127eaaea6440e966f6e4cc3fcea800"
+      },
+      {
+        "path": "crates/nexus-pipeline/src/zone_application.rs",
+        "sha256": "7e634da2a681aade33b06a820b30829ee18ec3d195ca0228a812a56f3417630a"
+      },
+      {
+        "path": "crates/nexus-pipeline/tests/attributes_alloc_path.rs",
+        "sha256": "63e6b9c880f005dd2b65f1ad636ea332e8963fcb4cd91ecaaef38b458e65c2f3"
+      },
+      {
+        "path": "crates/nexus-pipeline/tests/backpressure_counter_placement.rs",
+        "sha256": "621b67495082ebe8c7c34c9f2cf012346cbc73d9f57ff8330ecc8c7e0b71b793"
+      },
+      {
+        "path": "crates/nexus-pipeline/tests/decode_health_sessions.rs",
+        "sha256": "6c26b8b6e3ac0e192de122b1abae9292ba06c0b765e6a0bec41ddae7f2072566"
+      },
+      {
+        "path": "crates/nexus-pipeline/tests/end_to_end_alert.rs",
+        "sha256": "fcea3498496c2e4b3502091f88106102306aaa1917c97cd549ea0a15dd6236e2"
+      },
+      {
+        "path": "crates/nexus-pipeline/tests/frame_clock.rs",
+        "sha256": "1502c64d596cb527683f947b39acb580a20a6a2f8f9339ab77051b485cafb316"
+      },
+      {
+        "path": "crates/nexus-pipeline/tests/live_frame_freshness.rs",
+        "sha256": "c870f43880c67bdb48a4e1fdd5b31fe4ddfb6757f99a6ba2c1d97c118848195b"
+      },
+      {
+        "path": "crates/nexus-pipeline/tests/min_track_age_frame_time.rs",
+        "sha256": "d964684d241cc83563a74e7d13b51ccdd797b5d769c6b9c0a5946901261e33d2"
+      },
+      {
+        "path": "crates/nexus-pipeline/tests/moving_vehicle_low_analysis_rate.rs",
+        "sha256": "ea7e17d592ecdee477d3dc6daa44f080ad3679071f7c95b9ad9a2c74fdca072b"
+      },
+      {
+        "path": "crates/nexus-pipeline/tests/parking_lot_alert_gate.rs",
+        "sha256": "101ef83a755933c7368aa29da3ded7b0519dafaea02fb44ff8dc92d02d9917f3"
+      },
+      {
+        "path": "crates/nexus-pipeline/tests/parking_zone_recording.rs",
+        "sha256": "1093a7e460958295274ffdd8d57f548dd77d25adcf6e91a77fc3ccd40fc15f0e"
+      },
+      {
+        "path": "crates/nexus-pipeline/tests/recording_activity.rs",
+        "sha256": "7462e9f544acee9e7325b0e57ae2a55040745bef3230a24832127e5080cef83b"
+      },
+      {
+        "path": "crates/nexus-pipeline/tests/recording_controller.rs",
+        "sha256": "658d79672d48bd7daade33e2bd6ce02e453564de19ac41f788f623d872ce3e3c"
+      },
+      {
+        "path": "crates/nexus-pipeline/tests/source_lifecycle.rs",
+        "sha256": "50ca0f4737206eb44ed8623cb9a6a9a3390ffbf89eb65ffe02064c991526916a"
+      },
+      {
+        "path": "crates/nexus-pipeline/tests/teardown_invariants.rs",
+        "sha256": "775ced1a66a34d78d61557b95536c04a3395982561ed6035225abde97fe7a038"
+      },
+      {
+        "path": "crates/nexus-pipeline/tests/tile_discovery.rs",
+        "sha256": "0cb9e865d00fc5eb93544c892989c64357bbc89042fe1f68334782a396d63ea7"
+      },
+      {
+        "path": "crates/nexus-probe/src/generate.rs",
+        "sha256": "242bf505c14de4715b8cf36f94d50a3f21da4889cca45decce600c2604fbda52"
+      },
+      {
+        "path": "crates/nexus-probe/src/lib.rs",
+        "sha256": "86e0a6c96cc2f533cddcf9ecbc813a508163ae9799f86d87d2038682170b10e4"
+      },
+      {
+        "path": "crates/nexus-probe/src/main.rs",
+        "sha256": "878699fd2fc7d3658615b914b3aa7dd8348c24537677d96c6123d3117ec81c39"
+      },
+      {
+        "path": "crates/nexus-probe/src/profile.rs",
+        "sha256": "0619d452dbcab841b1525ccb42a1e69b22eaaac2f6ec9affa6b3e169d46d782c"
+      },
+      {
+        "path": "crates/nexus-probe/tests/golden_config.rs",
+        "sha256": "327df3c68df2664064ea2589ad06ab6c2122b06f1ea7a98b5b4482798964d1b9"
+      },
+      {
+        "path": "crates/nexus-reid/src/lib.rs",
+        "sha256": "78f0a832d6a207c5c71c15aecd98cb439147f7e90d8c2436e8f51001748e70c1"
+      },
+      {
+        "path": "crates/nexus-reid/src/ort_dinov2.rs",
+        "sha256": "91fefcccc599b96626d15027917ce3e603ab13485b635904069b6e74746ac409"
+      },
+      {
+        "path": "crates/nexus-reid/tests/dinov2_core_smoke.rs",
+        "sha256": "eca8e55deaf30fb66a5faa0302df593a2c71dd45d1790a25ff2e45cf1bfb349c"
+      },
+      {
+        "path": "crates/nexus-reid/tests/fp16_parity.rs",
+        "sha256": "0073e2c37ae1c8f4b709f430deab92661cf8a399d3b9e4e7e83b5c56d7a593f8"
+      },
+      {
+        "path": "crates/nexus-rules/src/lib.rs",
+        "sha256": "677e31bfc1c34333ea570de0652f342aece140e6454f07f499273035fa499898"
+      },
+      {
+        "path": "crates/nexus-rules/tests/rule_corpus.rs",
+        "sha256": "37f1b10d985b2d5089efd9615904938b2f5a16395831deba0d75a58723179a8b"
+      },
+      {
+        "path": "crates/nexus-sinks/src/backoff.rs",
+        "sha256": "93822678c17122624f5abde9944fec4719a5534837759f83ab594191fb3098af"
+      },
+      {
+        "path": "crates/nexus-sinks/src/dispatcher.rs",
+        "sha256": "60d83751f3d47d8b243955b9556c4174154d40baa7e3d87db078460d758cfc22"
+      },
+      {
+        "path": "crates/nexus-sinks/src/email.rs",
+        "sha256": "9d57aeb0d210ee7965a5094713f27b7218ca20fbf1e6c59029f2654c536a1668"
+      },
+      {
+        "path": "crates/nexus-sinks/src/lib.rs",
+        "sha256": "3323d76f2071798dda0333694ba6322ee2817ff7b889bfbfb0935cbea8bf56fd"
+      },
+      {
+        "path": "crates/nexus-sinks/src/mail_attach.rs",
+        "sha256": "994889af67e12cbec59feeb2b6f40b41aa8c2d82357843fe2173e7a66f03b199"
+      },
+      {
+        "path": "crates/nexus-sinks/src/policy.rs",
+        "sha256": "89117cbb8779962a528b8dd7432977aa099e44fdc6e58129bff5bb123798114a"
+      },
+      {
+        "path": "crates/nexus-sinks/src/sureview.rs",
+        "sha256": "c39b689972d5b8c1aaf1643a661919d40caeb4b190d9dcbb3c8f1cb84471a65f"
+      },
+      {
+        "path": "crates/nexus-sinks/src/sureview_email.rs",
+        "sha256": "4c74e7d2524238a498b2d955782adda732ac592c96a3ac1dbecb77e4611a3b49"
+      },
+      {
+        "path": "crates/nexus-sinks/src/webhook.rs",
+        "sha256": "79af77b1cd635fed85cb389c8d4a2ad4af4002d70a051eace37da329cee1d5af"
+      },
+      {
+        "path": "crates/nexus-sinks/tests/dispatcher.rs",
+        "sha256": "16160357c26a2663404cf40687c8dba836c056db1d18e31e7c72e30a842cb152"
+      },
+      {
+        "path": "crates/nexus-sinks/tests/dispatcher_isolation.rs",
+        "sha256": "75657005007439aaa96048c5a5d690280945fd7050c1064acf13259d5064ec49"
+      },
+      {
+        "path": "crates/nexus-sinks/tests/dispatcher_webhook.rs",
+        "sha256": "945b969437e4a0412998d9975a467228d71d82dea2e1ba36d8ea7e1e049bd1c0"
+      },
+      {
+        "path": "crates/nexus-sinks/tests/sinks_hot_reload.rs",
+        "sha256": "efe45d2416538b8ca2f3ba6b06c92a410f1a80393f6bda182a10ea8f5773e5f3"
+      },
+      {
+        "path": "crates/nexus-sinks/tests/sureview.rs",
+        "sha256": "e8f9632cfddeb1509872f8445a1ad18e052348ea17231918888418c1979ec123"
+      },
+      {
+        "path": "crates/nexus-sinks/tests/webhook.rs",
+        "sha256": "3aef0d6c66843a822292971edaef079d5bbeba5516496571208d4a3b2c4abd92"
+      },
+      {
+        "path": "crates/nexus-storage-cloud/src/azure.rs",
+        "sha256": "028ea10fb95e5ac20173813e4b2de599667a23fa2cfe0df2fcdc937f6dc0f857"
+      },
+      {
+        "path": "crates/nexus-storage-cloud/src/gdrive.rs",
+        "sha256": "a5e047b8b2bedb5cf503f9584084f8bbd50201665b5caf1ddd15f62175d75e13"
+      },
+      {
+        "path": "crates/nexus-storage-cloud/src/lib.rs",
+        "sha256": "2573b616066de2ead8c8ab84e9ac317d40f663fa4c57c9e2af45238bf861b485"
+      },
+      {
+        "path": "crates/nexus-storage-cloud/src/oauth.rs",
+        "sha256": "99a411f3c3000f7d37aa5a150c6124032dd82580124ef10cc4dfaa91ac4146d2"
+      },
+      {
+        "path": "crates/nexus-storage-cloud/src/onedrive.rs",
+        "sha256": "863474c49874b25ec62ecc1e8b62491daeba2099fb1230b7e9a09b499dc35413"
+      },
+      {
+        "path": "crates/nexus-storage/src/lan.rs",
+        "sha256": "27ab4544f7a67a58482f0577c50faa8e5f8c86c1781f5adce8209d16029e990b"
+      },
+      {
+        "path": "crates/nexus-storage/src/lib.rs",
+        "sha256": "9738e91e308c30ee5f6f54a606c96b661b966251ed17f07a234629262eba0f7d"
+      },
+      {
+        "path": "crates/nexus-storage/src/throttle.rs",
+        "sha256": "f61a7390e215edbc153a57a84309f83d8e52929eda1d1783f251ea05485348ff"
+      },
+      {
+        "path": "crates/nexus-storage/src/token_crypto.rs",
+        "sha256": "23ebd6eec72f2930666fc7aaf048a832d96e05e3264e9da137ab9bc5395f06dd"
+      },
+      {
+        "path": "crates/nexus-store/src/alert_clip.rs",
+        "sha256": "4aba0659172c28c4efea11df611d96a37e8660554a90a8aa4e0739083b7f91f1"
+      },
+      {
+        "path": "crates/nexus-store/src/audit.rs",
+        "sha256": "1feaecfe78e0ea053973e84b8109d95053c2539023ab5c8fd1af602c21122820"
+      },
+      {
+        "path": "crates/nexus-store/src/cloud.rs",
+        "sha256": "ba742da54619bd5562d9f1bc3d7a6e886401afe3726bc4807ea541dbbeafe8ce"
+      },
+      {
+        "path": "crates/nexus-store/src/diag_snapshot.rs",
+        "sha256": "1627f259328ac01e9723fb9c3773f7b1364734c224965151214bb21e14a91ce1"
+      },
+      {
+        "path": "crates/nexus-store/src/entity.rs",
+        "sha256": "291668d659065f5470cd4ddcda2c6ccdfc28da9485fbc7e7b259dd23915ec333"
+      },
+      {
+        "path": "crates/nexus-store/src/fleet.rs",
+        "sha256": "628be9110280222e738070818f0c7b6b22e7afe84a42206d041ada713e78eafb"
+      },
+      {
+        "path": "crates/nexus-store/src/lib.rs",
+        "sha256": "fe84b20d300fcbb55d25df01aca903f2505e98b59f2364716d4d155b4babd762"
+      },
+      {
+        "path": "crates/nexus-store/src/metrics.rs",
+        "sha256": "05f5f0fc587c7d27ac87d5367ecf8b2b7f1aa1d5f6b0519896b7062e01100443"
+      },
+      {
+        "path": "crates/nexus-store/src/motion.rs",
+        "sha256": "26e55fdb604c12eec9248aa4820472c02d4c1c4ff87539983433f5c5b6a7a2f3"
+      },
+      {
+        "path": "crates/nexus-store/src/outbox.rs",
+        "sha256": "d6c8fda87f056c0f0081ec8384be2114fd2fa269b660d6d8436b8f9f1f790850"
+      },
+      {
+        "path": "crates/nexus-store/src/recording_activity.rs",
+        "sha256": "03544627b773de8c8c16365a0051b2994f34d3c95bb998abe349d5315d5385f0"
+      },
+      {
+        "path": "crates/nexus-store/src/recording_delivery.rs",
+        "sha256": "221f05f5a91b91a67e56360fc199fa1fbec4ff69052c84df7f2deced89d04ada"
+      },
+      {
+        "path": "crates/nexus-store/src/sessions.rs",
+        "sha256": "49543aa9dc835046011866f4a05a6fde142548394b8789524e7039b84f97a133"
+      },
+      {
+        "path": "crates/nexus-store/src/sinks.rs",
+        "sha256": "1b5dea8ee0e56a10f9deb86c41a9901ffe65709f2935b1a90636c743e9d9d552"
+      },
+      {
+        "path": "crates/nexus-store/src/speakers.rs",
+        "sha256": "e2cdbfbdc1fda8cdac790e7d7869c2926de8a38a90ca83ba1bee0920c1f5dd5f"
+      },
+      {
+        "path": "crates/nexus-store/src/talkdown.rs",
+        "sha256": "53f7f1209dd9ac2fe60e6aaffe7082c0ddd4cae9c6e1b8cac13dc1d4123a94fe"
+      },
+      {
+        "path": "crates/nexus-store/src/users.rs",
+        "sha256": "3d3ee227ee72acecc0a49677673d7f3e2f6d7c54628f71ba89fca52148b151f2"
+      },
+      {
+        "path": "crates/nexus-store/src/visual_prompts.rs",
+        "sha256": "07b48038f4911b3e89bd198e2b8f4b865704e314ec55fd8ce39bd5f102ddce83"
+      },
+      {
+        "path": "crates/nexus-store/tests/alert_clip_store.rs",
+        "sha256": "6ef7bec65fda050b4e455328c834368248d0309f9e630856ed84143bbebdf2f9"
+      },
+      {
+        "path": "crates/nexus-store/tests/audit_schema.rs",
+        "sha256": "3866853442eeea0768a024f79e69bd070c19b26536e5b4e12c79c135b072aa52"
+      },
+      {
+        "path": "crates/nexus-store/tests/camera_rows.rs",
+        "sha256": "cec63777aefc6df992d0d41bc28e49547279ba90b18b8ea04217d188e2c83e37"
+      },
+      {
+        "path": "crates/nexus-store/tests/clip_announce.rs",
+        "sha256": "fdfd4d071973866d2afc148d46ec165387723ee21e3d3ad0ae966af8eb944d00"
+      },
+      {
+        "path": "crates/nexus-store/tests/cold_backoff.rs",
+        "sha256": "a98428dfac00f914d711a537075b28d31a7f22b7e9e8cbce1872c99629c1785f"
+      },
+      {
+        "path": "crates/nexus-store/tests/delivery_settings.rs",
+        "sha256": "d1f41a2a17074f1c6fa83c3f64597fbbd9860a43ea5208b0fe7df1144b33cff8"
+      },
+      {
+        "path": "crates/nexus-store/tests/discard_clip_keeps_alerts.rs",
+        "sha256": "5318c9a7489b6c1c4cc983133fb6ca1507a8103a4e3ecc27b50fcb237d520a8f"
+      },
+      {
+        "path": "crates/nexus-store/tests/migration_events_survive.rs",
+        "sha256": "c965d926f9dc2c1f6cf239b4abd6365c574dfff110b1c10e2ccf3d00d7524f8f"
+      },
+      {
+        "path": "crates/nexus-store/tests/motion_priority.rs",
+        "sha256": "203cb1b3dc502c83a559472db411679f8527b3fd2d4fbe115f0067d34bf605a1"
+      },
+      {
+        "path": "crates/nexus-store/tests/motion_schema.rs",
+        "sha256": "95dfa4865bb39dc16fd6640267c4977c83ba6665ed74e94a59251fca86f9e602"
+      },
+      {
+        "path": "crates/nexus-store/tests/outbox_schema.rs",
+        "sha256": "40018d19ce986d802c364e4a5bc283feaabad6f93002a6adea80c08afa7852c9"
+      },
+      {
+        "path": "crates/nexus-store/tests/recording_delivery.rs",
+        "sha256": "833c26a3ef197f62deb08aa61a75179fc3b85d3c13de24dd2e23cced2c84f468"
+      },
+      {
+        "path": "crates/nexus-store/tests/rule_id_monotonic.rs",
+        "sha256": "2c619ef7afc5d7d8eed3241844ac599c093c224a055d5345275c1512bba58554"
+      },
+      {
+        "path": "crates/nexus-store/tests/sessions_schema.rs",
+        "sha256": "0c42067b0fe7baec176a4db7640650d39301d7833a6adab353cd3cc86d23f89f"
+      },
+      {
+        "path": "crates/nexus-store/tests/speakers.rs",
+        "sha256": "b8f0b002ff8c4eddbf750202038c1e8c342fbc72f7fdf44a19f364854ed04006"
+      },
+      {
+        "path": "crates/nexus-store/tests/talkdown.rs",
+        "sha256": "427e4c19449f90bea016a21ba70c0a20c00c03d7b3788864cae60896a0a50016"
+      },
+      {
+        "path": "crates/nexus-store/tests/users_schema.rs",
+        "sha256": "53abd319e068ab31c706c48626c9e4a77965c3ff86a1026bae83b27b449f5312"
+      },
+      {
+        "path": "crates/nexus-store/tests/visual_prompts_schema.rs",
+        "sha256": "a77f9e1c55cf95dc3b2b359e290ac08573686def9518227503f47611584d744d"
+      },
+      {
+        "path": "crates/nexus-telemetry/src/lib.rs",
+        "sha256": "e1da86656821d5caeb55e3044973bec0c685b7934a1c71d163329dd586331290"
+      },
+      {
+        "path": "crates/nexus-tracker/src/annotator.rs",
+        "sha256": "5677890231c1f7c0d4c187d87550bdc486d368605ff04b73cf54be96b3d66a8f"
+      },
+      {
+        "path": "crates/nexus-tracker/src/bytetrack.rs",
+        "sha256": "71934968b00a4d4892e30ff01daaf80978029ce573b731cba4405fd45aca71bd"
+      },
+      {
+        "path": "crates/nexus-tracker/src/lib.rs",
+        "sha256": "439bc0a5ba5058ed67c10da3f0c7eeca7981f93f728cb2ca80ffafd9bcc839da"
+      },
+      {
+        "path": "crates/nexus-tracker/src/motion.rs",
+        "sha256": "315c3b6aa50719235fd3e206f3243fda693dbe1e21d8744d47c70205b82f3080"
+      },
+      {
+        "path": "crates/nexus-tracker/src/parking_stillness.rs",
+        "sha256": "8b37c13e73da9f16786d5c6a079c77f06aa9bfdc7bca3a0967753be57d8d29ee"
+      },
+      {
+        "path": "crates/nexus-tracker/src/rate.rs",
+        "sha256": "5fbdfea204a3725a4cf23e46ac1be9902c78325df9f0887e2a74e3f25cac6a7e"
+      },
+      {
+        "path": "crates/nexus-tracker/src/static_object.rs",
+        "sha256": "388538c76922cc545708e3ebeed5c13c16d4e52ef4bf3340f88f5d7adb1cf3b9"
+      },
+      {
+        "path": "crates/nexus-tracker/src/zone_filter.rs",
+        "sha256": "66e78daf4b21b2ac584d97868426d0a8b69a8e004184e6611b7e87e99ea36ebe"
+      },
+      {
+        "path": "crates/nexus-tracker/tests/attributes_alloc.rs",
+        "sha256": "82b1c241a57a1624e2a74dff915c1e7ee754a76411414febb710b10abc99f6ae"
+      },
+      {
+        "path": "crates/nexus-tracker/tests/attributes_golden.rs",
+        "sha256": "4cc1a5d3fd1d658f2059bc149221b5f7fe3ca9e578df73da5814b6bfc548d071"
+      },
+      {
+        "path": "crates/nexus-tracker/tests/tracker_parity.rs",
+        "sha256": "2b301638f9e532d8a3c1fab638cc77d2bbd5e9f443f4754429ddba32cb7978f1"
+      },
+      {
+        "path": "crates/nexus-tts/src/main.rs",
+        "sha256": "df59943208c81a04ec5d9985340541916bc1a22cadffbe6456a6b707d890abf6"
+      },
+      {
+        "path": "crates/nexus-tts/src/resample.rs",
+        "sha256": "86142fa03fd5f11e2752692544c54498397ac87d467d63ae8466862aaf86aece"
+      },
+      {
+        "path": "crates/nexus-tts/tests/smoke.rs",
+        "sha256": "f708f56a1342bf94d36737c82b80f6d24db61134f23c4cbfdd1ca8bf81cb426a"
+      },
+      {
+        "path": "crates/nexus-types/src/lib.rs",
+        "sha256": "7fc96552370fa3c579ac26648de0284a6d9a7099cf6b86f67a4564c2ce18726d"
+      },
+      {
+        "path": "scripts/bootstrap.sh",
+        "sha256": "71dd6f2937e3b5dbd4f0b0aa0b6663d7b4c18d336ab44025b71c94d22701f0f1"
+      },
+      {
+        "path": "scripts/enable-nics.sh",
+        "sha256": "bd5035ee4e5a36c770a33d22b421b5ddc6c32674557f48ccd604d9587b7cb5f7"
+      },
+      {
+        "path": "scripts/install.sh",
+        "sha256": "7b0981cddb7b2b18a3174f99ec64cbf71cb6214ad130dbce060d6c7d86150fcd"
+      },
+      {
+        "path": "scripts/lib/install-common.sh",
+        "sha256": "f8a0d8ff8b8c64bfa5de41a0ccb8a75def4ecad0ee58729ff118c6d623884a93"
+      },
+      {
+        "path": "scripts/perf-bench/bug036-arena-ab.sh",
+        "sha256": "efb24eb42e5395dbd5cd9c78f3cb5229960b03a5551965ea82b642377259ddbe"
+      },
+      {
+        "path": "scripts/perf-bench/bug036-flap.sh",
+        "sha256": "6fa3ec88361e97bfbb2ff779667683d404444a386cc0bf4d423d1b55551bcf77"
+      },
+      {
+        "path": "scripts/perf-bench/bug036-leaks.sh",
+        "sha256": "9a9699482d41ffbd7d33536c9366671df06a73b71f20b8fb4447a8152ef585c5"
+      },
+      {
+        "path": "scripts/perf-bench/bug036-malloc-ab.sh",
+        "sha256": "9532031471d02df8fd6a0f9608975f8b7b2f41463be3865458d66835e1b74fb2"
+      },
+      {
+        "path": "scripts/perf-bench/bug036-verify.sh",
+        "sha256": "256e20e813319e2f1c25f262ca9823d22a88407dfb7619c36086d2ed2fc881eb"
+      },
+      {
+        "path": "scripts/perf-bench/nexus-perf-bench.sh",
+        "sha256": "f253227938a103ad81732a4d58b3613e588f6f17604c9f09b51f27bdb97ceb50"
+      },
+      {
+        "path": "scripts/perf-bench/ramp.py",
+        "sha256": "487a466ef3b8acab762cc57c82fa84f454a4e88c2527a293f9db0cf5f4dbbfd7"
+      },
+      {
+        "path": "scripts/perf-bench/smaps-cat.py",
+        "sha256": "f60fa3bf7f46f15be62071463b5eb229802694508c95df2d84626715510749cf"
+      },
+      {
+        "path": "scripts/run-capped.sh",
+        "sha256": "ea5c470d72bf94ed0297bf6f61273fb53a182bafc1ee4aeec8a716d0eeef1afd"
+      },
+      {
+        "path": "scripts/tests/apply-release-authenticity.test.sh",
+        "sha256": "4c402b222acba38779782046eb2d1c9aa9112c5748b231a0adac9e762f76fdd0"
+      },
+      {
+        "path": "scripts/tests/apply-release-install-state.test.sh",
+        "sha256": "2b2f58d69d150a20f18dc0f317e045b67b90825f585255473ef8f297dea4b39f"
+      },
+      {
+        "path": "scripts/tests/gate-evidence.test.sh",
+        "sha256": "e8e5e199ad9c851a4f1c9a583804fa5f4519b4e5bdc24f20e3dbe931a7380c4d"
+      },
+      {
+        "path": "scripts/tests/install-ort-cuda.test.sh",
+        "sha256": "62a521ca2690cccaa81d37f402e832dd15bd7d101acb4eb4704db47ba2a3ccdd"
+      },
+      {
+        "path": "scripts/tests/install-release-tarball.test.sh",
+        "sha256": "a974249cea5cbba4e60086cd969f9b6444fe2d2c31a973906cdd70704afa1116"
+      },
+      {
+        "path": "scripts/uninstall.sh",
+        "sha256": "6a299caa70b4303be662dc3a37f1941d5fcdb86257a9718712fe684c0811cda2"
+      },
+      {
+        "path": "tools/eval-labeler/labeler.py",
+        "sha256": "f39a892431820c93ce490783c8abc6b1692f3e7376cde1a1092fc8bbf2b2b91a"
+      },
+      {
+        "path": "tools/models/gen_dinov2.py",
+        "sha256": "d13143728ee85809a160a085734f70d9b2d88777ab082abed749304e3180f667"
+      },
+      {
+        "path": "tools/models/gen_dinov2_hailo.py",
+        "sha256": "4aa53df9f1e695a2a4be14e1e95dedf09a17c9784069d59e0b4abc24256010b3"
+      },
+      {
+        "path": "tools/models/gen_hailo_common.py",
+        "sha256": "0a6f8d5f2d299d18887dfbfa20cd452d661b17d7ce0a4615d837cbdc429f4ad8"
+      },
+      {
+        "path": "tools/models/gen_yolo26n.py",
+        "sha256": "86400a7be1afc32bf900fb8ef0ca16fbf34c1f4138bc1b2fa877ed441fa38204"
+      },
+      {
+        "path": "tools/models/gen_yolo26n_hailo.py",
+        "sha256": "04b209746c50b60852437a49d8bcc1fb80ed31c529206257cfed5001cf82b083"
+      },
+      {
+        "path": "tools/models/gen_yolo_world.py",
+        "sha256": "b5f0d934d9996334b06e9e90685cf73745c86a8d8e9fc6c5029d6156efc52f14"
+      },
+      {
+        "path": "tools/models/gen_yolo_world_hailo.py",
+        "sha256": "37df15115a344e37098bf991a66cf986260c5217bd5aa9401404ad17246950a4"
+      },
+      {
+        "path": "tools/models/gen_yoloe.py",
+        "sha256": "8a26860227aa2e4aacce7beb9d4f0ccb759ebf834c8c1dade92bd7e4ea6c64a0"
+      },
+      {
+        "path": "tools/models/gen_yoloe_hailo.py",
+        "sha256": "5bec380892c0eeaef24484b7ba48548dada2277054f97bc0d4bd27073affeaae"
+      },
+      {
+        "path": "tools/models/gen_yoloe_visual.py",
+        "sha256": "5f05edee0a0b6c53294ce31eaca5806d59ec2643514f5512cfc51b9240d4ec03"
+      },
+      {
+        "path": "tools/youtube-rtsp-bridge/bin/yt-rtsp-bridge.sh",
+        "sha256": "26d5af24661264adcb7f7e52f76b778c586a9daea619d309128725d0cd790783"
+      },
+      {
+        "path": "tools/youtube-rtsp-bridge/bin/yt-rtsp-fleet.py",
+        "sha256": "04f22894981c579c8696ee252f7c8e55b6092d241865c9884dbc07c1a48f10a2"
+      },
+      {
+        "path": "ui/e2e/admin-audit.spec.ts",
+        "sha256": "534146b64b34a38b46bfa57011f4036a5d8ff1c48f938d3cf15634dcd35f8b43"
+      },
+      {
+        "path": "ui/e2e/admin-server.spec.ts",
+        "sha256": "eef009cfc8c4cc385efa96adef4f833ec7aca386f664d1dd962bcf689e1d506c"
+      },
+      {
+        "path": "ui/e2e/admin-users.spec.ts",
+        "sha256": "7d014dba552d544549a43d0d8b8d1c73e6802afb012ea553ecbf9aea01a5fda6"
+      },
+      {
+        "path": "ui/e2e/auth.spec.ts",
+        "sha256": "5ac25a949ec754b3bdcea68360afb6ac0783dd784b1efffb8ad64ad31e20011f"
+      },
+      {
+        "path": "ui/e2e/camera-roles.spec.ts",
+        "sha256": "153bec9ec6b6938d9f262284c5d761748a97512d1f23f06460e2ba0fbbff7854"
+      },
+      {
+        "path": "ui/e2e/cameras.spec.ts",
+        "sha256": "223f014403167b2495834a29189faeeef2b0e724783b8ed07914a9aa97803b24"
+      },
+      {
+        "path": "ui/e2e/dashboard.spec.ts",
+        "sha256": "3c57425d2285946dc3da6032a3475bdf356f4921e13921fc3124a63714344619"
+      },
+      {
+        "path": "ui/e2e/delivery-sinks.spec.ts",
+        "sha256": "d901b247553038e6005367d2dd0c4120ed39151892545223725fce41afd33e04"
+      },
+      {
+        "path": "ui/e2e/delivery.spec.ts",
+        "sha256": "29ace30bdbdcc965e090961d773849a801568fcddc63a7df8937a530a71910af"
+      },
+      {
+        "path": "ui/e2e/global-setup.ts",
+        "sha256": "1d4255afce2a40a81c903c5ae78f5cfd5d786cb48cd6dba7b3f42be5ec96c87f"
+      },
+      {
+        "path": "ui/e2e/global-teardown.ts",
+        "sha256": "541ab72a9aaac8978cc05ef27c5c13af4b5f5ef50bbf19d3cffbec69f614f170"
+      },
+      {
+        "path": "ui/e2e/helpers.ts",
+        "sha256": "faf944b60edd04ce9c52a48fbdfd3cda4eab5f28831cac2f2d3dfd876a20c678"
+      },
+      {
+        "path": "ui/e2e/password-step.spec.ts",
+        "sha256": "4018136a0447d065543a1a54fd81c7f8686a06d818e7c6149b922b05254db1ac"
+      },
+      {
+        "path": "ui/e2e/rules.spec.ts",
+        "sha256": "62c133c8006730cbc81a78c3fc7def9724bfb344fb9087381540ea38caf12abf"
+      },
+      {
+        "path": "ui/e2e/setup.spec.ts",
+        "sha256": "726510da8d0c9003b5fed75c033aab43d6f1739ac2d57e7917517593e777aa14"
+      },
+      {
+        "path": "ui/e2e/zone-application.spec.ts",
+        "sha256": "5a73c4772c4dba07865339567886acaeaa72a6b75342f8e0db59d8016155a67a"
+      },
+      {
+        "path": "ui/eslint.config.js",
+        "sha256": "dc00c7db700d03834d04a172ea709593ae5ef1bc750eb55dfc521a60d9e1baa0"
+      },
+      {
+        "path": "ui/playwright.config.ts",
+        "sha256": "45ae662a216d83570ffe28460fdac86404b44ba1a57771b9b438bdbe0f0f147f"
+      },
+      {
+        "path": "ui/postcss.config.js",
+        "sha256": "190c877db466995bf1482f4a16abd06e04a89ede3119341e2a86ff96e1737b27"
+      },
+      {
+        "path": "ui/src/api/admin.ts",
+        "sha256": "46439c43a3f84a309dec50fb92cedb1d0b2e186cd12c21747d5302e9a66921f8"
+      },
+      {
+        "path": "ui/src/api/auth.ts",
+        "sha256": "0a5e44fbe94a2e41ab01e5d98409c61d1fb83400b85d1b46e8c1ec51058c9741"
+      },
+      {
+        "path": "ui/src/api/client.test.ts",
+        "sha256": "64e02944769b28f598a24ccdf8395771e37c1768fbaefc2bf66f4ab1b928b800"
+      },
+      {
+        "path": "ui/src/api/client.ts",
+        "sha256": "1caa78d4730c7f67a445837453d1243c5ce0038083e11a8db5e9d337b1e5a69d"
+      },
+      {
+        "path": "ui/src/api/config.ts",
+        "sha256": "b0d3203813c14a4cb02fa7e8762e39ecedbd595dcebaa74ea06eabf66de575d0"
+      },
+      {
+        "path": "ui/src/api/setup.ts",
+        "sha256": "e9f5a59f094736df79178eaf9610743fd349646b3586e00b72c84889148a9355"
+      },
+      {
+        "path": "ui/src/api/storage.ts",
+        "sha256": "a9f807958619ba7cf5927b8509877c62d85ace12cf8112f5610f91d68606d4fc"
+      },
+      {
+        "path": "ui/src/api/system.ts",
+        "sha256": "05dd91967978c0f58ec8ce985f97c0f360c6fe722806040077c1c6277e0048e3"
+      },
+      {
+        "path": "ui/src/api/types.ts",
+        "sha256": "8efb6d99c4b62b5853cebc59b636e9b4856308bdfe3b1e6b3b9d54c81dc6b662"
+      },
+      {
+        "path": "ui/src/api/types/AlertEvent.ts",
+        "sha256": "d3ca9f8ce59a60c727587154a94c773d5a002705705f89de11c7b28864d139fd"
+      },
+      {
+        "path": "ui/src/api/types/Artifacts.ts",
+        "sha256": "60734d3d75a626d09c99ca6fc2d87193dbe385594ef809b4936fb506126b5937"
+      },
+      {
+        "path": "ui/src/api/types/BBox.ts",
+        "sha256": "28d82fbb4763610cabb1304f22d22565f9553693c704347a51d4154ead6b644c"
+      },
+      {
+        "path": "ui/src/api/types/CodecKind.ts",
+        "sha256": "688357bfe2751bc4d2d730b79b383f60032fbba21e2ad97c921a63df4283e012"
+      },
+      {
+        "path": "ui/src/api/types/CodecSource.ts",
+        "sha256": "e9da2dd9812ba0ed541825aa25f15f26077de25bdfee780b96f7704bb957876c"
+      },
+      {
+        "path": "ui/src/api/types/Detection.ts",
+        "sha256": "d7b4230e5c0cc11fd67ed2695d0fa675afdfd46a00166cf129f7ff5caa28a860"
+      },
+      {
+        "path": "ui/src/api/types/FrameMetadata.ts",
+        "sha256": "73a978164afec7c8e625434af74e4fbe787b2f7a312e2e358f8fc10865e7efeb"
+      },
+      {
+        "path": "ui/src/api/types/FrameMetadataLite.ts",
+        "sha256": "3d82c5eecc1a7c1b9f0ea1d879ebfd743c32523ee2e882706107683b33a8bbb3"
+      },
+      {
+        "path": "ui/src/api/types/HdTransport.ts",
+        "sha256": "a382d2fdbc449e81b7a7d3127a9b4931e86b6c8cb0131b3a560aadea0776d42d"
+      },
+      {
+        "path": "ui/src/api/types/PipelineState.ts",
+        "sha256": "1e8c001314f0a06cfcde42b0735529dca4bc1f7eaf879eeaf1e5abd41f859453"
+      },
+      {
+        "path": "ui/src/api/types/PipelineStatus.ts",
+        "sha256": "2c2c749c7c21fbf071dd735311bdbefef7123af21d4697b9cafd3be37bd35360"
+      },
+      {
+        "path": "ui/src/api/types/PixelFormat.ts",
+        "sha256": "34d98fd5154cde64ac8de0b0f20bb6a3dfe7509915f5f91fe04516f9b1ea95e2"
+      },
+      {
+        "path": "ui/src/api/types/Role.ts",
+        "sha256": "01e4ca7e09c60dbe2e7084f889d5a8755f8e2df7b466fa4ea3ff0a9e122e682f"
+      },
+      {
+        "path": "ui/src/api/types/Severity.ts",
+        "sha256": "1dd1fbaf2944774a1a9bff03e791d9f0704456baeac652da879808ceb80f1c94"
+      },
+      {
+        "path": "ui/src/api/types/StaticAnchor.ts",
+        "sha256": "0842817a024d2cc30b74c0e5e92ab576eb40628eef6aa6ffd2359f3d7e36a09b"
+      },
+      {
+        "path": "ui/src/api/types/StaticAnchorsResponse.ts",
+        "sha256": "8c4fd2c38a44542e5cad287c83f930160b40b39ccebed2630bd51957723bf2b0"
+      },
+      {
+        "path": "ui/src/api/types/TrackLifecycle.ts",
+        "sha256": "41884055743dfd85cce0d35131dd820e245ff0b6dc805c0da3f2a339e104a6da"
+      },
+      {
+        "path": "ui/src/api/types/TrackLite.ts",
+        "sha256": "e8080599a013ce385491a5cb15a3994bdd933e46d491532c004f5883d4c43c3c"
+      },
+      {
+        "path": "ui/src/api/types/TrackedObject.ts",
+        "sha256": "09e647b419c81ad52b4b1edb5bb051647b436885afba103d9b171d3777bd433d"
+      },
+      {
+        "path": "ui/src/components/DecodeVerdictChip.tsx",
+        "sha256": "1e5b116d4f897a91292d611ec5e0d8954e2d3545715e0d21972716434055a245"
+      },
+      {
+        "path": "ui/src/components/RouteErrorBoundary.tsx",
+        "sha256": "2e10849d51ee5630985167b6528684857d63c112d2367e71bc01c3a5b694cc1f"
+      },
+      {
+        "path": "ui/src/components/cameras/camera-editor.tsx",
+        "sha256": "7166529c5d950d6b998e3df5a82b843b705581bf57f9459b0f631e6daa11f2b3"
+      },
+      {
+        "path": "ui/src/components/cameras/discovery-sheet.tsx",
+        "sha256": "b2fa39d93234303cd10d669d65c285c53820bf8f4a7c1cf3e028605deb52137e"
+      },
+      {
+        "path": "ui/src/components/cameras/zones-editor.tsx",
+        "sha256": "b197dc2170c906a5a9056dfd21baec17d4149ef54fc09bb2c5aca9afd8a0ab1f"
+      },
+      {
+        "path": "ui/src/components/cel-editor.tsx",
+        "sha256": "e59e10332469890b7a1a4678a7735cb172543dd714058c6f7619c0bb8e2d9dbc"
+      },
+      {
+        "path": "ui/src/components/clip-player.tsx",
+        "sha256": "d629f18639a33e551d2e4324165589290537bfd1dd5c5538295b2126cdf98f84"
+      },
+      {
+        "path": "ui/src/components/fleet-managed-badge.tsx",
+        "sha256": "d4a2d6ad08bb1d3464dc9c13523812d57086518faa65db154b3964ea53cbe7d5"
+      },
+      {
+        "path": "ui/src/components/layout/AppShell.tsx",
+        "sha256": "92d61449ea6aabfc1c3469370c6c44581f1644ebd9e7addc0f0dc40b70936949"
+      },
+      {
+        "path": "ui/src/components/layout/Sidebar.tsx",
+        "sha256": "ad33b1dfe74ba29a2a59c09a2d9ff507461ede2bd96d06acad11abf5e7b6238a"
+      },
+      {
+        "path": "ui/src/components/layout/TopBar.test.tsx",
+        "sha256": "1787d71280462663f069eeb13eaf87ed15cea49a1da8110e715edef437c9d3e0"
+      },
+      {
+        "path": "ui/src/components/layout/TopBar.tsx",
+        "sha256": "3ec2b45bb479c9a2c3e08c36f1cca3dff7915e10e980afe5ea8a79519020b159"
+      },
+      {
+        "path": "ui/src/components/schedule-grid.tsx",
+        "sha256": "a5ecd0dd7ecbb665cecafaf765ab91489f8784249267b8db0053d11b92ee0d1c"
+      },
+      {
+        "path": "ui/src/components/sinks-card.tsx",
+        "sha256": "361f013a9c5daf4a528105dae8aaaa010bb57c6ae0179117c2a2430071fc6177"
+      },
+      {
+        "path": "ui/src/components/ui/badge.tsx",
+        "sha256": "806c8e58076f7633b4b1dcd13c51c15403acdfb687115b9dd210f8d8a2ec20db"
+      },
+      {
+        "path": "ui/src/components/ui/button.tsx",
+        "sha256": "1c697d5e9a9d603f458eb031afaca87dcf15d1febb6f52a3806fb908ad191207"
+      },
+      {
+        "path": "ui/src/components/ui/card.tsx",
+        "sha256": "9ddf0b1f76c9a9c896ebe1242920e4b805171556f6948f541e1653151f70df45"
+      },
+      {
+        "path": "ui/src/components/ui/input.tsx",
+        "sha256": "70e9c3f0601a7863836082abd8610cc0c605991148a66cff11ac90616e3dca10"
+      },
+      {
+        "path": "ui/src/components/ui/label.tsx",
+        "sha256": "afc54facf2e874a277f21050317d01233413d9c9b7e273a00a8545c96309f5ba"
+      },
+      {
+        "path": "ui/src/components/ui/progress.tsx",
+        "sha256": "b4a07368202d7da1aa2721adb22bafa8986b42f02f1b37b3860668ba3d0fca73"
+      },
+      {
+        "path": "ui/src/components/ui/sheet.tsx",
+        "sha256": "677c931da04d9190380c47232829f29834c3b823d4cf72c97460f9f947cf0f99"
+      },
+      {
+        "path": "ui/src/components/ui/skeleton.tsx",
+        "sha256": "600216b3c1fe628949bf093750e7dd6919d98c247d8423541eadb770593383d4"
+      },
+      {
+        "path": "ui/src/components/ui/sparkline.tsx",
+        "sha256": "7e5f424f58277d5364cebfb200291a44d701ce496f87622f4b77efe718ff0cc1"
+      },
+      {
+        "path": "ui/src/components/ui/textarea.tsx",
+        "sha256": "58b04599a3ebb302ded5bf6da436a76f41b5af4ab4cabb8751b35c5f4075908a"
+      },
+      {
+        "path": "ui/src/hooks/useSSE.ts",
+        "sha256": "e842c168441b03b91057637b18a3537e40961df6f609fb300608c2a2bdcb7b15"
+      },
+      {
+        "path": "ui/src/lib/auth.test.tsx",
+        "sha256": "87923dd82d964af9e3dcf07dffa2ffc843f7fd91738cb03b8b401ce1e1cdbf93"
+      },
+      {
+        "path": "ui/src/lib/auth.tsx",
+        "sha256": "b1ea11e2c8aac6ed2b4ddc7ed83eba1651d2d53f7494b9c15ddad2307e0973be"
+      },
+      {
+        "path": "ui/src/lib/cel-completion.ts",
+        "sha256": "bd4db163ef78e968972b6fb0dacc64ef70cd5d7d63d2db83b85897c5abb9b252"
+      },
+      {
+        "path": "ui/src/lib/cel-schema.ts",
+        "sha256": "07f36f908f3283ca9ec550450bc73905aabe3828c89651998ec95baa3e54648f"
+      },
+      {
+        "path": "ui/src/lib/decodeCapacity.test.ts",
+        "sha256": "085121142cd56eba932223a4cdbc90c5e7f014906f8fc846437f1eda9316ff7b"
+      },
+      {
+        "path": "ui/src/lib/decodeCapacity.ts",
+        "sha256": "7b10a750bba118921d30fc7a7b74b05c88c1009e0bac8e3609947f36a9c38ce9"
+      },
+      {
+        "path": "ui/src/lib/engineHealth.test.ts",
+        "sha256": "b599fdd1cf317df38ef5e2735ef1fbdff3ebaac556d2f6ef11db1c12cf49f69c"
+      },
+      {
+        "path": "ui/src/lib/engineHealth.ts",
+        "sha256": "4facfea93b37cc91b010fb68b7307802b2091995f85d032dd3d8b949c1ba96c4"
+      },
+      {
+        "path": "ui/src/lib/format.ts",
+        "sha256": "d2e3fd5133f63ce348b33ed14bb7e0c4a99995cdacdd0549956a2105584057c8"
+      },
+      {
+        "path": "ui/src/lib/idle.ts",
+        "sha256": "2f8796c9f820382c6e3f0fbb8a597d83677221cd8db085a7053bfcfc15ece734"
+      },
+      {
+        "path": "ui/src/lib/model-sizes.ts",
+        "sha256": "242f1af8920a6fdcbc3b173eb0f4ae99b70504763db4e97aa67064fb8cefc20f"
+      },
+      {
+        "path": "ui/src/lib/password-policy.ts",
+        "sha256": "e37e2f5ac247457f23e2ecb652bad2d95902315e574b06276fc47639262da780"
+      },
+      {
+        "path": "ui/src/lib/supervisor-frame.test.ts",
+        "sha256": "1290cbec9cac6eab1f9e2fdb86c5b21efc84cbbd87ef878b658c2bca5ba827ad"
+      },
+      {
+        "path": "ui/src/lib/supervisor-frame.ts",
+        "sha256": "4413986d5887c7a08c09b924962e228d73bd2d5995ed9ba1922ef4a65b5a0851"
+      },
+      {
+        "path": "ui/src/lib/utils.ts",
+        "sha256": "dce63fcc981b79c15fb7edf8f4a3f277c80461142e3e83c150e61ee4dae3e5bc"
+      },
+      {
+        "path": "ui/src/lib/zone-application.test.ts",
+        "sha256": "33a262c61d14d03e7d6f67d849fcb5747f8e15f16a73254aaee04e3b91738076"
+      },
+      {
+        "path": "ui/src/lib/zone-application.ts",
+        "sha256": "5e1b71384bdf0d3a3aa36fe99c5ea9b7b611589cea1258cad967efbd85c7fc1d"
+      },
+      {
+        "path": "ui/src/lib/zone-geometry.ts",
+        "sha256": "db8531f26ddc8752dc4d3fd413f72dd84f140abbc0a028396c1809b38539ff1b"
+      },
+      {
+        "path": "ui/src/main.tsx",
+        "sha256": "5a7a0d1bfb27578209b1a17ff5ebd545f9c1667b58479a3ea22cdde8a1fe8b48"
+      },
+      {
+        "path": "ui/src/pages/admin-audit.tsx",
+        "sha256": "2d31dd5924968bc47849597fd6090e53824c6d8638ad7e943d103c166552c0e3"
+      },
+      {
+        "path": "ui/src/pages/admin-auth.tsx",
+        "sha256": "62fdca8000665c39b0789bedc6495dfc184ca3b94b48a8e6f757ceed889786e6"
+      },
+      {
+        "path": "ui/src/pages/admin-diagnostics.tsx",
+        "sha256": "c6fefeb4c800e2c8e2088711d7779c1ac41a20e3ae9b910d506384a93c4ed325"
+      },
+      {
+        "path": "ui/src/pages/admin-network.tsx",
+        "sha256": "28d285a903f5178f7e229486fc8b7b87d263edd03299b7e584f957ade7a609dd"
+      },
+      {
+        "path": "ui/src/pages/admin-reid.tsx",
+        "sha256": "67e8ba7f61e5150bbfabdff55378b26911fbb1a14764b58dc85af019b5db6700"
+      },
+      {
+        "path": "ui/src/pages/admin-server.tsx",
+        "sha256": "1fcb6bfa8049a331acf1d8b701b7b7880853c72cabf73a0f17ca2d01946d2a9d"
+      },
+      {
+        "path": "ui/src/pages/admin-users.test.tsx",
+        "sha256": "433f67f9b16b312cfd06ae83ceb46e54a7beb668988cf0eaa3bfbda19a462526"
+      },
+      {
+        "path": "ui/src/pages/admin-users.tsx",
+        "sha256": "cf5cd3746e53195160e736218c5858700529588160d7ebb59b90f53b52f73463"
+      },
+      {
+        "path": "ui/src/pages/backends.tsx",
+        "sha256": "32be4107c0bb3edc168d80f3fb3e32a997b47dbe9ab69f8310aae0929a026ee2"
+      },
+      {
+        "path": "ui/src/pages/cameras.tsx",
+        "sha256": "83f1812e7191f944290157047db72829826a294d16c50067878e63d78497a4d0"
+      },
+      {
+        "path": "ui/src/pages/dashboard.test.tsx",
+        "sha256": "7cd4c293fe8a0c64e5533a808fe162baf420998a5758fe847c8fafb6f26f78e8"
+      },
+      {
+        "path": "ui/src/pages/dashboard.tsx",
+        "sha256": "d3e21029c2ace3079f10d9199c00cb61d6f204398c34d4f2f58dde1f32f1d33b"
+      },
+      {
+        "path": "ui/src/pages/delivery.test.tsx",
+        "sha256": "9a691e9b7f80463949200ce7a4a71cbe02102a132f045a93c173077155b23270"
+      },
+      {
+        "path": "ui/src/pages/delivery.tsx",
+        "sha256": "215bdbe4f8a18ef97de2e9f64b5af45fece846da3e35fe8f0002d241e2cd16fc"
+      },
+      {
+        "path": "ui/src/pages/events.test.tsx",
+        "sha256": "3e5283812f2258d07171a318fcfaa72caecf622ccc3a67cda0b1c01068876997"
+      },
+      {
+        "path": "ui/src/pages/events.tsx",
+        "sha256": "4292c8b91f56261d69cbddd7b286c7f6460970e281a8f48b7a848927e0f3a214"
+      },
+      {
+        "path": "ui/src/pages/login.tsx",
+        "sha256": "0321c78d354fe11eab4e8190f44c5f7c4be8054fc939f41ba3d9c785e4eb3c05"
+      },
+      {
+        "path": "ui/src/pages/placeholder.tsx",
+        "sha256": "b9a2d8f65fe85d12582313c393c806e8bef3fb2a29e7fe415cedc43017d945eb"
+      },
+      {
+        "path": "ui/src/pages/rules.tsx",
+        "sha256": "306862a24a8613343358d2095fa82bc0a65201d3e433660ae993e38d09aa9927"
+      },
+      {
+        "path": "ui/src/pages/setup.tsx",
+        "sha256": "e5fe61e4b6a93e3955d176c32ce71375decf163de49aa9ab2a5556123220be6f"
+      },
+      {
+        "path": "ui/src/pages/storage.tsx",
+        "sha256": "fab82cea4af68b155651eb46193551132cafea4d7c3c64fc851006709e6e4a76"
+      },
+      {
+        "path": "ui/src/pages/system.tsx",
+        "sha256": "f879422bd6787d8b620977bbf38270722630322b477b67453524e3ae06bef5f4"
+      },
+      {
+        "path": "ui/src/pages/timeline.tsx",
+        "sha256": "b4dbcc1f1c053bd8d082c6e9dcd6d40ff38f9eb2aafc690c03310bf2d9cf9a05"
+      },
+      {
+        "path": "ui/src/pages/viewer.tsx",
+        "sha256": "c1cfe9ac262096084ebbb0e2033c2052edd8197dc0787706e2638dfde13f4b90"
+      },
+      {
+        "path": "ui/src/pages/visual-prompts.tsx",
+        "sha256": "0551ac5b1fd0bc10634135731f1dd98954feaab65f789a61d53f37ac06cc754c"
+      },
+      {
+        "path": "ui/src/router.tsx",
+        "sha256": "b005a869fca181b8f42a5bab6f6adad5d6b9c917fbbf3f9fa684a76e805d23ea"
+      },
+      {
+        "path": "ui/src/vite-env.d.ts",
+        "sha256": "65996936fbb042915f7b74a200fcdde7e410f32a669b1ab9597cfaa4b0faddb5"
+      },
+      {
+        "path": "ui/tailwind.config.js",
+        "sha256": "47c2f0bf62a3a44624cf3d39a86ffe65f2dc5543c888077d805288747a5e1919"
+      },
+      {
+        "path": "ui/vite.config.ts",
+        "sha256": "077405350c8a35a23554e8ec35b0d120cd45e0f020d425e1463b8e1356ba1a47"
+      },
+      {
+        "path": "xtask/src/main.rs",
+        "sha256": "4b03a8b431f15a1e65723f2439d60e79a3e87828aadd7ceadfaffa6758d94f71"
+      },
+      {
+        "path": "xtask/src/span_cardinality.rs",
+        "sha256": "2907150ad4021b888b0c0e44c4fe1303a553502f4fdc4ea9dec7aad76d561245"
+      },
+      {
+        "path": "xtask/tests/allocator_tunables.rs",
+        "sha256": "c304226207a5ded279913e9f93a375ce28347bf17e4c5a7567c45d78c1095768"
+      },
+      {
+        "path": "xtask/tests/media_update_hold.rs",
+        "sha256": "3ecdaa430f4f8694fe0b0b39a1b164199ff34ec8a7a8ee374e13a7c8b094aebf"
+      },
+      {
+        "path": "xtask/tests/release_channel_pointer.rs",
+        "sha256": "be9078d8834b27302faa02c0b0f489e70ddbc2f59b274334c7899bc15fdf65b1"
+      },
+      {
+        "path": "xtask/tests/release_tree_ownership.rs",
+        "sha256": "da3798b141a8313a88b69ad5d425914b420fbf90c14cb3a77da4c1907e5cf138"
+      },
+      {
+        "path": "xtask/tests/remote_support_privileges.rs",
+        "sha256": "d44565e4b9e2bb811b5c52eb62050fbd23cd94963e8a6646744a35c47711836f"
+      }
+    ],
+    "schema_version": 1,
+    "sha256": "e4c3d044a576edc35a1858e9f5fe43aeab7e92b5eb94dea9944e637705f6d815"
+  }
+}
