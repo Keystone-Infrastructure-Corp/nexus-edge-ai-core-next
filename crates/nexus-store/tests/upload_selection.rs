@@ -549,6 +549,18 @@ async fn deleting_a_held_clip_is_not_a_loss() {
 }
 
 #[tokio::test]
+async fn deleting_a_camera_counts_only_its_selected_clips_as_lost() {
+    let (store, _dir) = open_store().await;
+    rule_matches(&store).await;
+    let matched = recent(&store, 30).await;
+    recent(&store, 90).await; // held: an hour from the match
+    event(&store, 1, Some(matched), true).await;
+    store.delete_camera(1).await.unwrap();
+    assert_eq!(hour(&store).await.evicted_before_upload_count, 1);
+    assert_eq!(evictions(&store).await, 1);
+}
+
+#[tokio::test]
 async fn deleting_a_matched_undelivered_clip_is_still_a_loss() {
     let (store, _dir) = open_store().await;
     rule_matches(&store).await;

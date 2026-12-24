@@ -894,9 +894,11 @@ impl Store {
         let now_at = now.to_rfc3339_opts(SecondsFormat::Millis, true);
         for source in [RecordingSource::Ordinary, RecordingSource::Alert] {
             let g = source.gates();
+            // SPEC-202 — a held clip the cascade removes is not a loss.
+            let selected = g.selected.map(|s| format!(" AND {s}")).unwrap_or_default();
             let (bytes, count): (i64, i64) = sqlx::query_as(&format!(
                 "SELECT COALESCE(SUM(CASE WHEN size_bytes > 0 THEN size_bytes END), 0), COUNT(*)
-                   FROM {} WHERE camera_id = ?1 AND {} AND {}",
+                   FROM {} WHERE camera_id = ?1 AND {} AND {}{selected}",
                 g.table, g.queue, g.after_floor
             ))
             .bind(camera_id)
@@ -926,7 +928,7 @@ impl Store {
             sqlx::query(&format!(
                 "INSERT INTO {evictions} (clip_id, camera_id, size_bytes, evicted_at)
                  SELECT id, camera_id, size_bytes, ?3 FROM {}
-                  WHERE camera_id = ?1 AND {} AND {}{earlier}",
+                  WHERE camera_id = ?1 AND {} AND {}{selected}{earlier}",
                 g.table, g.queue, g.after_floor
             ))
             .bind(camera_id)
