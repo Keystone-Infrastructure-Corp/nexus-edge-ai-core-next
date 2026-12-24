@@ -462,7 +462,8 @@ async fn install_cloud_blob_backend(
                     .write_cold_replica(
                         Some("cloud"),
                         cur.throttle_bps,
-                        cur.upload_selection,
+                        // Leave the selection: writing back `cur`'s could undo a concurrent switch.
+                        None,
                         chrono::Utc::now(),
                     )
                     .await

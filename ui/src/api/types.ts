@@ -964,7 +964,14 @@ export interface ColdStatus {
   cold_only_count: number;
   lifetime_uploaded_bytes: number;
   health: ColdHealthOut;
+  upload_selection: UploadSelection;
+  upload_all_since: string | null;
+  held_count: number;
+  held_bytes: number;
 }
+
+/** SPEC-204: `rule_matches` holds clips without a rule match on the core. */
+export type UploadSelection = "all" | "rule_matches";
 
 export type BackendKind = "lan" | "gdrive" | "onedrive";
 
@@ -1003,11 +1010,13 @@ export interface PutBackendReq {
 export interface PutColdReq {
   handle: string | null;
   throttle_bps?: number;
+  upload_selection?: UploadSelection;
 }
 
 export interface ColdReplicaState {
   handle: string | null;
   throttle_bps: number;
+  upload_selection: UploadSelection;
 }
 
 export interface UsbPreferredReq {

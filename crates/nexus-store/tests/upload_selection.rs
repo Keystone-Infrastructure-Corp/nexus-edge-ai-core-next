@@ -197,6 +197,26 @@ async fn switching_off_stamps_a_new_floor_each_time() {
     assert_eq!(floor().await, Some(at(12, 0, 0)), "all -> all leaves it");
 }
 
+/// SPEC-204 — a writer that read the row before a concurrent switch
+/// (throttle-only PUT, enrollment auto-bind) passes no selection, so its
+/// write cannot put the old value back.
+#[tokio::test]
+async fn a_write_without_a_selection_keeps_a_concurrent_switch() {
+    let (store, _dir) = open_store().await;
+    let stale = store.read_cold_replica().await.unwrap();
+    set_mode(&store, UploadSelection::RuleMatches, at(9, 0, 0)).await;
+
+    store
+        .write_cold_replica(None, stale.throttle_bps + 1, None, at(10, 0, 0))
+        .await
+        .unwrap();
+
+    let row = store.read_cold_replica().await.unwrap();
+    assert_eq!(row.upload_selection, UploadSelection::RuleMatches);
+    assert_eq!(row.throttle_bps, stale.throttle_bps + 1);
+    assert_eq!(row.upload_all_since, None, "no switch-off, no floor");
+}
+
 #[test]
 fn upload_selection_round_trips_its_stored_text() {
     for mode in [UploadSelection::All, UploadSelection::RuleMatches] {
