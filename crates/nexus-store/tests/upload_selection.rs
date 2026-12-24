@@ -264,11 +264,9 @@ async fn a_neighbour_more_than_30_seconds_away_stays_held() {
 async fn a_neighbour_overlapping_by_up_to_10_seconds_is_selected() {
     let (store, _dir) = open_store().await;
     rule_matches(&store).await;
-    // B overlaps A's end by 9 s; D overlaps C's end by 11 s. An exact 10 s
-    // overlap is not asserted: the gate's julianday difference reads it as
-    // -10.0000262 s, outside `BETWEEN -10 AND 30`.
+    // B overlaps A's end by exactly 10 s; D overlaps C's end by 11 s.
     let a = clip(&store, 1, at(10, 0, 0), Some(at(10, 5, 0))).await;
-    let b = clip(&store, 1, at(10, 4, 51), Some(at(10, 6, 0))).await;
+    let b = clip(&store, 1, at(10, 4, 50), Some(at(10, 6, 0))).await;
     let c = clip(&store, 1, at(11, 0, 0), Some(at(11, 5, 0))).await;
     let d = clip(&store, 1, at(11, 4, 49), Some(at(11, 6, 0))).await;
     event(&store, 1, Some(b), true).await;
