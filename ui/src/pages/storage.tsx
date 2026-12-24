@@ -276,6 +276,32 @@ function ColdReplicaCard({ data }: { data: StorageResponse }) {
       setError(e instanceof Error ? e.message : String(e)),
   });
 
+  // The cloud row is in `backends` from the store, so this holds with the tunnel down.
+  const cloudActive = data.backends.some(
+    (b) => b.handle === cold?.handle && b.kind === "azure_blob",
+  );
+  const metered = cold?.upload_selection === "rule_matches";
+  const meteredHelp = !cloudActive
+    ? "Available when the cloud is the active backend"
+    : metered
+      ? "Only clips with a rule match, and the clip before and after each, upload. Other clips stay on this core and can be fetched on request."
+      : null;
+  const meteredMutation = useMutation({
+    // `handle` is required: a body without it disables cold replication.
+    mutationFn: (on: boolean) =>
+      putColdReplica({
+        handle: cold?.handle ?? null,
+        throttle_bps: cold?.throttle_bps,
+        upload_selection: on ? "rule_matches" : "all",
+      }),
+    onSuccess: () => {
+      setError(null);
+      qc.invalidateQueries({ queryKey: ["storage", "view"] });
+    },
+    onError: (e: unknown) =>
+      setError(e instanceof Error ? e.message : String(e)),
+  });
+
   const throttleMutation = useMutation({
     mutationFn: (bps: number) =>
       putColdReplica({ handle: cold?.handle ?? null, throttle_bps: bps }),
@@ -376,6 +402,35 @@ function ColdReplicaCard({ data }: { data: StorageResponse }) {
               {cold ? fmtBytes(cold.throttle_bps) + "/s" : "—"}
             </p>
           </div>
+        </div>
+
+        <div>
+          <label className="inline-flex items-center gap-2">
+            <input
+              type="checkbox"
+              role="switch"
+              checked={metered}
+              onChange={(e) => meteredMutation.mutate(e.target.checked)}
+              disabled={!cloudActive || !isAdmin || meteredMutation.isPending}
+              aria-busy={meteredMutation.isPending}
+              aria-describedby={meteredHelp ? "cold-metered-help" : undefined}
+              className="h-4 w-4 rounded border-border disabled:cursor-not-allowed disabled:opacity-50"
+            />
+            <span className="text-sm font-medium">Metered connection</span>
+            {meteredMutation.isPending ? (
+              <span className="text-xs text-muted-foreground" aria-hidden>
+                Saving…
+              </span>
+            ) : null}
+          </label>
+          {meteredHelp ? (
+            <p
+              id="cold-metered-help"
+              className="ml-6 text-xs text-muted-foreground"
+            >
+              {meteredHelp}
+            </p>
+          ) : null}
         </div>
 
         {cold ? (

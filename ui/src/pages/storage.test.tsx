@@ -1,0 +1,159 @@
+// @vitest-environment jsdom
+//
+// SPEC-204: the Metered connection switch on the cold replica card.
+
+import "@testing-library/jest-dom/vitest";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { StorageResponse } from "@/api/types";
+import { AuthProvider } from "@/lib/auth";
+import { StoragePage } from "@/pages/storage";
+
+const NOW = "2026-12-24T00:00:00Z";
+const backend = (handle: string, kind: string) => ({
+  handle,
+  kind,
+  config: {},
+  created_at: NOW,
+  updated_at: NOW,
+});
+
+/** The cloud row comes from the store, so it is listed with the tunnel down. */
+function storage(handle: string, selection: "all" | "rule_matches"): StorageResponse {
+  return {
+    hot: {
+      recorder_kind: "stub",
+      panic: false,
+      clips_dir: "/var/clips",
+      fs_total_bytes: 100,
+      fs_used_bytes: 10,
+      fs_free_bytes: 90,
+      free_pct: 90,
+      watermark_state: "ok",
+      watermark_low_pct: 5,
+      watermark_panic_pct: 2,
+      per_camera: [],
+    },
+    cold: {
+      handle,
+      kind: "unknown",
+      throttle_bps: 2048,
+      updated_at: NOW,
+      pending_count: 0,
+      replicated_count: 0,
+      cold_only_count: 0,
+      lifetime_uploaded_bytes: 0,
+      health: { status: "not_registered" },
+      upload_selection: selection,
+      upload_all_since: null,
+      held_count: 0,
+      held_bytes: 0,
+    },
+    backends: [backend("cloud", "azure_blob"), backend("vault", "lan")],
+    cold_only_count: 0,
+    usb: { attached: [], preferred_label: null, preferred_active: false },
+  } as StorageResponse;
+}
+
+let puts: unknown[] = [];
+
+function stub(view: StorageResponse) {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input), "http://engine").pathname;
+      const json = (body: unknown) =>
+        new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      if (path === "/api/v1/storage") return Promise.resolve(json(view));
+      if (path === "/api/v1/admin/storage/cold" && init?.method === "PUT") {
+        const body = JSON.parse(String(init.body));
+        puts.push(body);
+        return Promise.resolve(json(body));
+      }
+      return Promise.resolve(new Response(JSON.stringify({ error: "nf" }), { status: 404 }));
+    }),
+  );
+}
+
+function renderPage() {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={client}>
+      <AuthProvider>
+        <StoragePage />
+      </AuthProvider>
+    </QueryClientProvider>,
+  );
+}
+
+beforeEach(() => {
+  puts = [];
+  // A Map, as in auth.test.tsx: Node 26 shadows jsdom's localStorage.
+  const saved = new Map<string, string>();
+  vi.stubGlobal("localStorage", {
+    getItem: (k: string) => saved.get(k) ?? null,
+    setItem: (k: string, v: string) => saved.set(k, v),
+    removeItem: (k: string) => saved.delete(k),
+  });
+  const far = Date.now() + 3_600_000;
+  localStorage.setItem(
+    "nexus_session",
+    JSON.stringify({
+      access_token: "a",
+      refresh_token: "r",
+      access_expires_at: far,
+      refresh_expires_at: far,
+      user: { id: "1", username: "admin", role: "admin", force_password_reset: false },
+    }),
+  );
+});
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+describe("Metered connection switch", () => {
+  it("turns on with the current handle and throttle", async () => {
+    stub(storage("cloud", "all"));
+    renderPage();
+    const sw = await screen.findByRole("switch", { name: "Metered connection" });
+    expect(sw).not.toBeChecked();
+    expect(sw).toBeEnabled();
+
+    fireEvent.click(sw);
+    await waitFor(() => expect(puts).toHaveLength(1));
+    expect(puts[0]).toEqual({
+      handle: "cloud",
+      throttle_bps: 2048,
+      upload_selection: "rule_matches",
+    });
+  });
+
+  it("turns off with all and explains what is held while on", async () => {
+    stub(storage("cloud", "rule_matches"));
+    renderPage();
+    const sw = await screen.findByRole("switch", { name: "Metered connection" });
+    expect(sw).toBeChecked();
+    expect(sw).toHaveAccessibleDescription(
+      "Only clips with a rule match, and the clip before and after each, upload. Other clips stay on this core and can be fetched on request.",
+    );
+
+    fireEvent.click(sw);
+    await waitFor(() => expect(puts).toHaveLength(1));
+    expect(puts[0]).toEqual({ handle: "cloud", throttle_bps: 2048, upload_selection: "all" });
+  });
+
+  it("is disabled for any backend other than the cloud one", async () => {
+    stub(storage("vault", "all"));
+    renderPage();
+    const sw = await screen.findByRole("switch", { name: "Metered connection" });
+    expect(sw).toBeDisabled();
+    expect(sw).toHaveAccessibleDescription("Available when the cloud is the active backend");
+  });
+});

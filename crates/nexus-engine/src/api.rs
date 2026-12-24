@@ -4262,6 +4262,13 @@ struct ColdStatus {
     /// has fresh truth rather than a cached value; kept fast (no
     /// I/O beyond the backend's own `health()`).
     health: ColdHealthOut,
+    /// SPEC-204 — which closed motion clips the replicator uploads.
+    upload_selection: nexus_store::UploadSelection,
+    /// Last `rule_matches -> all` switch; held clips older than it stay.
+    upload_all_since: Option<chrono::DateTime<chrono::Utc>>,
+    /// Clips the selection holds on this core (local media only).
+    held_count: i64,
+    held_bytes: i64,
 }
 
 #[derive(serde::Serialize)]
@@ -4367,6 +4374,10 @@ async fn get_storage(State(s): State<ApiState>) -> Result<Json<StorageResponse>,
                 cold_only_count: stats.cold_only_count,
                 lifetime_uploaded_bytes: stats.lifetime_uploaded_bytes,
                 health,
+                upload_selection: policy.upload_selection,
+                upload_all_since: policy.upload_all_since,
+                held_count: stats.held_count,
+                held_bytes: stats.held_bytes,
             })
         }
     };
@@ -4446,6 +4457,10 @@ struct PutColdReq {
     /// disables throttling. Defaults to the current value if
     /// omitted.
     throttle_bps: Option<i64>,
+    /// SPEC-204 — `"all"` or `"rule_matches"`; omitted keeps the stored
+    /// value. `rule_matches` needs the cloud backend; a request that
+    /// leaves any other backend (or none) stores `all`.
+    upload_selection: Option<String>,
 }
 
 async fn put_storage_cold(
@@ -4455,32 +4470,68 @@ async fn put_storage_cold(
     crate::auth::require_role::AdminContext(session): crate::auth::require_role::AdminContext,
     Json(req): Json<PutColdReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    // Default throttle: keep whatever's already set so the caller
-    // can switch handles without re-specifying bandwidth.
-    let current = s.store.read_cold_replica().await?;
-    let throttle = req.throttle_bps.unwrap_or(current.throttle_bps);
-    let after_json = serde_json::json!({
-        "handle": req.handle,
-        "throttle_bps": throttle,
-    });
-    let after_str = serde_json::to_string(&after_json).ok();
-    let before_str = serde_json::to_string(&serde_json::json!({
-        "handle": current.backend_handle,
-        "throttle_bps": current.throttle_bps,
-    }))
-    .ok();
+    use nexus_store::UploadSelection;
+    let bad = |m: String| ApiError(StatusCode::BAD_REQUEST, m);
+    let requested = req
+        .upload_selection
+        .as_deref()
+        .map(str::parse::<UploadSelection>)
+        .transpose()
+        .map_err(|e| bad(e.to_string()))?;
+    // `azure_blob` rows come only from the cloud tunnel, so this kind
+    // cannot change before the write below.
+    let cloud = match req.handle.as_deref() {
+        Some(h) => s
+            .store
+            .list_storage_backends()
+            .await?
+            .iter()
+            .any(|b| b.handle == h && b.kind == crate::cold_replicator::CLOUD_KIND),
+        None => false,
+    };
+    let selection = match (cloud, requested) {
+        (true, requested) => requested,
+        (false, Some(UploadSelection::RuleMatches)) => {
+            return Err(bad(
+                "upload_selection rule_matches needs the cloud backend".into()
+            ))
+        }
+        (false, _) => Some(UploadSelection::All),
+    };
+    let mut before_str = None;
     // M6 Phase 4 Step 4.1 (tx-merge) — the cold-replica UPDATE
     // and its audit row commit together. Mapping FK errors to
     // 400 has to happen inside the async block so the error
-    // surfaces from the same `?` chain.
-    let tx_res: Result<(), ApiError> = async {
+    // surfaces from the same `?` chain. SPEC-204 — `begin_tx` takes
+    // the write lock first, so the row read here is the row replaced.
+    let tx_res: Result<serde_json::Value, ApiError> = async {
         let mut tx = s.store.begin_tx().await.map_err(ApiError::from)?;
+        let current = s
+            .store
+            .read_cold_replica_tx(&mut tx)
+            .await
+            .map_err(ApiError::from)?;
+        // Default throttle: keep whatever's already set so the caller
+        // can switch handles without re-specifying bandwidth.
+        let throttle = req.throttle_bps.unwrap_or(current.throttle_bps);
+        let after_json = serde_json::json!({
+            "handle": req.handle,
+            "throttle_bps": throttle,
+            "upload_selection": selection.unwrap_or(current.upload_selection),
+        });
+        let after_str = serde_json::to_string(&after_json).ok();
+        before_str = serde_json::to_string(&serde_json::json!({
+            "handle": current.backend_handle,
+            "throttle_bps": current.throttle_bps,
+            "upload_selection": current.upload_selection,
+        }))
+        .ok();
         s.store
             .write_cold_replica_tx(
                 &mut tx,
                 req.handle.as_deref(),
                 throttle,
-                current.upload_selection,
+                selection,
                 chrono::Utc::now(),
             )
             .await
@@ -4510,25 +4561,28 @@ async fn put_storage_cold(
         nexus_store::Store::commit_tx(tx)
             .await
             .map_err(ApiError::from)?;
-        Ok(())
+        Ok(after_json)
     }
     .await;
-    if let Err(e) = tx_res {
-        crate::auth::admin_audit::audit_admin_action(
-            &s.store,
-            Some(&session),
-            &headers,
-            peer.ip(),
-            "storage.cold.put",
-            "admin/storage/cold",
-            Some("singleton"),
-            nexus_store::audit::AuditOutcome::Failure,
-            before_str.as_deref(),
-            None,
-        )
-        .await;
-        return Err(e);
-    }
+    let after_json = match tx_res {
+        Ok(v) => v,
+        Err(e) => {
+            crate::auth::admin_audit::audit_admin_action(
+                &s.store,
+                Some(&session),
+                &headers,
+                peer.ip(),
+                "storage.cold.put",
+                "admin/storage/cold",
+                Some("singleton"),
+                nexus_store::audit::AuditOutcome::Failure,
+                before_str.as_deref(),
+                None,
+            )
+            .await;
+            return Err(e);
+        }
+    };
     let _ = s
         .bus
         .publish(
@@ -18268,5 +18322,164 @@ mod tests {
         let body = get_storage_json(app).await;
         assert!(body["recording_delivery"].is_null(), "{body}");
         assert!(body["hot"].is_object(), "the rest still answers: {body}");
+    }
+
+    // SPEC-204 — the upload selection through the local cold-storage API.
+
+    const COLD_SECRET: &[u8] = b"cold-upload-selection-secret";
+
+    /// A router with the tunnel-installed cloud backend row and a LAN one,
+    /// neither in the runtime registry: the tunnel is down.
+    async fn cold_selection_app() -> (axum::Router, Arc<Store>, tempfile::TempDir) {
+        let (app, store, dir) = build_test_router(Some(COLD_SECRET)).await;
+        store
+            .upsert_storage_backend("cloud", "azure_blob", r#"{"gateway_url":"https://gw"}"#)
+            .await
+            .unwrap();
+        store
+            .upsert_storage_backend("vault", "lan", r#"{"root":"/tmp/vault"}"#)
+            .await
+            .unwrap();
+        (app, store, dir)
+    }
+
+    async fn cold_call(
+        app: &axum::Router,
+        method: Method,
+        uri: &str,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let token = sign_role_jwt(COLD_SECRET, "admin");
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(loopback_peer()));
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = to_bytes(res.into_body(), 256 * 1024).await.unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    async fn put_cold(app: &axum::Router, body: serde_json::Value) -> StatusCode {
+        cold_call(app, Method::PUT, "/api/v1/admin/storage/cold", Some(body))
+            .await
+            .0
+    }
+
+    async fn metered(app: &axum::Router) {
+        let body = serde_json::json!({
+            "handle": "cloud", "throttle_bps": 0, "upload_selection": "rule_matches"
+        });
+        assert_eq!(put_cold(app, body).await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn put_cold_stores_rule_matches_for_the_cloud_backend() {
+        let (app, store, _dir) = cold_selection_app().await;
+        metered(&app).await;
+
+        let (status, body) = cold_call(&app, Method::GET, "/api/v1/storage", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let cold = &body["cold"];
+        assert_eq!(cold["upload_selection"], "rule_matches", "{body}");
+        assert!(cold["upload_all_since"].is_null(), "{body}");
+        assert_eq!(cold["held_count"], 0, "{body}");
+        assert_eq!(cold["held_bytes"], 0, "{body}");
+        assert_eq!(
+            store.read_cold_replica().await.unwrap().upload_selection,
+            nexus_store::UploadSelection::RuleMatches
+        );
+    }
+
+    #[tokio::test]
+    async fn put_cold_rejects_rule_matches_for_a_lan_backend() {
+        let (app, store, _dir) = cold_selection_app().await;
+        let before = store.read_cold_replica().await.unwrap();
+
+        for body in [
+            serde_json::json!({ "handle": "vault", "upload_selection": "rule_matches" }),
+            serde_json::json!({ "handle": null, "upload_selection": "rule_matches" }),
+            serde_json::json!({ "handle": "cloud", "upload_selection": "sometimes" }),
+        ] {
+            assert_eq!(
+                put_cold(&app, body.clone()).await,
+                StatusCode::BAD_REQUEST,
+                "{body}"
+            );
+        }
+
+        let after = store.read_cold_replica().await.unwrap();
+        assert_eq!(
+            after.backend_handle, before.backend_handle,
+            "nothing changed"
+        );
+        assert_eq!(after.upload_selection, nexus_store::UploadSelection::All);
+        assert_eq!(after.updated_at, before.updated_at, "nothing written");
+    }
+
+    #[tokio::test]
+    async fn put_cold_with_a_null_handle_stores_all() {
+        let (app, store, _dir) = cold_selection_app().await;
+        metered(&app).await;
+
+        let body = serde_json::json!({ "handle": null });
+        assert_eq!(put_cold(&app, body).await, StatusCode::OK);
+        let row = store.read_cold_replica().await.unwrap();
+        assert_eq!(row.upload_selection, nexus_store::UploadSelection::All);
+        let floor = row
+            .upload_all_since
+            .expect("rule_matches -> all stamps the floor");
+
+        let body = serde_json::json!({ "handle": "vault" });
+        assert_eq!(put_cold(&app, body).await, StatusCode::OK);
+        let row = store.read_cold_replica().await.unwrap();
+        assert_eq!(row.backend_handle.as_deref(), Some("vault"));
+        assert_eq!(row.upload_selection, nexus_store::UploadSelection::All);
+        assert_eq!(
+            row.upload_all_since,
+            Some(floor),
+            "all -> all leaves the stamp"
+        );
+    }
+
+    #[tokio::test]
+    async fn put_cold_without_upload_selection_keeps_it() {
+        let (app, store, _dir) = cold_selection_app().await;
+        metered(&app).await;
+
+        let body = serde_json::json!({ "handle": "cloud", "throttle_bps": 4096 });
+        assert_eq!(put_cold(&app, body).await, StatusCode::OK);
+        let row = store.read_cold_replica().await.unwrap();
+        assert_eq!(row.throttle_bps, 4096);
+        assert_eq!(
+            row.upload_selection,
+            nexus_store::UploadSelection::RuleMatches
+        );
+    }
+
+    #[tokio::test]
+    async fn put_cold_audits_the_selection_change() {
+        let (app, store, _dir) = cold_selection_app().await;
+        metered(&app).await;
+
+        let rows = store
+            .list_audit_for_resource("admin/storage/cold", "singleton", 1)
+            .await
+            .unwrap();
+        let json = |s: &Option<String>| -> serde_json::Value {
+            serde_json::from_str(s.as_deref().expect("audit json")).unwrap()
+        };
+        assert_eq!(json(&rows[0].before_json)["upload_selection"], "all");
+        assert_eq!(
+            json(&rows[0].after_json)["upload_selection"],
+            "rule_matches"
+        );
     }
 }

@@ -1886,26 +1886,16 @@ impl Store {
     /// pre-seeds this with `id=1, backend_handle=NULL` so the helper
     /// never returns `NotFound` on an open store.
     pub async fn read_cold_replica(&self) -> Result<ColdReplicaRow, StoreError> {
-        let row = sqlx::query(
-            "SELECT backend_handle, throttle_bps, updated_at, upload_selection, upload_all_since
-               FROM storage_cold_replica WHERE id = 1",
-        )
-        .fetch_optional(&self.pool)
-        .await?;
-        let row = row.ok_or_else(|| {
-            StoreError::NotFound("storage_cold_replica singleton row missing".into())
-        })?;
-        let updated_at = parse_ts(row.get::<String, _>(2).as_str())?;
-        Ok(ColdReplicaRow {
-            backend_handle: row.try_get::<Option<String>, _>(0)?,
-            throttle_bps: row.get::<i64, _>(1),
-            updated_at,
-            upload_selection: row.get::<String, _>(3).parse()?,
-            upload_all_since: row
-                .get::<Option<String>, _>(4)
-                .map(|s| parse_ts(&s))
-                .transpose()?,
-        })
+        read_cold_replica_on(&self.pool).await
+    }
+
+    /// SPEC-204 — [`Store::read_cold_replica`] inside a [`Store::begin_tx`]
+    /// transaction, so the read and the write that follows are one step.
+    pub async fn read_cold_replica_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    ) -> Result<ColdReplicaRow, StoreError> {
+        read_cold_replica_on(&mut **tx).await
     }
 
     /// Update the active cold backend (or set to `None` to disable
@@ -1915,12 +1905,14 @@ impl Store {
     /// constraint message surfaces here for the API layer to map.
     ///
     /// SPEC-202 — `upload_selection` going `rule_matches -> all` stamps
-    /// `upload_all_since = now`; any other change leaves it.
+    /// `upload_all_since = now`; any other change leaves it. SPEC-204 —
+    /// `None` leaves the stored selection untouched in the same statement,
+    /// so a caller that does not change it cannot undo a concurrent switch.
     pub async fn write_cold_replica(
         &self,
         backend_handle: Option<&str>,
         throttle_bps: i64,
-        upload_selection: UploadSelection,
+        upload_selection: impl Into<Option<UploadSelection>>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await?;
@@ -1937,7 +1929,7 @@ impl Store {
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         backend_handle: Option<&str>,
         throttle_bps: i64,
-        upload_selection: UploadSelection,
+        upload_selection: impl Into<Option<UploadSelection>>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         // `upload_all_since` is written as `started_at` is: the gate compares them as text.
@@ -1948,13 +1940,13 @@ impl Store {
                     upload_all_since = CASE
                         WHEN upload_selection = 'rule_matches' AND ?4 = 'all' THEN ?3
                         ELSE upload_all_since END,
-                    upload_selection = ?4
+                    upload_selection = COALESCE(?4, upload_selection)
               WHERE id = 1",
         )
         .bind(backend_handle)
         .bind(throttle_bps)
         .bind(now.to_rfc3339())
-        .bind(upload_selection.as_str())
+        .bind(upload_selection.into().map(UploadSelection::as_str))
         .execute(&mut **tx)
         .await?;
         if res.rows_affected() == 0 {
@@ -2311,6 +2303,30 @@ pub(crate) fn parse_ts(s: &str) -> Result<DateTime<Utc>, StoreError> {
     Err(StoreError::NotFound(format!(
         "bad timestamp '{s}': not RFC3339 nor SQLite default"
     )))
+}
+
+async fn read_cold_replica_on<'e>(
+    executor: impl sqlx::SqliteExecutor<'e>,
+) -> Result<ColdReplicaRow, StoreError> {
+    let row = sqlx::query(
+        "SELECT backend_handle, throttle_bps, updated_at, upload_selection, upload_all_since
+           FROM storage_cold_replica WHERE id = 1",
+    )
+    .fetch_optional(executor)
+    .await?;
+    let row = row
+        .ok_or_else(|| StoreError::NotFound("storage_cold_replica singleton row missing".into()))?;
+    let updated_at = parse_ts(row.get::<String, _>(2).as_str())?;
+    Ok(ColdReplicaRow {
+        backend_handle: row.try_get::<Option<String>, _>(0)?,
+        throttle_bps: row.get::<i64, _>(1),
+        updated_at,
+        upload_selection: row.get::<String, _>(3).parse()?,
+        upload_all_since: row
+            .get::<Option<String>, _>(4)
+            .map(|s| parse_ts(&s))
+            .transpose()?,
+    })
 }
 
 fn storage_backend_row_from_row(
