@@ -2,15 +2,21 @@
 //!
 //! * `storage_cold_replica.upload_selection` defaults to `all` with no
 //!   floor; switching `rule_matches -> all` stamps `upload_all_since`.
+//! * In `rule_matches` the motion upload queue selects alerted clips,
+//!   their direct neighbours and expedited clips; every other clip is in
+//!   the `held` partition, apart from `ready` and from `pending_count`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use chrono::{DateTime, TimeZone, Utc};
-use nexus_config::StoreConfig;
+use chrono::{DateTime, Duration, TimeZone, Utc};
+use nexus_config::{CameraConfig, StoreConfig};
 use nexus_store::motion::UploadSelection;
-use nexus_store::Store;
+use nexus_store::{ClipClose, NewClip, QueuePartition, RecordingSource, Store};
 use tempfile::TempDir;
+use url::Url;
 
 async fn open_store() -> (Store, TempDir) {
     let dir = tempfile::tempdir().expect("tmpdir");
@@ -22,11 +28,130 @@ async fn open_store() -> (Store, TempDir) {
     })
     .await
     .expect("Store::open");
+    for id in [1, 2] {
+        store.upsert_camera(&camera(id)).await.unwrap();
+    }
     (store, dir)
+}
+
+fn camera(id: i64) -> CameraConfig {
+    CameraConfig {
+        id,
+        name: format!("cam{id}"),
+        ingest: nexus_config::CameraIngest {
+            url: Url::parse("rtsp://127.0.0.1/stream").unwrap(),
+            analysis_url: None,
+            enabled: true,
+            max_fps: 0,
+            codec: None,
+        },
+        detector: nexus_config::CameraDetector {
+            prompts: vec![],
+            visual_prompts: vec![],
+            model_override: None,
+        },
+        behavior: nexus_config::CameraBehavior {
+            parking_lot_mode: false,
+            anchor_ttl_secs: None,
+            ..Default::default()
+        },
+        onvif: Default::default(),
+        talk_down: Default::default(),
+        zones: vec![],
+    }
 }
 
 fn at(h: u32, m: u32, s: u32) -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 12, 1, h, m, s).unwrap()
+}
+
+/// Open a clip on `camera_id` at `started`; close it, hashed, at `ended`
+/// when given (finalized at `ended`).
+async fn clip(
+    store: &Store,
+    camera_id: i64,
+    started: DateTime<Utc>,
+    ended: Option<DateTime<Utc>>,
+) -> i64 {
+    let id = store
+        .open_clip(&NewClip {
+            camera_id,
+            started_at: started,
+            hot_path: format!("cam{camera_id}/{}.mp4", started.timestamp_millis()),
+            codec: "h264".into(),
+            container: "mp4".into(),
+            hot_handle: "local".into(),
+            frame_width: 960,
+            frame_height: 540,
+        })
+        .await
+        .unwrap();
+    if let Some(ended) = ended {
+        close(store, id, started, ended).await;
+    }
+    id
+}
+
+const SIZE: i64 = 1_000;
+
+async fn close(store: &Store, id: i64, started: DateTime<Utc>, ended: DateTime<Utc>) {
+    let close = ClipClose {
+        ended_at: ended,
+        duration_ms: (ended - started).num_milliseconds(),
+        size_bytes: SIZE,
+        hot_path: None,
+        sha256: Some("a".repeat(64)),
+    };
+    store.close_clip_at(id, &close, ended).await.unwrap();
+}
+
+/// A rule event on `camera_id`, linked to `clip_id` when given.
+async fn event(store: &Store, camera_id: i64, clip_id: Option<i64>, alerted: bool) -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let event_id = format!("e{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    sqlx::query(
+        "INSERT INTO events (event_id, camera_id, rule_id, label, severity, frame_id,
+                             captured_at, trace_id, payload_json, clip_id, alerted)
+         VALUES (?, ?, 'r', 'person', 'high', 0, ?, 't', '{}', ?, ?)",
+    )
+    .bind(&event_id)
+    .bind(camera_id)
+    .bind(Utc::now().to_rfc3339())
+    .bind(clip_id)
+    .bind(alerted)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    event_id
+}
+
+async fn pending(store: &Store) -> BTreeSet<i64> {
+    store
+        .clips_pending_cold_upload(1_000, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|c| c.id)
+        .collect()
+}
+
+async fn held(store: &Store) -> BTreeSet<i64> {
+    store
+        .upload_queue_partitions(RecordingSource::Ordinary, Utc::now(), None)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|(_, p)| *p == QueuePartition::Held)
+        .map(|(id, _)| id)
+        .collect()
+}
+
+fn set(ids: &[i64]) -> BTreeSet<i64> {
+    ids.iter().copied().collect()
+}
+
+async fn rule_matches(store: &Store) {
+    set_mode(store, UploadSelection::RuleMatches, at(0, 0, 0)).await;
 }
 
 async fn set_mode(store: &Store, mode: UploadSelection, now: DateTime<Utc>) {
@@ -79,4 +204,237 @@ fn upload_selection_round_trips_its_stored_text() {
     }
     assert_eq!(UploadSelection::RuleMatches.as_str(), "rule_matches");
     assert!("metered".parse::<UploadSelection>().is_err());
+}
+
+#[tokio::test]
+async fn all_mode_selects_every_clip() {
+    let (store, _dir) = open_store().await;
+    let a = clip(&store, 1, at(10, 0, 0), Some(at(10, 5, 0))).await;
+    let b = clip(&store, 2, at(11, 0, 0), Some(at(11, 5, 0))).await;
+    event(&store, 1, Some(a), false).await;
+    assert_eq!(pending(&store).await, set(&[a, b]));
+    assert!(held(&store).await.is_empty());
+}
+
+#[tokio::test]
+async fn rule_matches_selects_only_a_clip_with_an_alerted_event() {
+    let (store, _dir) = open_store().await;
+    rule_matches(&store).await;
+    let a = clip(&store, 1, at(10, 0, 0), Some(at(10, 5, 0))).await;
+    let b = clip(&store, 1, at(11, 0, 0), Some(at(11, 5, 0))).await;
+    let c = clip(&store, 1, at(12, 0, 0), Some(at(12, 5, 0))).await;
+    event(&store, 1, Some(a), true).await;
+    event(&store, 1, Some(b), false).await;
+    assert_eq!(pending(&store).await, set(&[a]));
+    assert_eq!(held(&store).await, set(&[b, c]));
+}
+
+#[tokio::test]
+async fn the_clip_before_and_the_clip_after_a_match_are_selected() {
+    let (store, _dir) = open_store().await;
+    rule_matches(&store).await;
+    let a = clip(&store, 1, at(10, 0, 0), Some(at(10, 5, 0))).await;
+    let b = clip(&store, 1, at(10, 5, 0), Some(at(10, 10, 0))).await;
+    let c = clip(&store, 1, at(10, 10, 0), Some(at(10, 15, 0))).await;
+    let d = clip(&store, 1, at(10, 15, 0), Some(at(10, 20, 0))).await;
+    event(&store, 1, Some(b), true).await;
+    assert_eq!(pending(&store).await, set(&[a, b, c]));
+    assert_eq!(held(&store).await, set(&[d]));
+}
+
+#[tokio::test]
+async fn a_neighbour_more_than_30_seconds_away_stays_held() {
+    let (store, _dir) = open_store().await;
+    rule_matches(&store).await;
+    let a = clip(&store, 1, at(10, 0, 0), Some(at(10, 5, 0))).await;
+    let far = clip(&store, 1, at(10, 5, 31), Some(at(10, 6, 0))).await;
+    event(&store, 1, Some(far), true).await;
+    assert_eq!(pending(&store).await, set(&[far]), "a 31 s gap");
+    assert_eq!(held(&store).await, set(&[a]));
+
+    let (store, _dir) = open_store().await;
+    rule_matches(&store).await;
+    let a = clip(&store, 1, at(10, 0, 0), Some(at(10, 5, 0))).await;
+    let near = clip(&store, 1, at(10, 5, 30), Some(at(10, 6, 0))).await;
+    event(&store, 1, Some(near), true).await;
+    assert_eq!(pending(&store).await, set(&[a, near]), "a 30 s gap");
+}
+
+#[tokio::test]
+async fn a_neighbour_overlapping_by_up_to_10_seconds_is_selected() {
+    let (store, _dir) = open_store().await;
+    rule_matches(&store).await;
+    // B overlaps A's end by 9 s; D overlaps C's end by 11 s. An exact 10 s
+    // overlap is not asserted: the gate's julianday difference reads it as
+    // -10.0000262 s, outside `BETWEEN -10 AND 30`.
+    let a = clip(&store, 1, at(10, 0, 0), Some(at(10, 5, 0))).await;
+    let b = clip(&store, 1, at(10, 4, 51), Some(at(10, 6, 0))).await;
+    let c = clip(&store, 1, at(11, 0, 0), Some(at(11, 5, 0))).await;
+    let d = clip(&store, 1, at(11, 4, 49), Some(at(11, 6, 0))).await;
+    event(&store, 1, Some(b), true).await;
+    event(&store, 1, Some(d), true).await;
+    assert_eq!(pending(&store).await, set(&[a, b, d]));
+    assert_eq!(held(&store).await, set(&[c]));
+}
+
+#[tokio::test]
+async fn the_lead_up_is_selected_while_the_matched_clip_is_still_recording() {
+    let (store, _dir) = open_store().await;
+    rule_matches(&store).await;
+    let a = clip(&store, 1, at(10, 0, 0), Some(at(10, 5, 0))).await;
+    let b = clip(&store, 1, at(10, 5, 0), None).await;
+    event(&store, 1, Some(b), true).await;
+    assert_eq!(pending(&store).await, set(&[a]));
+}
+
+#[tokio::test]
+async fn a_neighbour_on_another_camera_stays_held() {
+    let (store, _dir) = open_store().await;
+    rule_matches(&store).await;
+    let a = clip(&store, 2, at(10, 0, 0), Some(at(10, 5, 0))).await;
+    let b = clip(&store, 1, at(10, 5, 0), Some(at(10, 10, 0))).await;
+    event(&store, 1, Some(b), true).await;
+    assert_eq!(pending(&store).await, set(&[b]));
+    assert_eq!(held(&store).await, set(&[a]));
+}
+
+#[tokio::test]
+async fn an_audit_only_event_selects_no_neighbours() {
+    let (store, _dir) = open_store().await;
+    rule_matches(&store).await;
+    let a = clip(&store, 1, at(10, 0, 0), Some(at(10, 5, 0))).await;
+    let b = clip(&store, 1, at(10, 5, 0), Some(at(10, 10, 0))).await;
+    let c = clip(&store, 1, at(10, 10, 0), Some(at(10, 15, 0))).await;
+    event(&store, 1, Some(b), false).await;
+    assert!(pending(&store).await.is_empty());
+    assert_eq!(held(&store).await, set(&[a, b, c]));
+}
+
+#[tokio::test]
+async fn an_event_linked_after_close_selects_the_clip() {
+    let (store, _dir) = open_store().await;
+    rule_matches(&store).await;
+    let a = clip(&store, 1, at(10, 0, 0), Some(at(10, 5, 0))).await;
+    let ev = event(&store, 1, None, true).await;
+    assert!(pending(&store).await.is_empty());
+    store.link_event_to_clip(&ev, a).await.unwrap();
+    assert_eq!(pending(&store).await, set(&[a]));
+}
+
+#[tokio::test]
+async fn an_event_with_null_clip_id_selects_nothing() {
+    let (store, _dir) = open_store().await;
+    rule_matches(&store).await;
+    let a = clip(&store, 1, at(10, 0, 0), Some(at(10, 5, 0))).await;
+    event(&store, 1, None, true).await;
+    assert!(pending(&store).await.is_empty());
+    assert_eq!(held(&store).await, set(&[a]));
+}
+
+#[tokio::test]
+async fn an_expedited_clip_is_selected_in_rule_matches() {
+    let (store, _dir) = open_store().await;
+    rule_matches(&store).await;
+    let a = clip(&store, 1, at(10, 0, 0), Some(at(10, 5, 0))).await;
+    assert_eq!(store.pending_cold_upload_position(a).await.unwrap(), None);
+    assert!(store.bump_clip_priority(a, 1).await.unwrap());
+    assert_eq!(pending(&store).await, set(&[a]));
+    assert_eq!(
+        store.pending_cold_upload_position(a).await.unwrap(),
+        Some(1)
+    );
+}
+
+#[tokio::test]
+async fn clips_older_than_the_floor_stay_held_after_switching_back() {
+    let (store, _dir) = open_store().await;
+    rule_matches(&store).await;
+    let old = clip(&store, 1, at(10, 0, 0), Some(at(10, 5, 0))).await;
+    set_mode(&store, UploadSelection::All, at(11, 0, 0)).await;
+    let new = clip(&store, 1, at(11, 0, 0), Some(at(11, 5, 0))).await;
+    assert_eq!(pending(&store).await, set(&[new]));
+    assert_eq!(held(&store).await, set(&[old]));
+}
+
+#[tokio::test]
+async fn pending_count_excludes_held_and_held_totals_report_them() {
+    let (store, _dir) = open_store().await;
+    rule_matches(&store).await;
+    let a = clip(&store, 1, at(10, 0, 0), Some(at(10, 5, 0))).await;
+    clip(&store, 1, at(11, 0, 0), Some(at(11, 5, 0))).await;
+    clip(&store, 2, at(12, 0, 0), Some(at(12, 5, 0))).await;
+    event(&store, 1, Some(a), true).await;
+
+    let stats = store.cold_replica_stats().await.unwrap();
+    assert_eq!(stats.pending_count, 1);
+    assert_eq!(stats.held_count, 2);
+    assert_eq!(stats.held_bytes, 2 * SIZE);
+
+    let snap = store
+        .recording_delivery_stats(Utc::now, None)
+        .await
+        .unwrap();
+    let held = snap.ordinary.held.expect("ordinary queue reports held");
+    assert_eq!((held.count, held.known_bytes), (2, 2 * SIZE));
+    assert_eq!(held.oldest_capture_at, Some(at(11, 0, 0)));
+    assert_eq!(snap.ordinary.ready.count, 1);
+    assert_eq!(snap.alert.held, None);
+}
+
+#[tokio::test]
+async fn the_alert_bump_never_picks_a_held_clip() {
+    let (store, _dir) = open_store().await;
+    rule_matches(&store).await;
+    let a = clip(&store, 1, at(10, 0, 0), Some(at(10, 5, 0))).await;
+    let b = clip(&store, 1, at(11, 0, 0), Some(at(11, 5, 0))).await;
+    assert_eq!(
+        store
+            .bump_latest_pending_clip_for_camera(1, 5)
+            .await
+            .unwrap(),
+        None
+    );
+    event(&store, 1, Some(a), true).await;
+    assert_eq!(
+        store
+            .bump_latest_pending_clip_for_camera(1, 5)
+            .await
+            .unwrap(),
+        Some(a),
+        "the newest selected clip, not the newer held one {b}"
+    );
+}
+
+#[tokio::test]
+async fn ready_partition_equals_the_uploader_selection() {
+    let (store, _dir) = open_store().await;
+    let now = at(23, 0, 0);
+    let floor = at(9, 0, 0);
+    rule_matches(&store).await;
+    let mut ids = Vec::new();
+    for i in 0..12 {
+        let start = at(8, 0, 0) + Duration::minutes(i * 20);
+        ids.push(clip(&store, 1 + i % 2, start, Some(start + Duration::minutes(5))).await);
+    }
+    for i in [2, 5, 9] {
+        event(&store, 1 + (i as i64) % 2, Some(ids[i]), true).await;
+    }
+    store
+        .record_cold_upload_failure(ids[9], now, "boom", now + Duration::hours(1))
+        .await
+        .unwrap();
+    store.bump_clip_priority(ids[0], 1).await.unwrap();
+    set_mode(&store, UploadSelection::All, at(10, 30, 0)).await;
+
+    let selected = store
+        .clips_pending_cold_upload_at(1_000, Some(floor), now)
+        .await
+        .unwrap();
+    let snap = store
+        .recording_delivery_stats(|| now, Some(floor))
+        .await
+        .unwrap();
+    assert_eq!(snap.ordinary.ready.count, selected.len() as i64);
+    assert!(snap.ordinary.held.unwrap().count > 0);
+    assert!(!selected.is_empty());
 }

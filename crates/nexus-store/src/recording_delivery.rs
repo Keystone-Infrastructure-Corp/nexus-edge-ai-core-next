@@ -255,6 +255,9 @@ pub enum QueuePartition {
     Quarantined,
     /// Captured before the enrollment's upload floor: local-only by policy.
     BeforeEnrollment,
+    /// Not selected by the core's upload selection (SPEC-202): kept on the
+    /// core, neither upload backlog nor loss.
+    Held,
     /// No hash or no hot pointer, so the uploader cannot send it.
     MissingLocalMedia,
     /// Waiting out a retry delay after a failed attempt.
@@ -268,6 +271,7 @@ impl QueuePartition {
         Ok(match s {
             "quarantined" => Self::Quarantined,
             "before_enrollment" => Self::BeforeEnrollment,
+            "held" => Self::Held,
             "missing_local_media" => Self::MissingLocalMedia,
             "backoff" => Self::Backoff,
             "ready" => Self::Ready,
@@ -287,9 +291,37 @@ pub(crate) struct QueueGates {
     open: &'static str,
     not_quarantined: Option<&'static str>,
     pub(crate) after_floor: &'static str,
+    /// SPEC-202 — the upload selection; `None` selects every row.
+    pub(crate) selected: Option<&'static str>,
     has_local_media: &'static str,
     backoff_elapsed: &'static str,
 }
+
+/// SPEC-202 — a motion clip the uploader may select: expedited, every clip
+/// in mode `all` (at or after its floor), a clip with an alert, or the
+/// clip directly before or after one on the same camera (a gap of at most
+/// 30 s or an overlap of at most 10 s). Binds nothing. The cheap arms come
+/// first, and the neighbour lookup is a range on `started_at`
+/// (`idx_motion_clips_camera_started`), which assumes a neighbour of at
+/// most 930 s; `MAX_CLIP_DURATION_MS` is 300 s.
+pub(crate) const SELECTED_GATE: &str = "(priority >= 1
+ OR EXISTS (SELECT 1 FROM storage_cold_replica r
+             WHERE r.id = 1 AND r.upload_selection = 'all'
+               AND (r.upload_all_since IS NULL
+                    OR motion_clips.started_at >= r.upload_all_since))
+ OR EXISTS (SELECT 1 FROM events e
+             WHERE e.clip_id = motion_clips.id AND e.alerted = 1)
+ OR EXISTS (SELECT 1 FROM motion_clips n
+             WHERE n.camera_id = motion_clips.camera_id
+               AND n.started_at >= strftime('%Y-%m-%dT%H:%M:%S', motion_clips.started_at, '-960 seconds')
+               AND n.started_at <  strftime('%Y-%m-%dT%H:%M:%S', motion_clips.ended_at, '+32 seconds')
+               AND n.id <> motion_clips.id
+               AND EXISTS (SELECT 1 FROM events e WHERE e.clip_id = n.id AND e.alerted = 1)
+               AND (   (julianday(n.started_at) - julianday(motion_clips.ended_at)) * 86400.0
+                         BETWEEN -10 AND 30      -- n follows: this clip is the lead-up
+                    OR (julianday(motion_clips.started_at) - julianday(n.ended_at)) * 86400.0
+                         BETWEEN -10 AND 30)))   -- n precedes: this clip is the aftermath
+";
 
 pub(crate) const MOTION_GATES: QueueGates = QueueGates {
     table: "motion_clips",
@@ -297,6 +329,7 @@ pub(crate) const MOTION_GATES: QueueGates = QueueGates {
     open: "ended_at IS NULL",
     not_quarantined: Some("cold_quarantined = 0"),
     after_floor: "(?2 IS NULL OR started_at >= ?2)",
+    selected: Some(SELECTED_GATE),
     has_local_media: "sha256 IS NOT NULL AND hot_handle IS NOT NULL AND hot_path IS NOT NULL",
     backoff_elapsed: "(cold_next_attempt_at IS NULL OR cold_next_attempt_at <= ?1)",
 };
@@ -307,6 +340,7 @@ pub(crate) const ALERT_GATES: QueueGates = QueueGates {
     open: "state = 'building'",
     not_quarantined: None,
     after_floor: "(?2 IS NULL OR started_at >= ?2)",
+    selected: None,
     has_local_media: "sha256 IS NOT NULL",
     backoff_elapsed: "(cold_last_attempt_at IS NULL OR cold_last_attempt_at <= ?1)",
 };
@@ -319,8 +353,12 @@ impl QueueGates {
             .not_quarantined
             .map(|g| format!(" AND {g}"))
             .unwrap_or_default();
+        let selected = self
+            .selected
+            .map(|g| format!(" AND {g}"))
+            .unwrap_or_default();
         format!(
-            "{} AND {}{quarantine} AND {} AND {}",
+            "{} AND {}{quarantine} AND {} AND {}{selected}",
             self.queue, self.has_local_media, self.backoff_elapsed, self.after_floor
         )
     }
@@ -332,9 +370,13 @@ impl QueueGates {
             .not_quarantined
             .map(|g| format!("WHEN NOT ({g}) THEN 'quarantined' "))
             .unwrap_or_default();
+        let held = self
+            .selected
+            .map(|g| format!("WHEN NOT {g} THEN 'held' "))
+            .unwrap_or_default();
         format!(
             "CASE {quarantine}WHEN NOT {} THEN 'before_enrollment' \
-             WHEN NOT ({}) THEN 'missing_local_media' \
+             {held}WHEN NOT ({}) THEN 'missing_local_media' \
              WHEN NOT {} THEN 'backoff' ELSE 'ready' END",
             self.after_floor, self.has_local_media, self.backoff_elapsed
         )
@@ -374,6 +416,9 @@ pub struct DeliveryQueue {
     pub ready: PartitionTotals,
     /// Rows still being written: outside every partition, sizes unknown.
     pub open: PartitionTotals,
+    /// Not selected by the upload selection (SPEC-202). `None` when the
+    /// queue has no selection (alert clips).
+    pub held: Option<PartitionTotals>,
     /// The partitions' rows being transferred now, already counted in
     /// them. `None` when this process does not track the queue's uploader.
     pub in_flight: Option<InFlight>,
@@ -932,6 +977,7 @@ async fn queue_totals(
     .await?;
     let mut q = DeliveryQueue {
         quarantined: g.not_quarantined.map(|_| PartitionTotals::default()),
+        held: g.selected.map(|_| PartitionTotals::default()),
         ..DeliveryQueue::default()
     };
     for r in rows {
@@ -946,6 +992,7 @@ async fn queue_totals(
             p => match QueuePartition::parse(p)? {
                 QueuePartition::Quarantined => q.quarantined.get_or_insert_with(Default::default),
                 QueuePartition::BeforeEnrollment => &mut q.before_enrollment,
+                QueuePartition::Held => q.held.get_or_insert_with(Default::default),
                 QueuePartition::MissingLocalMedia => &mut q.missing_local_media,
                 QueuePartition::Backoff => &mut q.backoff,
                 QueuePartition::Ready => &mut q.ready,
@@ -1501,6 +1548,98 @@ mod tests {
             snap.ordinary.in_flight.unwrap().count,
             1,
             "a queued clip whose upload is completing is in flight"
+        );
+    }
+
+    /// SPEC-202 — on a metered core held clips stay queued for the whole
+    /// retention period. At 20,000 queued clips on 8 cameras with 1,400
+    /// alerted events, the uploader query, the partitions and the storage
+    /// stats stay under 2 s in both modes, and the uploader searches the
+    /// neighbour by a `started_at` range on its index.
+    #[tokio::test]
+    async fn the_gate_stays_fast_with_a_month_of_held_clips() {
+        use crate::motion::UploadSelection;
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path()).await;
+        let pool = &store.pool;
+        sqlx::query(
+            "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 8)
+             INSERT INTO cameras (id, name, url, config_json)
+             SELECT i, 'c' || i, 'rtsp://h/s', '{}' FROM c",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        // 2,500 clips per camera, 300 s long, 30 s apart.
+        sqlx::query(
+            "WITH RECURSIVE k(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM k WHERE i < 19999)
+             INSERT INTO motion_clips
+                 (camera_id, started_at, ended_at, duration_ms, size_bytes,
+                  hot_handle, hot_path, sha256)
+             SELECT i % 8 + 1,
+                    strftime('%Y-%m-%dT%H:%M:%S+00:00', '2026-11-01', '+' || (i / 8 * 330) || ' seconds'),
+                    strftime('%Y-%m-%dT%H:%M:%S+00:00', '2026-11-01', '+' || (i / 8 * 330 + 300) || ' seconds'),
+                    300000, 1000, 'local', 'p/' || i, 'h'
+               FROM k",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO events (event_id, camera_id, rule_id, label, severity, frame_id,
+                                 captured_at, trace_id, payload_json, clip_id, alerted)
+             SELECT 'e' || id, camera_id, 'r', 'person', 'high', 0, started_at, 't', '{}', id, 1
+               FROM motion_clips WHERE id % 14 = 0 LIMIT 1400",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("ANALYZE").execute(pool).await.unwrap();
+        let now = Utc::now();
+        let limit = std::time::Duration::from_secs(2);
+        for mode in [UploadSelection::RuleMatches, UploadSelection::All] {
+            store.write_cold_replica(None, 0, mode, now).await.unwrap();
+            let t = Instant::now();
+            let picked = store
+                .clips_pending_cold_upload_at(32, None, now)
+                .await
+                .unwrap();
+            assert!(t.elapsed() < limit, "{mode:?} uploader {:?}", t.elapsed());
+            assert_eq!(picked.len(), 32);
+            let t = Instant::now();
+            let parts = store
+                .upload_queue_partitions(RecordingSource::Ordinary, now, None)
+                .await
+                .unwrap();
+            assert!(t.elapsed() < limit, "{mode:?} partitions {:?}", t.elapsed());
+            assert_eq!(parts.len(), 20_000);
+            let t = Instant::now();
+            let stats = store.cold_replica_stats().await.unwrap();
+            assert!(t.elapsed() < limit, "{mode:?} stats {:?}", t.elapsed());
+            assert_eq!(stats.pending_count + stats.held_count, 20_000);
+            if mode == UploadSelection::RuleMatches {
+                assert!(stats.held_count > 0 && stats.pending_count >= 1_400);
+            }
+        }
+
+        let plan: Vec<String> = sqlx::query(&format!(
+            "EXPLAIN QUERY PLAN {}",
+            crate::motion::uploader_query()
+        ))
+        .bind(now.to_rfc3339())
+        .bind(None::<String>)
+        .bind(32)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.get::<String, _>("detail"))
+        .collect();
+        assert!(
+            plan.iter().any(|d| d.contains("SEARCH n USING")
+                && d.contains("idx_motion_clips_camera_started")
+                && d.contains("started_at>")),
+            "{plan:#?}"
         );
     }
 }

@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::Row;
 
 use crate::recording_delivery::{
-    add_to_bucket, take_back_loss, DeliveryCounters, RecordingSource, MOTION_GATES,
+    add_to_bucket, take_back_loss, DeliveryCounters, RecordingSource, MOTION_GATES, SELECTED_GATE,
 };
 use crate::{Store, StoreError};
 
@@ -295,6 +295,10 @@ pub struct ColdReplicaStats {
     pub replicated_count: i64,
     pub cold_only_count: i64,
     pub lifetime_uploaded_bytes: i64,
+    /// SPEC-202 — closed, hashed, hot-resident, unquarantined clips the
+    /// upload selection holds on the core; not in `pending_count`.
+    pub held_count: i64,
+    pub held_bytes: i64,
 }
 
 /// Failure modes for [`Store::delete_storage_backend`]. The store
@@ -1093,18 +1097,12 @@ impl Store {
         // A NULL floor disables the floor gate; otherwise compare
         // against the RFC3339 rendering that matches how `started_at`
         // is stored, so string ordering equals chronological ordering.
-        let rows = sqlx::query(&format!(
-            "{CLIP_SELECT_COLUMNS_BASE}
-              WHERE {}
-              ORDER BY priority DESC, ended_at ASC
-              LIMIT ?3",
-            MOTION_GATES.ready_where()
-        ))
-        .bind(now.to_rfc3339())
-        .bind(floor.map(|f| f.to_rfc3339()))
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await?;
+        let rows = sqlx::query(&uploader_query())
+            .bind(now.to_rfc3339())
+            .bind(floor.map(|f| f.to_rfc3339()))
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?;
         rows.into_iter().map(clip_row_from_row).collect()
     }
 
@@ -1120,7 +1118,7 @@ impl Store {
         &self,
         clip_id: ClipId,
     ) -> Result<Option<u32>, StoreError> {
-        let rows = sqlx::query(
+        let rows = sqlx::query(&format!(
             "SELECT id FROM motion_clips
               WHERE cold_handle IS NULL
                 AND ended_at IS NOT NULL
@@ -1128,8 +1126,9 @@ impl Store {
                 AND hot_handle IS NOT NULL
                 AND hot_path IS NOT NULL
                 AND cold_quarantined = 0
-              ORDER BY priority DESC, ended_at ASC",
-        )
+                AND {SELECTED_GATE}
+              ORDER BY priority DESC, ended_at ASC"
+        ))
         .fetch_all(&self.pool)
         .await?;
         Ok(rows
@@ -1180,7 +1179,7 @@ impl Store {
         camera_id: CameraId,
         new_priority: i64,
     ) -> Result<Option<ClipId>, StoreError> {
-        let Some(row) = sqlx::query(
+        let Some(row) = sqlx::query(&format!(
             "SELECT id FROM motion_clips
               WHERE camera_id = ?
                 AND cold_handle IS NULL
@@ -1189,9 +1188,10 @@ impl Store {
                 AND hot_handle IS NOT NULL
                 AND hot_path IS NOT NULL
                 AND cold_quarantined = 0
+                AND {SELECTED_GATE}
               ORDER BY ended_at DESC
-              LIMIT 1",
-        )
+              LIMIT 1"
+        ))
         .bind(camera_id)
         .fetch_optional(&self.pool)
         .await?
@@ -1211,16 +1211,26 @@ impl Store {
     /// pass with conditional-aggregate filters so it stays O(n) over
     /// the table (no per-bucket subqueries).
     pub async fn cold_replica_stats(&self) -> Result<ColdReplicaStats, StoreError> {
-        let row = sqlx::query(
-            "SELECT
-                COUNT(*) FILTER (
-                    WHERE cold_handle IS NULL
-                      AND ended_at IS NOT NULL
-                      AND sha256 IS NOT NULL
-                      AND hot_handle IS NOT NULL
-                      AND hot_path IS NOT NULL
-                      AND cold_quarantined = 0
-                )                                                 AS pending_count,
+        // `pending_count` and `held_*` are the same unselected-or-selected split.
+        let row = sqlx::query(&format!(
+            "WITH c AS (
+                SELECT *,
+                       (cold_handle IS NULL
+                        AND ended_at IS NOT NULL
+                        AND sha256 IS NOT NULL
+                        AND hot_handle IS NOT NULL
+                        AND hot_path IS NOT NULL
+                        AND cold_quarantined = 0) AS queued,
+                       {SELECTED_GATE} AS selected
+                  FROM motion_clips
+             )
+             SELECT
+                COUNT(*) FILTER (WHERE queued AND selected)       AS pending_count,
+                COUNT(*) FILTER (WHERE queued AND NOT selected)   AS held_count,
+                COALESCE(
+                    SUM(size_bytes) FILTER (WHERE queued AND NOT selected),
+                    0
+                )                                                 AS held_bytes,
                 COUNT(*) FILTER (WHERE cold_handle IS NOT NULL)   AS replicated_count,
                 COUNT(*) FILTER (
                     WHERE cold_handle IS NOT NULL
@@ -1230,8 +1240,8 @@ impl Store {
                     SUM(size_bytes) FILTER (WHERE cold_handle IS NOT NULL),
                     0
                 )                                                 AS lifetime_uploaded_bytes
-              FROM motion_clips",
-        )
+              FROM c"
+        ))
         .fetch_one(&self.pool)
         .await?;
         Ok(ColdReplicaStats {
@@ -1239,6 +1249,8 @@ impl Store {
             replicated_count: row.get::<i64, _>("replicated_count"),
             cold_only_count: row.get::<i64, _>("cold_only_count"),
             lifetime_uploaded_bytes: row.get::<i64, _>("lifetime_uploaded_bytes"),
+            held_count: row.get::<i64, _>("held_count"),
+            held_bytes: row.get::<i64, _>("held_bytes"),
         })
     }
 
@@ -2020,6 +2032,18 @@ impl Store {
 /// the row decoder below can index by position instead of carrying a
 /// fragile column-name lookup. Every helper that returns
 /// `Result<ClipRow, _>` must SELECT these in this exact order.
+/// The cold replicator's selection: `?1` the backoff clock, `?2` the
+/// enrollment floor, `?3` the limit.
+pub(crate) fn uploader_query() -> String {
+    format!(
+        "{CLIP_SELECT_COLUMNS_BASE}
+          WHERE {}
+          ORDER BY priority DESC, ended_at ASC
+          LIMIT ?3",
+        MOTION_GATES.ready_where()
+    )
+}
+
 const CLIP_SELECT_COLUMNS_BASE: &str = "SELECT id, camera_id, started_at, ended_at, duration_ms,
             size_bytes, codec, container,
             hot_handle, hot_path, cold_handle, cold_path, cold_uploaded_at, sha256,
