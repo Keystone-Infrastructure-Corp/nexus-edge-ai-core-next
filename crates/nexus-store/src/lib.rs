@@ -32,7 +32,7 @@ pub use fleet::{FleetManagedMarker, FleetMarkerWrite};
 pub use motion::{
     ClipClose, ClipColdMark, ClipDamage, ClipId, ClipRow, ColdReplicaRow, ColdReplicaStats,
     DeleteBackendError, MotionEventId, MotionEventKind, MotionEventRow, MotionHistogramBucket,
-    NewClip, NewMotionEvent, PerCameraClipStats, StorageBackendRow,
+    NewClip, NewMotionEvent, PerCameraClipStats, StorageBackendRow, UploadSelection,
 };
 pub use outbox::{OutboxRow, OutboxSinkCounts, OutboxStatus, SuppressionReason};
 pub use recording_activity::{RecordingActivityEpisode, RecordingActivityMinute};
@@ -247,6 +247,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0043_requeue_retry_exhausted_clips",
         include_str!("../migrations/0043_requeue_retry_exhausted_clips.sql"),
+    ),
+    (
+        "0044_upload_selection",
+        include_str!("../migrations/0044_upload_selection.sql"),
     ),
 ];
 

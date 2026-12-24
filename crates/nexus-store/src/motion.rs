@@ -224,6 +224,43 @@ pub struct ColdReplicaRow {
     pub backend_handle: Option<String>,
     pub throttle_bps: i64,
     pub updated_at: DateTime<Utc>,
+    /// SPEC-202 — which closed motion clips the replicator uploads.
+    pub upload_selection: UploadSelection,
+    /// Stamped each time `upload_selection` goes `rule_matches -> all`:
+    /// a held clip that started before it never uploads on its own.
+    pub upload_all_since: Option<DateTime<Utc>>,
+}
+
+/// SPEC-202 — `storage_cold_replica.upload_selection`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UploadSelection {
+    /// Every closed motion clip (the default).
+    All,
+    /// Clips with an alert, the clip directly before and after each, and
+    /// expedited clips; every other clip is held on the core.
+    RuleMatches,
+}
+
+impl UploadSelection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::RuleMatches => "rule_matches",
+        }
+    }
+}
+
+impl std::str::FromStr for UploadSelection {
+    type Err = StoreError;
+
+    fn from_str(s: &str) -> Result<Self, StoreError> {
+        match s {
+            "all" => Ok(Self::All),
+            "rule_matches" => Ok(Self::RuleMatches),
+            other => Err(StoreError::Decode(format!("upload_selection `{other}`"))),
+        }
+    }
 }
 
 /// Aggregate counts over `motion_clips` from the cold-mirror
@@ -1679,7 +1716,7 @@ impl Store {
     /// never returns `NotFound` on an open store.
     pub async fn read_cold_replica(&self) -> Result<ColdReplicaRow, StoreError> {
         let row = sqlx::query(
-            "SELECT backend_handle, throttle_bps, updated_at
+            "SELECT backend_handle, throttle_bps, updated_at, upload_selection, upload_all_since
                FROM storage_cold_replica WHERE id = 1",
         )
         .fetch_optional(&self.pool)
@@ -1692,6 +1729,11 @@ impl Store {
             backend_handle: row.try_get::<Option<String>, _>(0)?,
             throttle_bps: row.get::<i64, _>(1),
             updated_at,
+            upload_selection: row.get::<String, _>(3).parse()?,
+            upload_all_since: row
+                .get::<Option<String>, _>(4)
+                .map(|s| parse_ts(&s))
+                .transpose()?,
         })
     }
 
@@ -1700,13 +1742,18 @@ impl Store {
     /// `storage_backends` prevents pointing at a non-existent
     /// backend; an `Err(StoreError::Sqlx(_))` carrying SQLite's
     /// constraint message surfaces here for the API layer to map.
+    ///
+    /// SPEC-202 — `upload_selection` going `rule_matches -> all` stamps
+    /// `upload_all_since = now`; any other change leaves it.
     pub async fn write_cold_replica(
         &self,
         backend_handle: Option<&str>,
         throttle_bps: i64,
+        upload_selection: UploadSelection,
+        now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await?;
-        self.write_cold_replica_tx(&mut tx, backend_handle, throttle_bps)
+        self.write_cold_replica_tx(&mut tx, backend_handle, throttle_bps, upload_selection, now)
             .await?;
         tx.commit().await?;
         Ok(())
@@ -1719,16 +1766,24 @@ impl Store {
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         backend_handle: Option<&str>,
         throttle_bps: i64,
+        upload_selection: UploadSelection,
+        now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
+        // `upload_all_since` is written as `started_at` is: the gate compares them as text.
         let res = sqlx::query(
             "UPDATE storage_cold_replica
-                SET backend_handle = ?, throttle_bps = ?,
-                    updated_at = ?
+                SET backend_handle = ?1, throttle_bps = ?2,
+                    updated_at = ?3,
+                    upload_all_since = CASE
+                        WHEN upload_selection = 'rule_matches' AND ?4 = 'all' THEN ?3
+                        ELSE upload_all_since END,
+                    upload_selection = ?4
               WHERE id = 1",
         )
         .bind(backend_handle)
         .bind(throttle_bps)
-        .bind(Utc::now().to_rfc3339())
+        .bind(now.to_rfc3339())
+        .bind(upload_selection.as_str())
         .execute(&mut **tx)
         .await?;
         if res.rows_affected() == 0 {

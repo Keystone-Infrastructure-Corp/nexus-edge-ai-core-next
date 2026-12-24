@@ -4476,7 +4476,13 @@ async fn put_storage_cold(
     let tx_res: Result<(), ApiError> = async {
         let mut tx = s.store.begin_tx().await.map_err(ApiError::from)?;
         s.store
-            .write_cold_replica_tx(&mut tx, req.handle.as_deref(), throttle)
+            .write_cold_replica_tx(
+                &mut tx,
+                req.handle.as_deref(),
+                throttle,
+                current.upload_selection,
+                chrono::Utc::now(),
+            )
             .await
             .map_err(|e| match e {
                 nexus_store::StoreError::Sqlx(ref se) if se.to_string().contains("FOREIGN KEY") => {

@@ -1528,7 +1528,15 @@ mod tests {
     #[tokio::test]
     async fn replicator_uploads_pending_clip_on_event() {
         let (store, clip_id, clips_dir, _dir) = seed_one_pending_clip().await;
-        store.write_cold_replica(Some("mock"), 0).await.unwrap();
+        store
+            .write_cold_replica(
+                Some("mock"),
+                0,
+                nexus_store::UploadSelection::All,
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap();
 
         let bus: Arc<dyn Bus> = Arc::new(BroadcastBus::new(64));
         let backend = MockBackend::new("mock", HealthStatus::Ok);
@@ -1580,7 +1588,15 @@ mod tests {
     #[tokio::test]
     async fn replicator_quarantines_oversized_clip_without_put() {
         let (store, clip_id, clips_dir, _dir) = seed_one_pending_clip().await;
-        store.write_cold_replica(Some("mock"), 0).await.unwrap();
+        store
+            .write_cold_replica(
+                Some("mock"),
+                0,
+                nexus_store::UploadSelection::All,
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap();
 
         let bus: Arc<dyn Bus> = Arc::new(BroadcastBus::new(64));
         let backend = MockBackend::new("mock", HealthStatus::Ok);
@@ -1644,7 +1660,15 @@ mod tests {
     #[tokio::test]
     async fn replicator_backs_off_failing_clip() {
         let (store, clip_id, clips_dir, _dir) = seed_one_pending_clip().await;
-        store.write_cold_replica(Some("mock"), 0).await.unwrap();
+        store
+            .write_cold_replica(
+                Some("mock"),
+                0,
+                nexus_store::UploadSelection::All,
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap();
 
         let bus: Arc<dyn Bus> = Arc::new(BroadcastBus::new(64));
         let backend = MockBackend::new("mock", HealthStatus::Ok);
@@ -1769,7 +1793,15 @@ mod tests {
     #[tokio::test]
     async fn replicator_unreachable_emits_event_once_per_outage() {
         let (store, _clip_id, clips_dir, _dir) = seed_one_pending_clip().await;
-        store.write_cold_replica(Some("mock"), 0).await.unwrap();
+        store
+            .write_cold_replica(
+                Some("mock"),
+                0,
+                nexus_store::UploadSelection::All,
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap();
 
         let bus: Arc<dyn Bus> = Arc::new(BroadcastBus::new(64));
         let backend = MockBackend::new(
@@ -1845,7 +1877,15 @@ mod tests {
     #[tokio::test]
     async fn replicator_idempotent_skips_already_uploaded() {
         let (store, clip_id, clips_dir, _dir) = seed_one_pending_clip().await;
-        store.write_cold_replica(Some("mock"), 0).await.unwrap();
+        store
+            .write_cold_replica(
+                Some("mock"),
+                0,
+                nexus_store::UploadSelection::All,
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap();
 
         let bus: Arc<dyn Bus> = Arc::new(BroadcastBus::new(64));
         let backend = MockBackend::new("mock", HealthStatus::Ok);
@@ -2314,7 +2354,15 @@ mod tests {
     #[tokio::test]
     async fn pre_enrollment_clip_stays_local_without_keep_history() {
         let (store, clip_id, clips_dir, _dir) = seed_one_pending_clip().await;
-        store.write_cold_replica(Some("mock"), 0).await.unwrap();
+        store
+            .write_cold_replica(
+                Some("mock"),
+                0,
+                nexus_store::UploadSelection::All,
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap();
 
         // Enrollment timestamp AFTER the seeded clip's started_at
         // (seed_one_pending_clip sets started_at = now - 60s).
@@ -2388,7 +2436,15 @@ mod tests {
     #[tokio::test]
     async fn pre_enrollment_clip_uploads_with_keep_history() {
         let (store, clip_id, clips_dir, _dir) = seed_one_pending_clip().await;
-        store.write_cold_replica(Some("mock"), 0).await.unwrap();
+        store
+            .write_cold_replica(
+                Some("mock"),
+                0,
+                nexus_store::UploadSelection::All,
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap();
 
         // `attach_replay_after` 30 days back; enrolled_at = now.
         // Clip's started_at = now - 60s — sits inside the window.
@@ -2473,7 +2529,15 @@ mod tests {
     #[tokio::test]
     async fn alert_clip_uploads_while_a_motion_put_is_in_flight() {
         let (store, _clip_id, clips_dir, _dir) = seed_one_pending_clip().await;
-        store.write_cold_replica(Some("mock"), 0).await.unwrap();
+        store
+            .write_cold_replica(
+                Some("mock"),
+                0,
+                nexus_store::UploadSelection::All,
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap();
         let alert_id = insert_alert_clip_file(&store, &clips_dir, 1).await;
         store
             .mark_alert_clip_ready(alert_id, 1000, 11, Some(&"a".repeat(64)))
@@ -2537,7 +2601,15 @@ mod tests {
     #[tokio::test]
     async fn alert_upload_pass_drains_past_one_batch() {
         let (store, _clip_id, clips_dir, _dir) = seed_one_pending_clip().await;
-        store.write_cold_replica(Some("mock"), 0).await.unwrap();
+        store
+            .write_cold_replica(
+                Some("mock"),
+                0,
+                nexus_store::UploadSelection::All,
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap();
         let n = ALERT_COLD_BATCH as usize + 1;
         for i in 0..n {
             let id = insert_alert_clip_file(&store, &clips_dir, i).await;
@@ -2567,7 +2639,15 @@ mod tests {
     #[tokio::test]
     async fn alert_uploader_ships_a_kicked_clip_and_stops() {
         let (store, _clip_id, clips_dir, _dir) = seed_one_pending_clip().await;
-        store.write_cold_replica(Some("mock"), 0).await.unwrap();
+        store
+            .write_cold_replica(
+                Some("mock"),
+                0,
+                nexus_store::UploadSelection::All,
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap();
         let backend = MockBackend::new("mock", HealthStatus::Ok);
         let registry = Registry::new();
         registry.replace_all([backend.clone() as Arc<dyn ColdBackend>]);
@@ -2646,7 +2726,15 @@ mod tests {
     #[tokio::test]
     async fn recording_delivery_counts_attempts_failures_and_one_delivery() {
         let (store, clip_id, clips_dir, _dir) = seed_one_pending_clip().await;
-        store.write_cold_replica(Some("mock"), 0).await.unwrap();
+        store
+            .write_cold_replica(
+                Some("mock"),
+                0,
+                nexus_store::UploadSelection::All,
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap();
         let backend = MockBackend::new("mock", HealthStatus::Ok);
         backend.set_fail(true);
         run_tick(&store, &clips_dir, &backend).await;
@@ -2686,7 +2774,15 @@ mod tests {
     #[tokio::test]
     async fn recording_delivery_failed_attempt_write_marks_windows_incomplete() {
         let (store, _clip_id, clips_dir, _dir) = seed_one_pending_clip().await;
-        store.write_cold_replica(Some("mock"), 0).await.unwrap();
+        store
+            .write_cold_replica(
+                Some("mock"),
+                0,
+                nexus_store::UploadSelection::All,
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap();
         // Accounting began long ago, so only a gap can make a window incomplete.
         sqlx::query("UPDATE recording_delivery_baseline SET accounting_since = ?")
             .bind((Utc::now() - ChronoDuration::days(1)).to_rfc3339())
@@ -2767,7 +2863,15 @@ mod tests {
     #[tokio::test]
     async fn recording_delivery_missing_hot_file_counts_failure_not_transfer() {
         let (store, clip_id, clips_dir, _dir) = seed_one_pending_clip().await;
-        store.write_cold_replica(Some("mock"), 0).await.unwrap();
+        store
+            .write_cold_replica(
+                Some("mock"),
+                0,
+                nexus_store::UploadSelection::All,
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap();
         tokio::fs::remove_file(clips_dir.join("1/clip_0001.mp4"))
             .await
             .unwrap();
@@ -2789,7 +2893,15 @@ mod tests {
     #[tokio::test]
     async fn recording_delivery_counts_alert_upload_separately() {
         let (store, _clip_id, clips_dir, _dir) = seed_one_pending_clip().await;
-        store.write_cold_replica(Some("mock"), 0).await.unwrap();
+        store
+            .write_cold_replica(
+                Some("mock"),
+                0,
+                nexus_store::UploadSelection::All,
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap();
         let alert_id = insert_alert_clip_file(&store, &clips_dir, 1).await;
         store
             .mark_alert_clip_ready(alert_id, 1000, 11, Some(&"a".repeat(64)))
@@ -2816,7 +2928,15 @@ mod tests {
     #[tokio::test]
     async fn recording_delivery_alert_clip_evicted_mid_upload_counts_delivered_not_lost() {
         let (store, _clip_id, clips_dir, _dir) = seed_one_pending_clip().await;
-        store.write_cold_replica(Some("mock"), 0).await.unwrap();
+        store
+            .write_cold_replica(
+                Some("mock"),
+                0,
+                nexus_store::UploadSelection::All,
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap();
         let alert_id = insert_alert_clip_file(&store, &clips_dir, 1).await;
         store
             .mark_alert_clip_ready(alert_id, 1000, 11, Some(&"a".repeat(64)))
@@ -2908,7 +3028,15 @@ mod tests {
     #[tokio::test]
     async fn recording_delivery_camera_deleted_mid_upload_counts_delivered_not_lost() {
         let (store, clip_id, clips_dir, _dir) = seed_one_pending_clip().await;
-        store.write_cold_replica(Some("mock"), 0).await.unwrap();
+        store
+            .write_cold_replica(
+                Some("mock"),
+                0,
+                nexus_store::UploadSelection::All,
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap();
         let alert_id = insert_alert_clip_file(&store, &clips_dir, 1).await;
         store
             .mark_alert_clip_ready(alert_id, 1000, 11, Some(&"a".repeat(64)))
@@ -3018,7 +3146,15 @@ mod tests {
     #[tokio::test]
     async fn recording_delivery_marks_the_clip_in_transfer() {
         let (store, clip_id, clips_dir, _dir) = seed_one_pending_clip().await;
-        store.write_cold_replica(Some("mock"), 0).await.unwrap();
+        store
+            .write_cold_replica(
+                Some("mock"),
+                0,
+                nexus_store::UploadSelection::All,
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap();
         let backend = MockBackend::new("mock", HealthStatus::Ok);
         let release = Arc::new(Notify::new());
         let hook_release = release.clone();
@@ -3070,7 +3206,15 @@ mod tests {
     #[tokio::test]
     async fn recording_delivery_counts_uploaded_payload_when_size_unknown() {
         let (store, clip_id, clips_dir, _dir) = seed_one_pending_clip().await;
-        store.write_cold_replica(Some("mock"), 0).await.unwrap();
+        store
+            .write_cold_replica(
+                Some("mock"),
+                0,
+                nexus_store::UploadSelection::All,
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap();
         tokio::fs::write(clips_dir.join("1/clip_0001.mp4"), vec![7u8; 1 << 20])
             .await
             .unwrap();
@@ -3128,7 +3272,15 @@ mod tests {
     #[tokio::test]
     async fn recording_delivery_counts_an_existing_copy_when_size_unknown() {
         let (store, clip_id, clips_dir, _dir) = seed_one_pending_clip().await;
-        store.write_cold_replica(Some("mock"), 0).await.unwrap();
+        store
+            .write_cold_replica(
+                Some("mock"),
+                0,
+                nexus_store::UploadSelection::All,
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap();
         tokio::fs::write(clips_dir.join("1/clip_0001.mp4"), vec![7u8; 1 << 20])
             .await
             .unwrap();
@@ -3167,7 +3319,15 @@ mod tests {
     #[tokio::test]
     async fn recording_delivery_in_flight_clears_across_an_uploader_restart() {
         let (store, clip_id, clips_dir, _dir) = seed_one_pending_clip().await;
-        store.write_cold_replica(Some("mock"), 0).await.unwrap();
+        store
+            .write_cold_replica(
+                Some("mock"),
+                0,
+                nexus_store::UploadSelection::All,
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap();
         let backend = MockBackend::new("mock", HealthStatus::Ok);
         *backend.first_put_hook.lock() = Some(Box::pin(std::future::pending()));
         let tick_task = {
@@ -3230,7 +3390,15 @@ mod tests {
     #[tokio::test]
     async fn recoverable_upload_failures_remain_retryable_after_eight_attempts() {
         let (store, clip_id, clips_dir, _dir) = seed_one_pending_clip().await;
-        store.write_cold_replica(Some("mock"), 0).await.unwrap();
+        store
+            .write_cold_replica(
+                Some("mock"),
+                0,
+                nexus_store::UploadSelection::All,
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap();
         let backend = MockBackend::new("mock", HealthStatus::Ok);
         fail_ticks(&store, &clips_dir, &backend, 9).await;
 
@@ -3269,7 +3437,15 @@ mod tests {
     #[tokio::test]
     async fn retry_exhaustion_is_not_corrupt_priority_eviction() {
         let (store, clip_id, clips_dir, _dir) = seed_one_pending_clip().await;
-        store.write_cold_replica(Some("mock"), 0).await.unwrap();
+        store
+            .write_cold_replica(
+                Some("mock"),
+                0,
+                nexus_store::UploadSelection::All,
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap();
         let backend = MockBackend::new("mock", HealthStatus::Ok);
         fail_ticks(&store, &clips_dir, &backend, 9).await;
 
@@ -3297,7 +3473,15 @@ mod tests {
     #[tokio::test]
     async fn exhausted_failing_clip_does_not_block_a_healthy_clip() {
         let (store, bad_id, clips_dir, _dir) = seed_one_pending_clip().await;
-        store.write_cold_replica(Some("mock"), 0).await.unwrap();
+        store
+            .write_cold_replica(
+                Some("mock"),
+                0,
+                nexus_store::UploadSelection::All,
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap();
         let backend = MockBackend::new("mock", HealthStatus::Ok);
         fail_ticks(&store, &clips_dir, &backend, 9).await;
 
