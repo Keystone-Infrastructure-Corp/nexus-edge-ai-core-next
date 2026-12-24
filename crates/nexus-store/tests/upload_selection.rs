@@ -882,3 +882,34 @@ async fn held_state_reports_oldest_local_and_oldest_held_per_camera() {
         vec![camera_1(at(9, 55, 0)), camera_2]
     );
 }
+
+// A clip from before the enrollment floor never uploads, so it must not count
+// as held, be announced, or hold back the watermark the cloud prunes against.
+#[tokio::test]
+async fn held_state_and_announce_ignore_clips_before_the_enrollment_floor() {
+    let (store, _dir) = open_store().await;
+    rule_matches(&store).await;
+    clip(&store, 1, at(9, 0, 0), Some(at(9, 1, 0))).await;
+    let after = clip(&store, 1, at(10, 0, 0), Some(at(10, 1, 0))).await;
+    let floor = Some(at(9, 30, 0));
+
+    let state = store.held_clips_state(floor).await.unwrap();
+    assert_eq!(
+        state[0],
+        nexus_store::HeldCameraState {
+            camera_id: 1,
+            oldest_local_started_at: Some(at(10, 0, 0)),
+            oldest_held_started_at: Some(at(10, 0, 0)),
+            held_count: 1,
+            held_bytes: SIZE,
+        }
+    );
+    let due: Vec<i64> = store
+        .held_clips_pending_cloud_announce(10, at(12, 0, 0), floor)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(clip, _)| clip.id)
+        .collect();
+    assert_eq!(due, vec![after]);
+}
