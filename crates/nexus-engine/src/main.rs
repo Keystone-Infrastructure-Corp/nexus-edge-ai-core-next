@@ -1272,6 +1272,7 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
             // clip larger than this can only be a corrupt
             // byte-explosion and is quarantined rather than uploaded.
             max_cold_upload_bytes: cfg.runtime.clips.max_clip_bytes.saturating_mul(2),
+            motion_clips_retention_days: cfg.runtime.clips.motion_clips_retention_days,
         };
         tokio::spawn(async move {
             cold_replicator::run_cold_replicator(cfg, store, bus, registry, async {
@@ -1294,6 +1295,7 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
             kick: None,
             outbox: Some(cloud_outbox.clone()),
             max_cold_upload_bytes: cfg.runtime.clips.max_clip_bytes.saturating_mul(2),
+            motion_clips_retention_days: cfg.runtime.clips.motion_clips_retention_days,
         };
         let kick = alert_cold_kick.clone();
         tokio::spawn(async move {

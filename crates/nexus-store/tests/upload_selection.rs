@@ -631,3 +631,285 @@ async fn concurrent_deletes_all_succeed() {
         delete.await.unwrap().expect("a concurrent delete");
     }
 }
+
+// ---------------------------------------------------------------------------
+// SPEC-203 — announcing held clips and reporting what the core holds.
+// ---------------------------------------------------------------------------
+
+async fn enroll(store: &Store, core_id: &str) {
+    store
+        .set_cloud_enrollment(&nexus_store::cloud::CloudEnrollment {
+            core_id: core_id.into(),
+            gateway_url: "wss://gateway.test/v1/tunnel".into(),
+            cert_pem: "x".into(),
+            private_key_pem: "x".into(),
+            ca_chain_pem: "x".into(),
+            entitlement_jwt: "x".into(),
+            signing_key_pem: None,
+            signing_kid: None,
+            enrolled_at: Utc::now(),
+            attach_replay_after: None,
+            server_cert_pem: None,
+            server_private_key_pem: None,
+            ssh_ca_public_key: None,
+        })
+        .await
+        .unwrap();
+}
+
+/// Held clips due for a `clip_held` at `now`, with their attempts.
+async fn held_due(store: &Store, now: DateTime<Utc>) -> Vec<(i64, i64)> {
+    store
+        .held_clips_pending_cloud_announce(100, now, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(c, attempts)| (c.id, attempts))
+        .collect()
+}
+
+/// `(cloud_announced_at, cloud_announce_error, attempts, next_at)` of a clip.
+async fn announce_cols(
+    store: &Store,
+    id: i64,
+) -> (Option<String>, Option<String>, i64, Option<String>) {
+    sqlx::query_as(
+        "SELECT cloud_announced_at, cloud_announce_error, cloud_announce_attempts,
+                cloud_announce_next_at
+           FROM motion_clips WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_one(store.pool())
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_held_clip_is_pending_announce_until_acked() {
+    let (store, _dir) = open_store().await;
+    rule_matches(&store).await;
+    let a = clip(&store, 1, at(10, 0, 0), Some(at(10, 5, 0))).await;
+    let now = at(12, 0, 0);
+    assert_eq!(held_due(&store, now).await, vec![(a, 0)]);
+
+    store.stamp_held_clip_announce(a, "h1").await.unwrap();
+    store
+        .record_clip_announce_sent(a, now + Duration::minutes(5))
+        .await
+        .unwrap();
+    assert!(held_due(&store, now).await.is_empty(), "inside the backoff");
+    assert_eq!(
+        held_due(&store, now + Duration::minutes(5)).await,
+        vec![(a, 1)],
+        "unacked: due again once the backoff elapses"
+    );
+
+    assert_eq!(
+        store
+            .record_clip_announce_ack("h1", now, None)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(held_due(&store, now + Duration::days(1)).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_selected_clip_is_never_in_the_held_announce_set() {
+    let (store, _dir) = open_store().await;
+    let all = clip(&store, 1, at(9, 0, 0), Some(at(9, 5, 0))).await;
+    assert!(
+        held_due(&store, at(12, 0, 0)).await.is_empty(),
+        "mode all holds nothing: {all}"
+    );
+
+    rule_matches(&store).await;
+    let matched = clip(&store, 1, at(10, 0, 0), Some(at(10, 5, 0))).await;
+    let expedited = clip(&store, 2, at(10, 0, 0), Some(at(10, 5, 0))).await;
+    let held = clip(&store, 1, at(11, 0, 0), Some(at(11, 5, 0))).await;
+    event(&store, 1, Some(matched), true).await;
+    store.bump_clip_priority(expedited, 1).await.unwrap();
+    let due: Vec<i64> = held_due(&store, at(12, 0, 0))
+        .await
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(
+        due,
+        vec![all, held],
+        "{all} predates the switch and is held"
+    );
+}
+
+#[tokio::test]
+async fn a_held_announce_stamped_by_another_enrollment_is_not_resent() {
+    const CORE_A: &str = "11111111-2222-3333-4444-555555555555";
+    const CORE_B: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    let (store, _dir) = open_store().await;
+    rule_matches(&store).await;
+    enroll(&store, CORE_A).await;
+    let a = clip(&store, 1, at(10, 0, 0), Some(at(10, 5, 0))).await;
+    store.stamp_held_clip_announce(a, "h1").await.unwrap();
+    let now = at(12, 0, 0);
+
+    enroll(&store, CORE_B).await;
+    assert!(
+        held_due(&store, now).await.is_empty(),
+        "overwritten in place"
+    );
+    store.clear_cloud_enrollment().await.unwrap();
+    enroll(&store, CORE_B).await;
+    assert!(held_due(&store, now).await.is_empty(), "cleared first");
+
+    let b = clip(&store, 1, at(11, 0, 0), Some(at(11, 5, 0))).await;
+    assert_eq!(held_due(&store, now).await, vec![(b, 0)], "never stamped");
+    enroll(&store, CORE_A).await;
+    assert_eq!(
+        held_due(&store, now).await,
+        vec![(a, 0), (b, 0)],
+        "its own core"
+    );
+}
+
+#[tokio::test]
+async fn stamping_a_blob_url_on_an_acked_held_clip_reopens_the_announce() {
+    let (store, _dir) = open_store().await;
+    cold_backend(&store).await;
+    enroll(&store, "11111111-2222-3333-4444-555555555555").await;
+    rule_matches(&store).await;
+    let a = clip(&store, 1, at(10, 0, 0), Some(at(10, 5, 0))).await;
+    let now = at(12, 0, 0);
+    store.stamp_held_clip_announce(a, "h1").await.unwrap();
+    store
+        .record_clip_announce_sent(a, now + Duration::hours(1))
+        .await
+        .unwrap();
+    store
+        .record_clip_announce_ack("h1", now, Some("rejected"))
+        .await
+        .unwrap();
+    let acked = announce_cols(&store, a).await;
+    assert!(acked.0.is_some() && acked.1.is_some() && acked.2 == 1 && acked.3.is_some());
+
+    // Fetched later: uploaded, then its first clip_replicated is stamped.
+    store.bump_clip_priority(a, 1).await.unwrap();
+    store.mark_cold_replicated(a, &mark()).await.unwrap();
+    store
+        .stamp_clip_announce(a, "https://blob.test/a.mp4", "r1")
+        .await
+        .unwrap();
+    assert_eq!(announce_cols(&store, a).await, (None, None, 0, None));
+    let pending = store
+        .clips_pending_cloud_announce(10, now, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        pending.iter().map(|p| (p.0.id, p.2)).collect::<Vec<_>>(),
+        vec![(a, 0)],
+        "clip_replicated is sent afresh"
+    );
+
+    store
+        .record_clip_announce_sent(a, now + Duration::hours(1))
+        .await
+        .unwrap();
+    store
+        .record_clip_announce_ack("r1", now, None)
+        .await
+        .unwrap();
+    let before = announce_cols(&store, a).await;
+    store
+        .stamp_clip_announce(a, "https://blob.test/a.mp4", "r2")
+        .await
+        .unwrap();
+    assert_eq!(
+        announce_cols(&store, a).await,
+        before,
+        "a second stamp with the same url clears nothing"
+    );
+}
+
+#[tokio::test]
+async fn held_state_reports_oldest_local_and_oldest_held_per_camera() {
+    let (store, _dir) = open_store().await;
+    cold_backend(&store).await;
+    rule_matches(&store).await;
+    let held = clip(&store, 1, at(10, 0, 0), Some(at(10, 1, 0))).await;
+    let requested = clip(&store, 1, at(9, 55, 0), Some(at(9, 56, 0))).await;
+    let unacked = clip(&store, 1, at(9, 52, 0), Some(at(9, 53, 0))).await;
+    let acked = clip(&store, 1, at(9, 50, 0), Some(at(9, 51, 0))).await;
+    for (id, announce) in [(requested, None), (unacked, Some("u")), (acked, Some("a"))] {
+        store.bump_clip_priority(id, 1).await.unwrap();
+        if let Some(announce) = announce {
+            store.mark_cold_replicated(id, &mark()).await.unwrap();
+            store
+                .stamp_clip_announce(id, "https://blob.test/x.mp4", announce)
+                .await
+                .unwrap();
+        }
+    }
+    store
+        .record_clip_announce_ack("a", Utc::now(), None)
+        .await
+        .unwrap();
+
+    let camera_1 = |oldest_local| nexus_store::HeldCameraState {
+        camera_id: 1,
+        oldest_local_started_at: Some(oldest_local),
+        oldest_held_started_at: Some(at(10, 0, 0)),
+        held_count: 1,
+        held_bytes: SIZE,
+    };
+    let camera_2 = nexus_store::HeldCameraState {
+        camera_id: 2,
+        oldest_local_started_at: None,
+        oldest_held_started_at: None,
+        held_count: 0,
+        held_bytes: 0,
+    };
+    assert_eq!(
+        store.held_clips_state(None).await.unwrap(),
+        vec![camera_1(at(9, 52, 0)), camera_2.clone()],
+        "held {held}"
+    );
+
+    store
+        .record_clip_announce_ack("u", Utc::now(), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.held_clips_state(None).await.unwrap(),
+        vec![camera_1(at(9, 55, 0)), camera_2]
+    );
+}
+
+// A clip from before the enrollment floor never uploads, so it must not count
+// as held, be announced, or hold back the watermark the cloud prunes against.
+#[tokio::test]
+async fn held_state_and_announce_ignore_clips_before_the_enrollment_floor() {
+    let (store, _dir) = open_store().await;
+    rule_matches(&store).await;
+    clip(&store, 1, at(9, 0, 0), Some(at(9, 1, 0))).await;
+    let after = clip(&store, 1, at(10, 0, 0), Some(at(10, 1, 0))).await;
+    let floor = Some(at(9, 30, 0));
+
+    let state = store.held_clips_state(floor).await.unwrap();
+    assert_eq!(
+        state[0],
+        nexus_store::HeldCameraState {
+            camera_id: 1,
+            oldest_local_started_at: Some(at(10, 0, 0)),
+            oldest_held_started_at: Some(at(10, 0, 0)),
+            held_count: 1,
+            held_bytes: SIZE,
+        }
+    );
+    let due: Vec<i64> = store
+        .held_clips_pending_cloud_announce(10, at(12, 0, 0), floor)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(clip, _)| clip.id)
+        .collect();
+    assert_eq!(due, vec![after]);
+}

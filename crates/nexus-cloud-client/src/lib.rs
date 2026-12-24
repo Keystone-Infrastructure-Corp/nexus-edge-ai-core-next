@@ -57,8 +57,9 @@ pub use outbox::{caps as cloud_capabilities, TunnelOutbox};
 pub use response_cache::RpcResponseCache;
 pub use shell::{pump as pump_shell, ShellStop, ShellTally};
 pub use sink::{
-    build_alert_envelope, build_clip_replicated_envelope, build_diag_ready_envelope,
-    build_lbr_frame_envelope, AlertProjection, ClipReplicatedProjection, CloudConsoleSink,
+    build_alert_envelope, build_clip_held_envelope, build_clip_replicated_envelope,
+    build_diag_ready_envelope, build_held_clips_state_envelope, build_lbr_frame_envelope,
+    AlertProjection, ClipHeldProjection, ClipReplicatedProjection, CloudConsoleSink,
 };
 pub use trace_uploader::{
     now_unix_ns, BatchTransport, ReqwestMtlsTransport, Span, SpanKind, SpanStatus, TraceBatch,

@@ -106,31 +106,41 @@ pub enum EngineRpcError {
     Conflict(String),
     BadRequest(String),
     Internal(String),
+    /// SPEC-203 — the inner error plus the machine-readable `reason` the
+    /// wire's `RpcErrorBody` carries where one status covers several causes.
+    Because(Box<Self>, &'static str),
 }
 
 impl EngineRpcError {
-    pub const fn status(&self) -> u16 {
+    pub fn status(&self) -> u16 {
         match self {
             Self::NotFound(_) => 404,
             Self::Conflict(_) => 409,
             Self::BadRequest(_) => 400,
             Self::Internal(_) => 500,
+            Self::Because(e, _) => e.status(),
         }
     }
 
-    pub const fn code(&self) -> &'static str {
+    pub fn code(&self) -> &'static str {
         match self {
             Self::NotFound(_) => "not_found",
             Self::Conflict(_) => "conflict",
             Self::BadRequest(_) => "bad_request",
             Self::Internal(_) => "internal_error",
+            Self::Because(e, _) => e.code(),
         }
     }
 
     pub fn message(&self) -> &str {
         match self {
             Self::NotFound(m) | Self::Conflict(m) | Self::BadRequest(m) | Self::Internal(m) => m,
+            Self::Because(e, _) => e.message(),
         }
+    }
+
+    fn because(self, reason: &'static str) -> Self {
+        Self::Because(Box::new(self), reason)
     }
 
     /// Encode the error as a JSON envelope the dispatcher round-trips
@@ -140,6 +150,10 @@ impl EngineRpcError {
             status: self.status(),
             error: self.code(),
             message: self.message().to_string(),
+            reason: match &self {
+                Self::Because(_, reason) => Some(reason),
+                _ => None,
+            },
         };
         // `serde_json::to_string` on the closed `HandlerErrorWire`
         // shape never fails — `unwrap_or_else` keeps the
@@ -156,6 +170,8 @@ struct HandlerErrorWire {
     error: &'static str,
     #[serde(default)]
     message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
 }
 
 // Deserialize side uses a separate owned variant so we don't fight
@@ -167,6 +183,8 @@ struct HandlerErrorWireOwned {
     error: String,
     #[serde(default)]
     message: String,
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 #[async_trait]
@@ -329,23 +347,27 @@ impl EngineRpcHandler {
             .await
             .map_err(|e| EngineRpcError::Internal(format!("get_clip: {e}")))?;
 
-        let row =
-            row.ok_or_else(|| EngineRpcError::NotFound(format!("clip {clip_id} not found")))?;
+        let row = row.ok_or_else(|| {
+            EngineRpcError::NotFound(format!("clip {clip_id} not found")).because("clip_not_found")
+        })?;
 
         if row.cold_handle.is_some() {
-            return Err(EngineRpcError::Conflict(format!(
-                "clip {clip_id} already replicated"
-            )));
+            return Err(
+                EngineRpcError::Conflict(format!("clip {clip_id} already replicated"))
+                    .because("already_replicated"),
+            );
         }
         if row.ended_at.is_none() {
-            return Err(EngineRpcError::Conflict(format!(
-                "clip {clip_id} is still recording"
-            )));
+            return Err(
+                EngineRpcError::Conflict(format!("clip {clip_id} is still recording"))
+                    .because("still_recording"),
+            );
         }
         if row.sha256.is_none() {
             return Err(EngineRpcError::Conflict(format!(
                 "clip {clip_id} has no integrity hash yet"
-            )));
+            ))
+            .because("not_hashed"));
         }
 
         // Idempotent bump. `bump_clip_priority` returns false when
@@ -824,13 +846,19 @@ const fn reject_status(_: RejectReason) -> u16 {
 
 fn parse_handler_error(msg: &str) -> RpcResponsePayload {
     match serde_json::from_str::<HandlerErrorWireOwned>(msg) {
-        Ok(parsed) => RpcResponsePayload {
-            status: u64::from(parsed.status),
-            body: json!({
+        Ok(parsed) => {
+            let mut body = json!({
                 "error": parsed.error,
                 "message": parsed.message,
-            }),
-        },
+            });
+            if let Some(reason) = parsed.reason {
+                body["reason"] = serde_json::Value::String(reason);
+            }
+            RpcResponsePayload {
+                status: u64::from(parsed.status),
+                body,
+            }
+        }
         Err(_) => RpcResponsePayload {
             status: 500,
             body: json!({
@@ -2042,5 +2070,179 @@ mod tests {
                 .await,
             Some(true)
         );
+    }
+
+    // ── SPEC-203: why an expedite was refused ───────────────────────
+
+    fn expediter() -> VerifiedActor {
+        VerifiedActor {
+            perm: Some("clips.expedite".into()),
+            ..actor_with_role("viewer")
+        }
+    }
+
+    /// POST the expedite for `clip_id`; the refusal as the cloud sees it.
+    async fn expedite_refusal(
+        handler: &EngineRpcHandler,
+        actor: &VerifiedActor,
+        clip_id: i64,
+    ) -> RpcResponsePayload {
+        let path = format!("/admin/clips/{clip_id}/replicate");
+        let err = handler
+            .handle(
+                "POST",
+                EnvelopeContext {
+                    method: "POST",
+                    path: &path,
+                },
+                actor,
+                None,
+            )
+            .await
+            .expect_err("refused");
+        parse_handler_error(&err)
+    }
+
+    /// A clip on a fresh camera 1, closed with `sha256` when `closed`.
+    async fn expedite_clip(store: &Store, closed: Option<Option<String>>) -> i64 {
+        store
+            .upsert_camera(&nexus_config::CameraConfig {
+                id: 1,
+                name: "cam1".into(),
+                ingest: nexus_config::CameraIngest {
+                    url: url::Url::parse("rtsp://127.0.0.1/stream").unwrap(),
+                    analysis_url: None,
+                    enabled: true,
+                    max_fps: 0,
+                    codec: None,
+                },
+                detector: nexus_config::CameraDetector {
+                    prompts: vec![],
+                    visual_prompts: vec![],
+                    model_override: None,
+                },
+                behavior: Default::default(),
+                onvif: Default::default(),
+                talk_down: Default::default(),
+                zones: vec![],
+            })
+            .await
+            .unwrap();
+        let started = chrono::Utc::now() - chrono::Duration::minutes(5);
+        let id = store
+            .open_clip(&nexus_store::NewClip {
+                camera_id: 1,
+                started_at: started,
+                hot_path: "1/a.mp4".into(),
+                codec: "h264".into(),
+                container: "mp4".into(),
+                hot_handle: "local".into(),
+                frame_width: 960,
+                frame_height: 540,
+            })
+            .await
+            .unwrap();
+        if let Some(sha256) = closed {
+            store
+                .close_clip(
+                    id,
+                    &nexus_store::ClipClose {
+                        ended_at: chrono::Utc::now(),
+                        duration_ms: 1000,
+                        size_bytes: 10,
+                        hot_path: None,
+                        sha256,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        id
+    }
+
+    fn assert_refusal(resp: &RpcResponsePayload, status: u64, reason: Option<&str>) {
+        assert_eq!(resp.status, status, "{resp:?}");
+        assert_eq!(
+            resp.body.get("reason").and_then(Value::as_str),
+            reason,
+            "{resp:?}"
+        );
+        // The body is the wire's RpcErrorBody.
+        serde_json::from_value::<nexus_cloud_protocol::v1::RpcErrorBody>(resp.body.clone())
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn expedite_of_an_unknown_clip_says_clip_not_found() {
+        let (handler, _access, _dir) = remote_access_handler(false, false).await;
+        let resp = expedite_refusal(&handler, &expediter(), 999).await;
+        assert_refusal(&resp, 404, Some("clip_not_found"));
+        assert_eq!(resp.body["message"], "clip 999 not found");
+    }
+
+    #[tokio::test]
+    async fn expedite_of_a_replicated_clip_says_already_replicated() {
+        let (handler, _access, _dir) = remote_access_handler(false, false).await;
+        let id = expedite_clip(&handler.store, Some(Some("a".repeat(64)))).await;
+        handler
+            .store
+            .upsert_storage_backend("cold", "lan", "{\"root\":\"/tmp/c\"}")
+            .await
+            .unwrap();
+        handler
+            .store
+            .mark_cold_replicated(
+                id,
+                &nexus_store::ClipColdMark {
+                    cold_handle: "cold".into(),
+                    cold_path: "1/a.mp4".into(),
+                    cold_uploaded_at: chrono::Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+        let resp = expedite_refusal(&handler, &expediter(), id).await;
+        assert_refusal(&resp, 409, Some("already_replicated"));
+        assert_eq!(
+            resp.body["message"],
+            format!("clip {id} already replicated")
+        );
+    }
+
+    #[tokio::test]
+    async fn expedite_of_an_open_clip_says_still_recording() {
+        let (handler, _access, _dir) = remote_access_handler(false, false).await;
+        let id = expedite_clip(&handler.store, None).await;
+        let resp = expedite_refusal(&handler, &expediter(), id).await;
+        assert_refusal(&resp, 409, Some("still_recording"));
+        assert_eq!(
+            resp.body["message"],
+            format!("clip {id} is still recording")
+        );
+    }
+
+    #[tokio::test]
+    async fn expedite_of_an_unhashed_clip_says_not_hashed() {
+        let (handler, _access, _dir) = remote_access_handler(false, false).await;
+        let id = expedite_clip(&handler.store, Some(None)).await;
+        let resp = expedite_refusal(&handler, &expediter(), id).await;
+        assert_refusal(&resp, 409, Some("not_hashed"));
+        assert_eq!(
+            resp.body["message"],
+            format!("clip {id} has no integrity hash yet")
+        );
+    }
+
+    #[tokio::test]
+    async fn expedite_without_the_permission_carries_no_reason() {
+        let (handler, _access, _dir) = remote_access_handler(false, false).await;
+        let other = VerifiedActor {
+            perm: Some("clips.read".into()),
+            ..actor_with_role("owner")
+        };
+        for actor in [actor_with_role("viewer"), other] {
+            let resp = expedite_refusal(&handler, &actor, 999).await;
+            assert_refusal(&resp, 404, None);
+        }
     }
 }

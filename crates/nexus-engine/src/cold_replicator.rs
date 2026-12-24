@@ -32,9 +32,10 @@ use chrono::Utc;
 use futures::StreamExt;
 use nexus_bus::{topic, Bus, BusExt};
 use nexus_cloud_client::{
-    build_clip_replicated_envelope, ClipReplicatedProjection, TunnelError, TunnelOutbox,
+    build_clip_held_envelope, build_clip_replicated_envelope, build_held_clips_state_envelope,
+    ClipHeldProjection, ClipReplicatedProjection, TunnelError, TunnelOutbox,
 };
-use nexus_cloud_protocol::v1::Envelope;
+use nexus_cloud_protocol::v1::{Envelope, EnvelopeBody};
 use nexus_storage::{BackendError, HealthStatus, Registry};
 use nexus_store::cloud::CloudEnrollment;
 use nexus_store::{AlertClipColdMark, AlertClipRow, ClipColdMark, ClipRow, RecordingSource, Store};
@@ -156,6 +157,9 @@ pub struct ColdReplicatorConfig {
     /// any sane timeout, head-of-line-blocking every healthy clip
     /// behind it. See [`Store::quarantine_clip`].
     pub max_cold_upload_bytes: u64,
+    /// SPEC-203 — `runtime.clips.motion_clips_retention_days`, reported
+    /// to the cloud in `held_clips_state`.
+    pub motion_clips_retention_days: u32,
 }
 
 /// Backoff schedule indexed by attempt number. The Nth consecutive
@@ -279,6 +283,8 @@ pub async fn run_cold_replicator(
     interval.tick().await;
 
     tokio::pin!(shutdown);
+    // SPEC-203 — the last held-state report sent, and when.
+    let mut last_held_state = None;
 
     loop {
         let kick_fut = kick.notified();
@@ -294,6 +300,7 @@ pub async fn run_cold_replicator(
                 debug!("cold replicator: polling backstop tick");
                 tick(&cfg, &store, &bus, &registry, &throttle, &mut last_health_was_ok).await;
                 reannounce(&cfg, &store, Utc::now()).await;
+                report_held_state(&cfg, &store, Utc::now(), &mut last_held_state).await;
             }
             ev = events.next() => {
                 match ev {
@@ -782,6 +789,43 @@ async fn reannounce(cfg: &ColdReplicatorConfig, store: &Store, now: chrono::Date
         }
     }
 
+    // SPEC-203 — announce held clips so the cloud indexes them.
+    let held = store
+        .held_clips_pending_cloud_announce(ANNOUNCE_BATCH, now, floor)
+        .await
+        .unwrap_or_else(|e| {
+            warn!(error = %e, "cold replicator: held_clips_pending_cloud_announce failed");
+            Vec::new()
+        });
+    for (clip, attempts) in held {
+        let env = build_clip_held_envelope(&ClipHeldProjection {
+            edge_clip_id: clip.id.to_string(),
+            camera_id: u64::try_from(clip.camera_id).unwrap_or(0),
+            started_at: clip.started_at,
+            duration_ms: u64::try_from(clip.duration_ms).unwrap_or(0),
+            size_bytes: u64::try_from(clip.size_bytes).unwrap_or(0),
+            sha256_hex: clip.sha256.clone().unwrap_or_default(),
+            stills_blob_url: None,
+            still_interval_ms: None,
+        });
+        if let Err(e) = store.stamp_held_clip_announce(clip.id, &env.meta.id).await {
+            warn!(clip_id = clip.id, error = %e, "cold replicator: stamp_held_clip_announce failed");
+            continue;
+        }
+        if send_announce(outbox, env, &clip.id.to_string())
+            .await
+            .is_err()
+        {
+            return;
+        }
+        if let Err(e) = store
+            .record_clip_announce_sent(clip.id, announce_next_at(now, attempts))
+            .await
+        {
+            warn!(clip_id = clip.id, error = %e, "cold replicator: record_clip_announce_sent failed");
+        }
+    }
+
     let alert = store
         .alert_clips_pending_cloud_announce(ANNOUNCE_BATCH, now, floor)
         .await
@@ -809,6 +853,94 @@ async fn reannounce(cfg: &ColdReplicatorConfig, store: &Store, now: chrono::Date
             .await
         {
             warn!(alert_clip_id = clip.id, error = %e, "cold replicator: record_alert_clip_announce_sent failed");
+        }
+    }
+}
+
+/// SPEC-203 — how often an unchanged `held_clips_state` is re-sent.
+const HELD_STATE_RESEND: chrono::Duration = chrono::Duration::hours(1);
+
+/// SPEC-203 — send `held_clips_state` when it differs from `last` (the
+/// last report sent, and when) or `last` is [`HELD_STATE_RESEND`] old.
+/// Nothing is sent while the tunnel is down, and `last` only moves on a
+/// successful send. The cloud sends no ack: the hourly re-send is the retry.
+async fn report_held_state(
+    cfg: &ColdReplicatorConfig,
+    store: &Store,
+    now: chrono::DateTime<Utc>,
+    last: &mut Option<(EnvelopeBody, chrono::DateTime<Utc>)>,
+) {
+    let Some(outbox) = cfg.outbox.as_deref() else {
+        return;
+    };
+    if !outbox.is_connected() {
+        return;
+    }
+    let enrollment = store.get_cloud_enrollment().await.unwrap_or_else(|e| {
+        warn!(error = %e, "cold replicator: get_cloud_enrollment failed");
+        None
+    });
+    let selection = match store.read_cold_replica().await {
+        Ok(policy) => match policy.upload_selection {
+            nexus_store::UploadSelection::All => nexus_cloud_protocol::v1::UploadSelection::All,
+            nexus_store::UploadSelection::RuleMatches => {
+                nexus_cloud_protocol::v1::UploadSelection::RuleMatches
+            }
+        },
+        Err(e) => {
+            warn!(error = %e, "cold replicator: read_cold_replica failed; no held state");
+            return;
+        }
+    };
+    let cameras = match store
+        .held_clips_state(upload_floor(enrollment.as_ref()))
+        .await
+    {
+        Ok(cameras) => cameras,
+        Err(e) => {
+            warn!(error = %e, "cold replicator: held_clips_state failed");
+            return;
+        }
+    };
+    let pressure_deleted = match store
+        .held_pressure_deleted_since(now - chrono::Duration::hours(24))
+        .await
+    {
+        Ok(n) => n,
+        Err(e) => {
+            warn!(error = %e, "cold replicator: held_pressure_deleted_since failed");
+            return;
+        }
+    };
+    // The wire caps the list at 512; a camera left off is left unchanged.
+    let cameras: Vec<_> = cameras
+        .into_iter()
+        .take(512)
+        .map(|c| nexus_cloud_protocol::v1::HeldCameraState {
+            camera_id: u64::try_from(c.camera_id).unwrap_or(0),
+            held_bytes: u64::try_from(c.held_bytes).unwrap_or(0),
+            held_count: u64::try_from(c.held_count).unwrap_or(0),
+            oldest_held_started_at: c.oldest_held_started_at.map(|t| t.to_rfc3339()),
+            oldest_local_started_at: c.oldest_local_started_at.map(|t| t.to_rfc3339()),
+        })
+        .collect();
+    let env = build_held_clips_state_envelope(
+        selection,
+        cfg.motion_clips_retention_days,
+        pressure_deleted,
+        &cameras,
+    );
+    if last
+        .as_ref()
+        .is_some_and(|(sent, at)| *sent == env.body && now - *at < HELD_STATE_RESEND)
+    {
+        return;
+    }
+    let body = env.body.clone();
+    match outbox.send(env).await {
+        Ok(()) => *last = Some((body, now)),
+        Err(e) => {
+            debug!(error = %e, "cold replicator: held_clips_state send failed; will be re-sent")
         }
     }
 }
@@ -1549,6 +1681,7 @@ mod tests {
             kick: None,
             outbox: None,
             max_cold_upload_bytes: 512 * 1024 * 1024,
+            motion_clips_retention_days: 30,
         };
         let store_clone = store.clone();
         let bus_clone = bus.clone();
@@ -1611,6 +1744,7 @@ mod tests {
             kick: None,
             outbox: None,
             max_cold_upload_bytes: 5,
+            motion_clips_retention_days: 30,
         };
         let store_clone = store.clone();
         let bus_clone = bus.clone();
@@ -1682,6 +1816,7 @@ mod tests {
             kick: None,
             outbox: None,
             max_cold_upload_bytes: 512 * 1024 * 1024,
+            motion_clips_retention_days: 30,
         };
         let store_clone = store.clone();
         let bus_clone = bus.clone();
@@ -1760,6 +1895,7 @@ mod tests {
             kick: None,
             outbox: None,
             max_cold_upload_bytes: 512 * 1024 * 1024,
+            motion_clips_retention_days: 30,
         };
         let store_clone = store.clone();
         let bus_clone = bus.clone();
@@ -1826,6 +1962,7 @@ mod tests {
             kick: None,
             outbox: None,
             max_cold_upload_bytes: 512 * 1024 * 1024,
+            motion_clips_retention_days: 30,
         };
         let store_clone = store.clone();
         let bus_clone = bus.clone();
@@ -1903,6 +2040,7 @@ mod tests {
             kick: None,
             outbox: None,
             max_cold_upload_bytes: 512 * 1024 * 1024,
+            motion_clips_retention_days: 30,
         };
         let store_clone = store.clone();
         let bus_clone = bus.clone();
@@ -1953,6 +2091,7 @@ mod tests {
             kick: None,
             outbox: Some(outbox),
             max_cold_upload_bytes: 512 * 1024 * 1024,
+            motion_clips_retention_days: 30,
         }
     }
 
@@ -2400,6 +2539,7 @@ mod tests {
             kick: None,
             outbox: None,
             max_cold_upload_bytes: 512 * 1024 * 1024,
+            motion_clips_retention_days: 30,
         };
         let store_clone = store.clone();
         let bus_clone = bus.clone();
@@ -2476,6 +2616,7 @@ mod tests {
             kick: None,
             outbox: None,
             max_cold_upload_bytes: 512 * 1024 * 1024,
+            motion_clips_retention_days: 30,
         };
         let store_clone = store.clone();
         let bus_clone = bus.clone();
@@ -2698,6 +2839,7 @@ mod tests {
             kick: None,
             outbox: None,
             max_cold_upload_bytes: 512 * 1024 * 1024,
+            motion_clips_retention_days: 30,
         };
         let bus: Arc<dyn Bus> = Arc::new(BroadcastBus::new(8));
         let mut healthy = true;
@@ -3529,5 +3671,182 @@ mod tests {
         assert!(good.cold_handle.is_some());
         let bad = store.get_clip(bad_id).await.unwrap().unwrap();
         assert!(bad.cold_handle.is_none() && !bad.cold_quarantined);
+    }
+
+    // ── SPEC-203: held clips and the held-state report ──────────────
+
+    use nexus_cloud_protocol::v1::{ClipHeldPayload, HeldClipsStatePayload};
+
+    /// The seeded clip, held: `rule_matches` with no alert, enrolled as
+    /// `CORE_A` an hour ago, and a connected tunnel.
+    async fn seed_held_clip() -> (
+        Arc<Store>,
+        i64,
+        ColdReplicatorConfig,
+        Arc<CapturingTunnel>,
+        tempfile::TempDir,
+    ) {
+        let (store, clip_id, clips_dir, dir) = seed_one_pending_clip().await;
+        store
+            .write_cold_replica(
+                None,
+                0,
+                nexus_store::UploadSelection::RuleMatches,
+                Utc::now() - ChronoDuration::days(1),
+            )
+            .await
+            .unwrap();
+        enroll(&store, CORE_A, Utc::now() - ChronoDuration::hours(1), None).await;
+        let tunnel = Arc::new(CapturingTunnel::default());
+        let outbox = Arc::new(TunnelOutbox::new());
+        outbox.set_handle(Some(tunnel.clone()));
+        (store, clip_id, announce_cfg(clips_dir, outbox), tunnel, dir)
+    }
+
+    fn held_sent(tunnel: &CapturingTunnel) -> Vec<(String, ClipHeldPayload)> {
+        tunnel
+            .sent
+            .lock()
+            .iter()
+            .filter_map(|e| match &e.body {
+                EnvelopeBody::ClipHeld(p) => Some((e.meta.id.clone(), p.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn states_sent(tunnel: &CapturingTunnel) -> Vec<HeldClipsStatePayload> {
+        tunnel
+            .sent
+            .lock()
+            .iter()
+            .filter_map(|e| match &e.body {
+                EnvelopeBody::HeldClipsState(p) => Some(p.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn reannounce_sends_clip_held_for_a_held_clip_and_backs_off() {
+        let (store, clip_id, cfg, tunnel, _dir) = seed_held_clip().await;
+        let clip = store.get_clip(clip_id).await.unwrap().unwrap();
+        let now = Utc::now();
+
+        reannounce(&cfg, &store, now).await;
+        let sent = held_sent(&tunnel);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0].1,
+            ClipHeldPayload {
+                camera_id: 1,
+                duration_ms: 1000,
+                edge_clip_id: clip_id.to_string(),
+                sha256_hex: format!("{clip_id:064x}"),
+                size_bytes: 10,
+                started_at: clip.started_at.to_rfc3339(),
+                still_interval_ms: None,
+                stills_blob_url: None,
+            }
+        );
+        assert!(
+            tunnel
+                .sent
+                .lock()
+                .iter()
+                .all(|e| !matches!(e.body, EnvelopeBody::ClipReplicated(_))),
+            "a held clip is never announced as replicated"
+        );
+
+        reannounce(&cfg, &store, now + ChronoDuration::minutes(1)).await;
+        assert_eq!(held_sent(&tunnel).len(), 1, "inside the backoff");
+        reannounce(&cfg, &store, now + ChronoDuration::minutes(5)).await;
+        let sent = held_sent(&tunnel);
+        assert_eq!(sent.len(), 2, "unacked: re-sent once the backoff elapses");
+
+        store
+            .record_clip_announce_ack(&sent[1].0, Utc::now(), None)
+            .await
+            .unwrap();
+        reannounce(&cfg, &store, now + ChronoDuration::days(1)).await;
+        assert_eq!(held_sent(&tunnel).len(), 2, "an acked clip is not re-sent");
+    }
+
+    #[tokio::test]
+    async fn reannounce_sends_held_clips_state_when_it_changed() {
+        let (store, clip_id, cfg, tunnel, _dir) = seed_held_clip().await;
+        let clip = store.get_clip(clip_id).await.unwrap().unwrap();
+        let now = Utc::now();
+        let mut last = None;
+
+        report_held_state(&cfg, &store, now, &mut last).await;
+        let started = clip.started_at.to_rfc3339();
+        assert_eq!(
+            states_sent(&tunnel),
+            vec![HeldClipsStatePayload {
+                cameras: vec![nexus_cloud_protocol::v1::HeldCameraState {
+                    camera_id: 1,
+                    held_bytes: 10,
+                    held_count: 1,
+                    oldest_held_started_at: Some(started.clone()),
+                    oldest_local_started_at: Some(started),
+                }],
+                pressure_deleted_24h: 0,
+                retention_days: 30,
+                upload_selection: nexus_cloud_protocol::v1::UploadSelection::RuleMatches,
+            }]
+        );
+
+        report_held_state(&cfg, &store, now + ChronoDuration::minutes(5), &mut last).await;
+        assert_eq!(states_sent(&tunnel).len(), 1, "unchanged: not re-sent");
+
+        store
+            .record_held_pressure_delete(1, Utc::now())
+            .await
+            .unwrap();
+        report_held_state(&cfg, &store, now + ChronoDuration::minutes(10), &mut last).await;
+        let states = states_sent(&tunnel);
+        assert_eq!(states.len(), 2, "changed: sent");
+        assert_eq!(states[1].pressure_deleted_24h, 1);
+    }
+
+    #[tokio::test]
+    async fn reannounce_resends_unchanged_state_after_an_hour() {
+        let (store, _clip_id, cfg, tunnel, _dir) = seed_held_clip().await;
+        let now = Utc::now();
+        let mut last = None;
+        report_held_state(&cfg, &store, now, &mut last).await;
+        report_held_state(&cfg, &store, now + ChronoDuration::minutes(59), &mut last).await;
+        assert_eq!(states_sent(&tunnel).len(), 1);
+        report_held_state(&cfg, &store, now + ChronoDuration::minutes(60), &mut last).await;
+        assert_eq!(states_sent(&tunnel).len(), 2, "re-sent hourly");
+    }
+
+    #[tokio::test]
+    async fn nothing_is_sent_while_the_tunnel_is_down() {
+        let (store, clip_id, cfg, tunnel, _dir) = seed_held_clip().await;
+        let outbox = cfg.outbox.clone().unwrap();
+        outbox.set_handle(None);
+        let now = Utc::now();
+        let mut last = None;
+        reannounce(&cfg, &store, now).await;
+        report_held_state(&cfg, &store, now, &mut last).await;
+        assert_eq!(
+            store
+                .held_clips_pending_cloud_announce(10, now, None)
+                .await
+                .unwrap()
+                .iter()
+                .map(|(c, attempts)| (c.id, *attempts))
+                .collect::<Vec<_>>(),
+            vec![(clip_id, 0)],
+            "no attempt burned"
+        );
+
+        outbox.set_handle(Some(tunnel.clone()));
+        reannounce(&cfg, &store, now).await;
+        report_held_state(&cfg, &store, now, &mut last).await;
+        assert_eq!(held_sent(&tunnel).len(), 1);
+        assert_eq!(states_sent(&tunnel).len(), 1, "the report was not lost");
     }
 }
