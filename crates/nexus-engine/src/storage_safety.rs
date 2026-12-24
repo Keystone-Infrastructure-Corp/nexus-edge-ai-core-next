@@ -671,7 +671,16 @@ async fn pressure_reclaim(
         // Metadata FIRST (cascade removes motion_events + linked
         // events), then unlink the hot file — mirrors evict_one's
         // hard-evict ordering.
-        store.cascade_delete_clip_metadata(clip.id).await?;
+        let deleted = store.cascade_delete_clip_metadata(clip.id).await?;
+        // A counter failure must not stop the unlink below.
+        if deleted.held {
+            if let Err(e) = store
+                .record_held_pressure_delete(deleted.camera_id, Utc::now())
+                .await
+            {
+                warn!(clip_id = clip.id, error = %e, "pressure: held delete not counted");
+            }
+        }
         if let Some(hot_path) = clip.hot_path.as_deref() {
             let abs = cfg.clips_dir.join(hot_path);
             match tokio::fs::remove_file(&abs).await {
@@ -986,7 +995,16 @@ async fn evict_one(
             .await?
         {
             // Metadata FIRST (M2.1 ordering preserved for hard path).
-            store.cascade_delete_clip_metadata(clip.id).await?;
+            let deleted = store.cascade_delete_clip_metadata(clip.id).await?;
+            // A counter failure must not stop the unlink below.
+            if deleted.held {
+                if let Err(e) = store
+                    .record_held_pressure_delete(deleted.camera_id, Utc::now())
+                    .await
+                {
+                    warn!(clip_id = clip.id, error = %e, "pressure: held delete not counted");
+                }
+            }
 
             // Then unlink the hot file. Hard-evict candidates always
             // have a hot pointer because cold_handle IS NULL → they
@@ -1864,6 +1882,42 @@ mod tests {
             }
         }
         (store, dir, clips_dir)
+    }
+
+    /// SPEC-202 — a hard evict of a held clip is a pressure delete of a
+    /// held clip, not a loss; a hard evict of a selected one is neither.
+    #[tokio::test]
+    async fn evict_one_counts_a_held_clip_as_a_pressure_delete() {
+        let (store, _dir, clips_dir) = build_store_with_mixed_clips(2, 0, 3).await;
+        let bus: Arc<dyn Bus> = Arc::new(nexus_bus::BroadcastBus::new(64));
+        let t0 = chrono::Utc::now() - chrono::Duration::minutes(1);
+        store
+            .write_cold_replica(
+                None,
+                0,
+                nexus_store::UploadSelection::RuleMatches,
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap();
+        let mut cursor = 0usize;
+
+        evict_one(&store, &clips_dir, &bus, &mut cursor)
+            .await
+            .unwrap();
+        assert_eq!(store.held_pressure_deleted_since(t0).await.unwrap(), 1);
+
+        let next = store
+            .find_hard_evict_candidate(2, chrono::Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(store.bump_clip_priority(next.id, 1).await.unwrap());
+        evict_one(&store, &clips_dir, &bus, &mut cursor)
+            .await
+            .unwrap();
+        assert!(store.get_clip(next.id).await.unwrap().is_none());
+        assert_eq!(store.held_pressure_deleted_since(t0).await.unwrap(), 1);
     }
 
     /// Soft-evict prefers cold-replicated clips: file is removed,

@@ -31,8 +31,9 @@ pub use entity::{EntityLocalRecord, EntityLocalUpsert};
 pub use fleet::{FleetManagedMarker, FleetMarkerWrite};
 pub use motion::{
     ClipClose, ClipColdMark, ClipDamage, ClipId, ClipRow, ColdReplicaRow, ColdReplicaStats,
-    DeleteBackendError, MotionEventId, MotionEventKind, MotionEventRow, MotionHistogramBucket,
-    NewClip, NewMotionEvent, PerCameraClipStats, StorageBackendRow, UploadSelection,
+    DeleteBackendError, DeletedClip, MotionEventId, MotionEventKind, MotionEventRow,
+    MotionHistogramBucket, NewClip, NewMotionEvent, PerCameraClipStats, StorageBackendRow,
+    UploadSelection,
 };
 pub use outbox::{OutboxRow, OutboxSinkCounts, OutboxStatus, SuppressionReason};
 pub use recording_activity::{RecordingActivityEpisode, RecordingActivityMinute};

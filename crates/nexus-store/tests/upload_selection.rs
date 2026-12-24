@@ -438,3 +438,163 @@ async fn ready_partition_equals_the_uploader_selection() {
     assert!(snap.ordinary.held.unwrap().count > 0);
     assert!(!selected.is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// Accounting for held clips.
+// ---------------------------------------------------------------------------
+
+/// A closed clip on camera 1 that started `ago` minutes before now and
+/// lasted five minutes.
+async fn recent(store: &Store, ago: i64) -> i64 {
+    let start = Utc::now() - Duration::minutes(ago);
+    clip(store, 1, start, Some(start + Duration::minutes(5))).await
+}
+
+/// The 1 h window ordinary counters, with the current minute inside it.
+async fn hour(store: &Store) -> nexus_store::DeliveryCounters {
+    let snap = store
+        .recording_delivery_stats(|| Utc::now() + Duration::minutes(2), None)
+        .await
+        .unwrap();
+    snap.windows[0].core.ordinary
+}
+
+async fn evictions(store: &Store) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM motion_clip_evictions")
+        .fetch_one(store.pool())
+        .await
+        .unwrap()
+}
+
+fn mark() -> nexus_store::ClipColdMark {
+    nexus_store::ClipColdMark {
+        cold_handle: "cold".into(),
+        cold_path: "c.mp4".into(),
+        cold_uploaded_at: Utc::now() - Duration::minutes(1),
+    }
+}
+
+async fn cold_backend(store: &Store) {
+    store
+        .upsert_storage_backend("cold", "lan", "{\"root\":\"/tmp/c\"}")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn finalizing_a_held_clip_counts_generated_and_held_bytes() {
+    let (store, _dir) = open_store().await;
+    rule_matches(&store).await;
+    recent(&store, 30).await;
+    let w = hour(&store).await;
+    assert_eq!((w.generated_bytes, w.held_bytes), (SIZE, SIZE));
+}
+
+#[tokio::test]
+async fn finalizing_a_selected_clip_counts_no_held_bytes() {
+    let (store, _dir) = open_store().await;
+    recent(&store, 30).await;
+    rule_matches(&store).await;
+    let start = Utc::now() - Duration::minutes(20);
+    let a = clip(&store, 1, start, None).await;
+    event(&store, 1, Some(a), true).await;
+    close(&store, a, start, start + Duration::minutes(5)).await;
+    let w = hour(&store).await;
+    assert_eq!((w.generated_bytes, w.held_bytes), (2 * SIZE, 0));
+}
+
+#[tokio::test]
+async fn delivering_a_clip_that_was_counted_as_held_releases_its_bytes() {
+    let (store, _dir) = open_store().await;
+    cold_backend(&store).await;
+    rule_matches(&store).await;
+    let lead_up = recent(&store, 30).await;
+    assert_eq!(hour(&store).await.held_bytes, SIZE);
+    let start = Utc::now() - Duration::minutes(25);
+    let matched = clip(&store, 1, start, None).await;
+    event(&store, 1, Some(matched), true).await;
+    assert!(pending(&store).await.contains(&lead_up));
+
+    store.mark_cold_replicated(lead_up, &mark()).await.unwrap();
+    store.mark_cold_replicated(lead_up, &mark()).await.unwrap();
+    let w = hour(&store).await;
+    assert_eq!(w.held_released_bytes, SIZE, "counted once");
+    assert_eq!(w.delivered_bytes, SIZE);
+}
+
+#[tokio::test]
+async fn delivering_a_clip_that_was_never_held_releases_nothing() {
+    let (store, _dir) = open_store().await;
+    cold_backend(&store).await;
+    let a = recent(&store, 30).await;
+    store.mark_cold_replicated(a, &mark()).await.unwrap();
+    let w = hour(&store).await;
+    assert_eq!((w.delivered_bytes, w.held_released_bytes), (SIZE, 0));
+}
+
+#[tokio::test]
+async fn deleting_a_held_clip_is_not_a_loss() {
+    let (store, _dir) = open_store().await;
+    rule_matches(&store).await;
+    let a = recent(&store, 30).await;
+    let deleted = store.cascade_delete_clip_metadata(a).await.unwrap();
+    assert_eq!(
+        deleted,
+        nexus_store::DeletedClip {
+            camera_id: 1,
+            size_bytes: SIZE,
+            held: true
+        }
+    );
+    assert_eq!(hour(&store).await.evicted_before_upload_count, 0);
+    assert_eq!(evictions(&store).await, 0);
+}
+
+#[tokio::test]
+async fn deleting_a_matched_undelivered_clip_is_still_a_loss() {
+    let (store, _dir) = open_store().await;
+    rule_matches(&store).await;
+    let a = recent(&store, 30).await;
+    event(&store, 1, Some(a), true).await;
+    let deleted = store.cascade_delete_clip_metadata(a).await.unwrap();
+    assert!(!deleted.held, "the gate is read before the cascade");
+    assert_eq!(hour(&store).await.evicted_before_upload_count, 1);
+    assert_eq!(evictions(&store).await, 1);
+}
+
+#[tokio::test]
+async fn deleting_a_neighbour_selected_undelivered_clip_is_still_a_loss() {
+    let (store, _dir) = open_store().await;
+    rule_matches(&store).await;
+    let start = Utc::now() - Duration::minutes(30);
+    let lead_up = clip(&store, 1, start, Some(start + Duration::minutes(5))).await;
+    let matched = clip(
+        &store,
+        1,
+        start + Duration::minutes(5),
+        Some(start + Duration::minutes(10)),
+    )
+    .await;
+    event(&store, 1, Some(matched), true).await;
+    let deleted = store.cascade_delete_clip_metadata(lead_up).await.unwrap();
+    assert!(!deleted.held);
+    assert_eq!(hour(&store).await.evicted_before_upload_count, 1);
+    assert_eq!(evictions(&store).await, 1);
+}
+
+#[tokio::test]
+async fn pressure_deletes_of_held_clips_are_counted() {
+    let (store, _dir) = open_store().await;
+    let t0 = Utc::now() - Duration::minutes(1);
+    assert_eq!(store.held_pressure_deleted_since(t0).await.unwrap(), 0);
+    store
+        .record_held_pressure_delete(1, Utc::now())
+        .await
+        .unwrap();
+    store
+        .record_held_pressure_delete(2, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(store.held_pressure_deleted_since(t0).await.unwrap(), 2);
+    assert_eq!(hour(&store).await.held_pressure_deleted_count, 2);
+}

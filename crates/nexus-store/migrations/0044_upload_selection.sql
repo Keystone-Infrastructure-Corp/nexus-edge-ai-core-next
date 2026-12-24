@@ -11,3 +11,15 @@
 ALTER TABLE storage_cold_replica ADD COLUMN upload_selection TEXT NOT NULL DEFAULT 'all'
     CHECK (upload_selection IN ('all', 'rule_matches'));
 ALTER TABLE storage_cold_replica ADD COLUMN upload_all_since TEXT;
+
+-- Held accounting, beside the SPEC-090 counters (minute buckets):
+--   * `held_bytes`                  — finalized bytes the selection held.
+--   * `held_released_bytes`         — bytes of clips counted held that were
+--                                     delivered after all (at delivery).
+--   * `held_pressure_deleted_count` — held clips deleted by disk pressure.
+-- A held clip deleted is not a loss: never `evicted_before_upload_*`.
+ALTER TABLE recording_minute_buckets ADD COLUMN held_bytes INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE recording_minute_buckets ADD COLUMN held_released_bytes INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE recording_minute_buckets ADD COLUMN held_pressure_deleted_count INTEGER NOT NULL DEFAULT 0;
+-- Idempotent marker, as `acct_generated`: the clip's bytes are in `held_bytes`.
+ALTER TABLE motion_clips ADD COLUMN acct_held INTEGER NOT NULL DEFAULT 0;

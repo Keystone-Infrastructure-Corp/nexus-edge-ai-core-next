@@ -447,6 +447,12 @@ pub struct DeliveryCounters {
     pub evicted_before_upload_bytes: i64,
     /// Clips evicted undelivered, including any of unknown size.
     pub evicted_before_upload_count: i64,
+    /// SPEC-202 — finalized bytes the upload selection held on the core.
+    pub held_bytes: i64,
+    /// Bytes of clips counted in `held_bytes` that were delivered after all.
+    pub held_released_bytes: i64,
+    /// Held clips deleted under disk pressure (not a loss).
+    pub held_pressure_deleted_count: i64,
 }
 
 impl DeliveryCounters {
@@ -461,6 +467,9 @@ impl DeliveryCounters {
         self.failure_count += o.failure_count;
         self.evicted_before_upload_bytes += o.evicted_before_upload_bytes;
         self.evicted_before_upload_count += o.evicted_before_upload_count;
+        self.held_bytes += o.held_bytes;
+        self.held_released_bytes += o.held_released_bytes;
+        self.held_pressure_deleted_count += o.held_pressure_deleted_count;
     }
 
     pub(crate) fn generated(size_bytes: i64, duration_ms: i64) -> Self {
@@ -559,8 +568,9 @@ pub(crate) async fn add_to_bucket(
              (minute_utc, camera_id, source_kind, generated_bytes,
               generated_unknown_size_count, recorded_ms, delivered_bytes,
               delivered_unknown_size_count, attempted_bytes, retry_count,
-              failure_count, evicted_before_upload_bytes, evicted_before_upload_count)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              failure_count, evicted_before_upload_bytes, evicted_before_upload_count,
+              held_bytes, held_released_bytes, held_pressure_deleted_count)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (minute_utc, camera_id, source_kind) DO UPDATE SET
              generated_bytes = generated_bytes + excluded.generated_bytes,
              generated_unknown_size_count =
@@ -575,7 +585,11 @@ pub(crate) async fn add_to_bucket(
              evicted_before_upload_bytes =
                  evicted_before_upload_bytes + excluded.evicted_before_upload_bytes,
              evicted_before_upload_count =
-                 evicted_before_upload_count + excluded.evicted_before_upload_count",
+                 evicted_before_upload_count + excluded.evicted_before_upload_count,
+             held_bytes = held_bytes + excluded.held_bytes,
+             held_released_bytes = held_released_bytes + excluded.held_released_bytes,
+             held_pressure_deleted_count =
+                 held_pressure_deleted_count + excluded.held_pressure_deleted_count",
     )
     .bind(minute)
     .bind(camera_id)
@@ -590,6 +604,9 @@ pub(crate) async fn add_to_bucket(
     .bind(d.failure_count)
     .bind(d.evicted_before_upload_bytes)
     .bind(d.evicted_before_upload_count)
+    .bind(d.held_bytes)
+    .bind(d.held_released_bytes)
+    .bind(d.held_pressure_deleted_count)
     .execute(&mut *conn)
     .await?;
     let cutoff = minute.min(horizon.timestamp().div_euclid(60) * 60) - BUCKET_RETENTION_SECS;
@@ -648,7 +665,8 @@ pub(crate) async fn take_back_loss(
 const COUNTER_SUMS: &str = "SUM(generated_bytes), SUM(generated_unknown_size_count),
     SUM(recorded_ms), SUM(delivered_bytes), SUM(delivered_unknown_size_count),
     SUM(attempted_bytes), SUM(retry_count), SUM(failure_count),
-    SUM(evicted_before_upload_bytes), SUM(evicted_before_upload_count)";
+    SUM(evicted_before_upload_bytes), SUM(evicted_before_upload_count),
+    SUM(held_bytes), SUM(held_released_bytes), SUM(held_pressure_deleted_count)";
 
 impl Store {
     /// SPEC-090 — notice a wall-clock discontinuity: the wall clock moved
@@ -803,6 +821,48 @@ impl Store {
         add_to_bucket(self, &mut tx, row.get(0), source, at, &counters).await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    /// SPEC-202 — count one held clip of `camera_id` deleted under disk
+    /// pressure at `at`. The pressure evictors call it when
+    /// [`Store::cascade_delete_clip_metadata`] reports the clip held; an
+    /// age delete is not counted.
+    pub async fn record_held_pressure_delete(
+        &self,
+        camera_id: CameraId,
+        at: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let counters = DeliveryCounters {
+            held_pressure_deleted_count: 1,
+            ..DeliveryCounters::default()
+        };
+        add_to_bucket(
+            self,
+            &mut tx,
+            camera_id,
+            RecordingSource::Ordinary,
+            at,
+            &counters,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Held clips deleted under disk pressure in the buckets from the
+    /// minute holding `since` on (within bucket retention).
+    pub async fn held_pressure_deleted_since(
+        &self,
+        since: DateTime<Utc>,
+    ) -> Result<i64, StoreError> {
+        Ok(sqlx::query_scalar(
+            "SELECT COALESCE(SUM(held_pressure_deleted_count), 0)
+               FROM recording_minute_buckets WHERE minute_utc >= ?",
+        )
+        .bind(since.timestamp().div_euclid(60) * 60)
+        .fetch_one(&self.pool)
+        .await?)
     }
 
     /// The enrolled core's upload floor, for eviction accounting. A failed
@@ -1070,6 +1130,9 @@ async fn bucket_sums(
             failure_count: r.get(9),
             evicted_before_upload_bytes: r.get(10),
             evicted_before_upload_count: r.get(11),
+            held_bytes: r.get(12),
+            held_released_bytes: r.get(13),
+            held_pressure_deleted_count: r.get(14),
         };
         let cam = cameras.entry(r.get(0)).or_default();
         let (cam_slot, core_slot) = match r.get::<&str, _>(1) {

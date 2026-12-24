@@ -301,6 +301,15 @@ pub struct ColdReplicaStats {
     pub held_bytes: i64,
 }
 
+/// What [`Store::cascade_delete_clip_metadata`] deleted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeletedClip {
+    pub camera_id: CameraId,
+    pub size_bytes: i64,
+    /// Queued and not selected for upload (SPEC-202): not counted a loss.
+    pub held: bool,
+}
+
 /// Failure modes for [`Store::delete_storage_backend`]. The store
 /// rejects deletion when removing the row would either violate the
 /// `ON DELETE RESTRICT` FK on `motion_clips` or strand the
@@ -575,17 +584,21 @@ impl Store {
         if res.rows_affected() == 0 {
             return Err(StoreError::NotFound(format!("motion_clip id={clip_id}")));
         }
-        // SPEC-090 — count generation once, at the first finalization.
-        let counted = sqlx::query(
-            "UPDATE motion_clips SET acct_generated = 1
+        // SPEC-090 — count generation once, at the first finalization;
+        // SPEC-202 — and its bytes as held when the selection holds it then.
+        let counted = sqlx::query(&format!(
+            "UPDATE motion_clips SET acct_generated = 1, acct_held = NOT {SELECTED_GATE}
               WHERE id = ? AND acct_generated = 0
-              RETURNING camera_id, size_bytes, duration_ms",
-        )
+              RETURNING camera_id, size_bytes, duration_ms, acct_held"
+        ))
         .bind(clip_id)
         .fetch_optional(&mut *conn)
         .await?;
         if let Some(r) = counted {
-            let generated = DeliveryCounters::generated(r.get(1), r.get(2));
+            let mut generated = DeliveryCounters::generated(r.get(1), r.get(2));
+            if r.get::<bool, _>(3) {
+                generated.held_bytes = generated.generated_bytes;
+            }
             add_to_bucket(
                 self,
                 conn,
@@ -722,13 +735,19 @@ impl Store {
     /// same transaction, and that loss is recorded in
     /// `motion_clip_evictions` so a PUT that already read the clip can
     /// take it back (see [`Self::mark_cold_uploaded`]).
-    pub async fn cascade_delete_clip_metadata(&self, clip_id: ClipId) -> Result<(), StoreError> {
+    pub async fn cascade_delete_clip_metadata(
+        &self,
+        clip_id: ClipId,
+    ) -> Result<DeletedClip, StoreError> {
         let floor = self.eviction_floor().await;
         let now = Utc::now();
         let mut tx = self.pool.begin().await?;
+        // SPEC-202 — the gate is read before the DELETE: `events.clip_id`
+        // cascades and `RETURNING` sees the row after it, so a gate read
+        // there never sees the clip's own alert and calls a matched clip held.
         let row = sqlx::query(&format!(
-            "DELETE FROM motion_clips WHERE id = ?1
-             RETURNING camera_id, size_bytes, ({} AND {}) AS lost",
+            "SELECT camera_id, size_bytes, ({} AND {}) AS queued, {SELECTED_GATE} AS selected
+               FROM motion_clips WHERE id = ?1",
             MOTION_GATES.queue, MOTION_GATES.after_floor
         ))
         .bind(clip_id)
@@ -736,7 +755,12 @@ impl Store {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| StoreError::NotFound(format!("motion_clip id={clip_id}")))?;
-        if row.get::<bool, _>(2) {
+        sqlx::query("DELETE FROM motion_clips WHERE id = ?")
+            .bind(clip_id)
+            .execute(&mut *tx)
+            .await?;
+        let (queued, selected) = (row.get::<bool, _>(2), row.get::<bool, _>(3));
+        if queued && selected {
             let evicted = DeliveryCounters::evicted(row.get(1));
             add_to_bucket(
                 self,
@@ -759,7 +783,11 @@ impl Store {
             .await?;
         }
         tx.commit().await?;
-        Ok(())
+        Ok(DeletedClip {
+            camera_id: row.get(0),
+            size_bytes: row.get(1),
+            held: queued && !selected,
+        })
     }
 
     /// Clip rows older than the supplied cutoff, oldest-first. Used by
@@ -1300,11 +1328,12 @@ impl Store {
             sqlx::query(
                 "UPDATE motion_clips SET acct_delivered = 1
                   WHERE id = ? AND acct_delivered = 0
-                  RETURNING camera_id, size_bytes",
+                  RETURNING camera_id, size_bytes, acct_held",
             )
             .bind(clip_id)
             .fetch_optional(&mut *tx)
             .await?
+            .map(|r| (r.get(0), r.get(1), r.get::<bool, _>(2)))
         } else {
             let lost = sqlx::query(
                 "DELETE FROM motion_clip_evictions WHERE clip_id = ?
@@ -1322,14 +1351,18 @@ impl Store {
                 lost.get(1),
             )
             .await?;
-            Some(lost)
+            Some((lost.get(0), lost.get(1), false))
         };
-        if let Some(r) = counted {
-            let delivered = DeliveryCounters::delivered(payload_bytes.unwrap_or_else(|| r.get(1)));
+        if let Some((camera_id, size_bytes, held)) = counted {
+            let mut delivered = DeliveryCounters::delivered(payload_bytes.unwrap_or(size_bytes));
+            if held {
+                // shortcut: released bytes are counted at delivery, not when the clip became selected; a fetched backlog that spans a window reads as not catching up while it drains
+                delivered.held_released_bytes = size_bytes.max(0);
+            }
             add_to_bucket(
                 self,
                 &mut tx,
-                r.get(0),
+                camera_id,
                 RecordingSource::Ordinary,
                 mark.cold_uploaded_at,
                 &delivered,
