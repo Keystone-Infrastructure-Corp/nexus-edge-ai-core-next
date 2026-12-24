@@ -596,3 +596,26 @@ async fn pressure_deletes_of_held_clips_are_counted() {
     assert_eq!(store.held_pressure_deleted_since(t0).await.unwrap(), 2);
     assert_eq!(hour(&store).await.held_pressure_deleted_count, 2);
 }
+
+/// BUG-334 class: the delete reads the gate before it writes, so its
+/// transaction must take the write lock up front. A deferred one fails
+/// with SQLITE_BUSY_SNAPSHOT when another delete commits in between.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_deletes_all_succeed() {
+    let (store, _dir) = open_store().await;
+    let mut ids = Vec::new();
+    for i in 0..48 {
+        let started = at(10, 0, 0) + Duration::minutes(i);
+        ids.push(clip(&store, 1, started, Some(started + Duration::seconds(50))).await);
+    }
+    let deletes: Vec<_> = ids
+        .into_iter()
+        .map(|id| {
+            let store = store.clone();
+            tokio::spawn(async move { store.cascade_delete_clip_metadata(id).await })
+        })
+        .collect();
+    for delete in deletes {
+        delete.await.unwrap().expect("a concurrent delete");
+    }
+}

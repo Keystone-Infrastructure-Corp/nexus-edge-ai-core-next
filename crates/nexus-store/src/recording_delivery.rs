@@ -320,9 +320,9 @@ pub(crate) const SELECTED_GATE: &str = "(priority >= 1
                AND n.id <> motion_clips.id
                AND EXISTS (SELECT 1 FROM events e WHERE e.clip_id = n.id AND e.alerted = 1)
                AND (   (julianday(n.started_at) - julianday(motion_clips.ended_at)) * 86400.0
-                         BETWEEN -10.001 AND 30.001      -- n follows: this clip is the lead-up
+                         BETWEEN -10.001 AND 30.001      /* n follows: this clip is the lead-up */
                     OR (julianday(motion_clips.started_at) - julianday(n.ended_at)) * 86400.0
-                         BETWEEN -10.001 AND 30.001)))   -- n precedes: this clip is the aftermath
+                         BETWEEN -10.001 AND 30.001)))   /* n precedes: this clip is the aftermath */
 ";
 
 pub(crate) const MOTION_GATES: QueueGates = QueueGates {

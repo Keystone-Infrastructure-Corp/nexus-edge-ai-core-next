@@ -741,7 +741,8 @@ impl Store {
     ) -> Result<DeletedClip, StoreError> {
         let floor = self.eviction_floor().await;
         let now = Utc::now();
-        let mut tx = self.pool.begin().await?;
+        // Read-then-write, so the write lock is taken up front (BUG-334).
+        let mut tx = self.begin_tx().await?;
         // SPEC-202 — the gate is read before the DELETE: `events.clip_id`
         // cascades and `RETURNING` sees the row after it, so a gate read
         // there never sees the clip's own alert and calls a matched clip held.
