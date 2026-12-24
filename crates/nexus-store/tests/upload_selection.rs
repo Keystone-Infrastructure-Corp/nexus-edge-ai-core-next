@@ -599,7 +599,7 @@ async fn pressure_deletes_of_held_clips_are_counted() {
 
 /// BUG-334 class: the delete reads the gate before it writes, so its
 /// transaction must take the write lock up front. A deferred one fails
-/// with SQLITE_BUSY_SNAPSHOT when another delete commits in between.
+/// with SQLITE_BUSY (or BUSY_SNAPSHOT) when another delete writes in between.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_deletes_all_succeed() {
     let (store, _dir) = open_store().await;
