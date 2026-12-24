@@ -190,6 +190,26 @@ pub struct CameraRosterPayload {
     pub snapshot_at: Timestamp,
 }
 
+/// Edge → Cloud. SPEC-203. A closed motion clip the core's upload selection is holding on the core: indexed in `held_clips`, not uploaded. Idempotent on `(core_id, edge_clip_id)`; writes nothing when the clip is already stored. Acknowledged with `clip_replicated_ack`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClipHeldPayload {
+    /// Per-core integer id (matches cameras.edge_camera_id).
+    pub camera_id: u64,
+    pub duration_ms: u64,
+    /// Core-local clip id, the same id a later clip_replicated carries.
+    pub edge_clip_id: String,
+    pub sha256_hex: String,
+    pub size_bytes: u64,
+    pub started_at: Timestamp,
+    /// Milliseconds between the stills in `stills_blob_url`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub still_interval_ms: Option<u64>,
+    /// Optional preview stills blob for the clip. Same SAS-issuing host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stills_blob_url: Option<String>,
+}
+
 /// Cloud → Edge. Reply to clip_replicated. Mirrors AlertAckPayload semantics — permanent_failure tells the edge outbox to mark the row suppressed (e.g. unknown camera_id, signature_invalid).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -453,9 +473,37 @@ pub struct HeartbeatPayload {
     /// Phase 7: OTA-update status block. Omitted by pre-Phase-7 edges.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release: Option<ReleaseStatus>,
+    /// Seconds since the running engine image started. It resets on every engine restart, including the in-place self-exec restart, and never when the tunnel reconnects: the cloud reads a decrease as a restart (core.restarted.unexpected, BUG-339).
     pub uptime_s: u64,
     /// Engine semver, e.g. "0.5.0".
     pub version: String,
+}
+
+/// One camera's entry in held_clips_state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeldCameraState {
+    pub camera_id: u64,
+    pub held_bytes: u64,
+    pub held_count: u64,
+    /// Oldest held clip; omitted when none is held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_held_started_at: Option<Timestamp>,
+    /// Oldest closed motion clip whose upload the cloud has not acknowledged; omitted when there is none, and the cloud then prunes every held row for the camera. The prune watermark.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_local_started_at: Option<Timestamp>,
+}
+
+/// Edge → Cloud. SPEC-203. What the core holds, per camera. Sent when it changed and at least once an hour. The cloud prunes `held_clips` rows older than each camera's `oldest_local_started_at` and stores the rest on the core row. No acknowledgement.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeldClipsStatePayload {
+    pub cameras: Vec<HeldCameraState>,
+    /// Held clips deleted by disk pressure in the last 24 hours.
+    pub pressure_deleted_24h: u64,
+    /// The core's motion clip retention.
+    pub retention_days: u64,
+    pub upload_selection: UploadSelection,
 }
 
 /// Phase 10 (additive on v=1). One ICE server for a WebRTC session, shaped like the browser RTCIceServer dict. STUN entries carry only `urls`; TURN entries additionally carry ephemeral HMAC `username` / `credential` (30-min TTL) minted by the api-gateway from the coturn static-auth-secret.
@@ -648,6 +696,9 @@ pub struct RpcCallPayload {
 pub struct RpcErrorBody {
     pub error: String,
     pub message: String,
+    /// Optional machine-readable cause, where one status covers several. The edge sets it on expedite refusals: clip_not_found, already_replicated, still_recording, not_hashed (WIRE_PROTOCOL.md §4.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// Edge → Cloud. Reply to an rpc_call. Uses envelope.in_reply_to to bind to the original.
@@ -868,6 +919,14 @@ pub struct UpdateRollbackPayload {
     pub reason: String,
 }
 
+/// SPEC-202. Which closed motion clips a core uploads on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UploadSelection {
+    All,
+    RuleMatches,
+}
+
 pub type Uuid = String;
 
 /// Phase 8.2 — lifecycle of a behavior-verified alert. Edge fires `candidate`; cloud verifier advances it. A N-1 edge that omits the field is treated as `verified` (legacy rule-engine alerts predate the verifier).
@@ -907,6 +966,8 @@ pub enum EnvelopeBody {
     AlertAck(AlertAckPayload),
     ClipReplicated(ClipReplicatedPayload),
     ClipReplicatedAck(ClipReplicatedAckPayload),
+    ClipHeld(ClipHeldPayload),
+    HeldClipsState(HeldClipsStatePayload),
     EntitlementUpdate(EntitlementUpdatePayload),
     RpcCall(RpcCallPayload),
     RpcResponse(RpcResponsePayload),
