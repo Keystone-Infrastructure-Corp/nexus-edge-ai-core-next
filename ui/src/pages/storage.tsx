@@ -411,7 +411,13 @@ function ColdReplicaCard({ data }: { data: StorageResponse }) {
               role="switch"
               checked={metered}
               onChange={(e) => meteredMutation.mutate(e.target.checked)}
-              disabled={!cloudActive || !isAdmin || meteredMutation.isPending}
+              disabled={
+                !cloudActive ||
+                !isAdmin ||
+                meteredMutation.isPending ||
+                // A backend change in flight would be undone by resending the old handle.
+                activateMutation.isPending
+              }
               aria-busy={meteredMutation.isPending}
               aria-describedby={meteredHelp ? "cold-metered-help" : undefined}
               className="h-4 w-4 rounded border-border disabled:cursor-not-allowed disabled:opacity-50"

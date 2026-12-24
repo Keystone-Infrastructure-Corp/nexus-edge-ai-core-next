@@ -4478,8 +4478,8 @@ async fn put_storage_cold(
         .map(str::parse::<UploadSelection>)
         .transpose()
         .map_err(|e| bad(e.to_string()))?;
-    // `azure_blob` rows come only from the cloud tunnel, so this kind
-    // cannot change before the write below.
+    // Read from the store, not the runtime registry, so this holds with the
+    // tunnel down. Only the cloud tunnel writes `azure_blob` rows.
     let cloud = match req.handle.as_deref() {
         Some(h) => s
             .store
