@@ -11,8 +11,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use nexus_cloud_protocol::v1::{
-    AlertPayload, ClipReplicatedPayload, DiagReadyPayload, EntitySightingBatchPayload,
-    EntitySightingPayload, Envelope, EnvelopeBody, EnvelopeMeta, LbrFramePayload, TraceContext,
+    AlertPayload, ClipHeldPayload, ClipReplicatedPayload, DiagReadyPayload,
+    EntitySightingBatchPayload, EntitySightingPayload, Envelope, EnvelopeBody, EnvelopeMeta,
+    HeldCameraState, HeldClipsStatePayload, LbrFramePayload, TraceContext, UploadSelection,
     VerificationState,
 };
 use uuid::Uuid;
@@ -299,6 +300,67 @@ pub fn build_clip_replicated_envelope(clip: ClipReplicatedProjection) -> Envelop
             trace: None,
         },
         body: EnvelopeBody::ClipReplicated(payload),
+    }
+}
+
+/// SPEC-203 — a closed motion clip the upload selection holds on the
+/// core, announced so the cloud can index it without the bytes.
+#[derive(Debug, Clone)]
+pub struct ClipHeldProjection {
+    /// Core-local clip id, the same id a later `clip_replicated` carries.
+    pub edge_clip_id: String,
+    pub camera_id: u64,
+    pub started_at: DateTime<Utc>,
+    pub duration_ms: u64,
+    pub size_bytes: u64,
+    pub sha256_hex: String,
+    pub stills_blob_url: Option<String>,
+    pub still_interval_ms: Option<u32>,
+}
+
+/// SPEC-203 — `clip_held`, acknowledged with `clip_replicated_ack`.
+#[must_use]
+pub fn build_clip_held_envelope(p: &ClipHeldProjection) -> Envelope {
+    envelope(EnvelopeBody::ClipHeld(ClipHeldPayload {
+        camera_id: p.camera_id,
+        duration_ms: p.duration_ms,
+        edge_clip_id: p.edge_clip_id.clone(),
+        sha256_hex: p.sha256_hex.clone(),
+        size_bytes: p.size_bytes,
+        started_at: p.started_at.to_rfc3339(),
+        still_interval_ms: p.still_interval_ms.map(u64::from),
+        stills_blob_url: p.stills_blob_url.clone(),
+    }))
+}
+
+/// SPEC-203 — `held_clips_state`: what the core holds, per camera.
+#[must_use]
+pub fn build_held_clips_state_envelope(
+    selection: UploadSelection,
+    retention_days: u32,
+    pressure_deleted_24h: i64,
+    cameras: &[HeldCameraState],
+) -> Envelope {
+    envelope(EnvelopeBody::HeldClipsState(HeldClipsStatePayload {
+        cameras: cameras.to_vec(),
+        pressure_deleted_24h: u64::try_from(pressure_deleted_24h).unwrap_or(0),
+        retention_days: u64::from(retention_days),
+        upload_selection: selection,
+    }))
+}
+
+/// A fresh v1 edge-originated envelope around `body`.
+fn envelope(body: EnvelopeBody) -> Envelope {
+    Envelope {
+        meta: EnvelopeMeta {
+            v: 1,
+            id: Uuid::now_v7().to_string(),
+            ts: Utc::now().to_rfc3339(),
+            in_reply_to: None,
+            seq: None,
+            trace: None,
+        },
+        body,
     }
 }
 
@@ -682,6 +744,80 @@ mod tests {
             }
             other => panic!("expected ClipReplicated, got {other:?}"),
         }
+    }
+
+    /// SPEC-203 — a held clip goes up as `clip_held`, stills omitted when unset.
+    #[test]
+    fn clip_held_envelope_carries_the_clip_metadata() {
+        let env = build_clip_held_envelope(&ClipHeldProjection {
+            edge_clip_id: "42".into(),
+            camera_id: 3,
+            started_at: DateTime::parse_from_rfc3339("2026-12-01T10:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+            duration_ms: 30_000,
+            size_bytes: 1_234,
+            sha256_hex: "a".repeat(64),
+            stills_blob_url: None,
+            still_interval_ms: None,
+        });
+        assert_eq!(env.meta.v, 1);
+        let json = serde_json::to_value(&env).unwrap();
+        assert_eq!(json["kind"], "clip_held");
+        assert_eq!(
+            json["payload"],
+            serde_json::json!({
+                "edge_clip_id": "42",
+                "camera_id": 3,
+                "started_at": "2026-12-01T10:00:00+00:00",
+                "duration_ms": 30_000,
+                "size_bytes": 1_234,
+                "sha256_hex": "a".repeat(64),
+            })
+        );
+    }
+
+    /// SPEC-203 — the state report; a camera with nothing local omits both
+    /// timestamps, which the cloud reads as null.
+    #[test]
+    fn held_clips_state_envelope_lists_every_camera() {
+        let cameras = [
+            HeldCameraState {
+                camera_id: 1,
+                held_bytes: 2_000,
+                held_count: 2,
+                oldest_held_started_at: Some("2026-12-01T10:00:00+00:00".into()),
+                oldest_local_started_at: Some("2026-12-01T09:52:00+00:00".into()),
+            },
+            HeldCameraState {
+                camera_id: 2,
+                held_bytes: 0,
+                held_count: 0,
+                oldest_held_started_at: None,
+                oldest_local_started_at: None,
+            },
+        ];
+        let env = build_held_clips_state_envelope(UploadSelection::RuleMatches, 30, 4, &cameras);
+        let json = serde_json::to_value(&env).unwrap();
+        assert_eq!(json["kind"], "held_clips_state");
+        assert_eq!(
+            json["payload"],
+            serde_json::json!({
+                "upload_selection": "rule_matches",
+                "retention_days": 30,
+                "pressure_deleted_24h": 4,
+                "cameras": [
+                    {
+                        "camera_id": 1,
+                        "held_bytes": 2_000,
+                        "held_count": 2,
+                        "oldest_held_started_at": "2026-12-01T10:00:00+00:00",
+                        "oldest_local_started_at": "2026-12-01T09:52:00+00:00",
+                    },
+                    {"camera_id": 2, "held_bytes": 0, "held_count": 0},
+                ],
+            })
+        );
     }
 
     #[tokio::test]

@@ -301,6 +301,18 @@ pub struct ColdReplicaStats {
     pub held_bytes: i64,
 }
 
+/// SPEC-203 — one camera's entry in the core's held-clip state report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldCameraState {
+    pub camera_id: CameraId,
+    /// Oldest closed motion clip whose upload the cloud has not
+    /// acknowledged: the cloud prunes held rows older than this.
+    pub oldest_local_started_at: Option<DateTime<Utc>>,
+    pub oldest_held_started_at: Option<DateTime<Utc>>,
+    pub held_count: i64,
+    pub held_bytes: i64,
+}
+
 /// What [`Store::cascade_delete_clip_metadata`] deleted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeletedClip {
@@ -1384,7 +1396,7 @@ impl Store {
     /// enrollment never re-sends it.
     ///
     /// Does NOT advance `cloud_announce_attempts` / `cloud_announce_next_at`
-    /// — a send that then fails must not burn an attempt or push the
+    /// (the first stamp of a blob URL resets them) — a send that then fails must not burn an attempt or push the
     /// backoff out. Call [`Self::record_clip_announce_sent`] once
     /// `send_announce` returns `Ok`.
     pub async fn stamp_clip_announce(
@@ -1393,11 +1405,18 @@ impl Store {
         blob_url: &str,
         announce_id: &str,
     ) -> Result<(), StoreError> {
+        // SPEC-203 — the first blob URL reopens an announce a `clip_held` ack
+        // closed, so `clip_replicated` is sent and retried afresh. SET reads
+        // the old `cloud_blob_url`, so any later re-stamp clears nothing.
         let res = sqlx::query(
             "UPDATE motion_clips
-                SET cloud_blob_url = ?, cloud_announce_id = ?,
+                SET cloud_announced_at = IIF(cloud_blob_url IS NULL, NULL, cloud_announced_at),
+                    cloud_announce_error = IIF(cloud_blob_url IS NULL, NULL, cloud_announce_error),
+                    cloud_announce_attempts = IIF(cloud_blob_url IS NULL, 0, cloud_announce_attempts),
+                    cloud_announce_next_at = IIF(cloud_blob_url IS NULL, NULL, cloud_announce_next_at),
+                    cloud_blob_url = ?1, cloud_announce_id = ?2,
                     cloud_announce_core_id = (SELECT core_id FROM cloud_enrollment WHERE id = 1)
-              WHERE id = ?",
+              WHERE id = ?3",
         )
         .bind(blob_url)
         .bind(announce_id)
@@ -1479,6 +1498,112 @@ impl Store {
                 let url = row.get::<String, _>("cloud_blob_url");
                 let attempts = row.get::<i64, _>("cloud_announce_attempts");
                 clip_row_from_row(row).map(|clip| (clip, url, attempts))
+            })
+            .collect()
+    }
+
+    /// SPEC-203 — held clips whose `clip_held` the cloud has not acked and
+    /// whose backoff has elapsed at `now`, each with its sends so far. A
+    /// clip stamped under another enrollment's core id is never returned.
+    /// Ordered like [`Self::clips_pending_cloud_announce`].
+    pub async fn held_clips_pending_cloud_announce(
+        &self,
+        limit: i64,
+        now: DateTime<Utc>,
+        floor: Option<DateTime<Utc>>,
+    ) -> Result<Vec<(ClipRow, i64)>, StoreError> {
+        let select = CLIP_SELECT_COLUMNS_BASE.replacen(
+            "FROM motion_clips",
+            ", cloud_announce_attempts FROM motion_clips",
+            1,
+        );
+        let rows = sqlx::query(&format!(
+            "{select}
+              WHERE {HELD_WHERE} AND NOT {SELECTED_GATE}
+                AND cloud_blob_url IS NULL
+                AND cloud_announced_at IS NULL
+                AND (cloud_announce_next_at IS NULL OR cloud_announce_next_at <= ?2)
+                AND (cloud_announce_core_id IS NULL
+                     OR cloud_announce_core_id = (SELECT core_id FROM cloud_enrollment WHERE id = 1))
+              ORDER BY cloud_announce_next_at ASC, started_at ASC
+              LIMIT ?3"
+        ))
+        .bind(floor.map(|f| f.to_rfc3339()))
+        .bind(now.to_rfc3339())
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                let attempts = row.get::<i64, _>("cloud_announce_attempts");
+                clip_row_from_row(row).map(|clip| (clip, attempts))
+            })
+            .collect()
+    }
+
+    /// SPEC-203 — record the `meta.id` of the `clip_held` about to announce
+    /// a held clip, and the enrolled core that owns the announce. Like
+    /// [`Self::stamp_clip_announce`], call before the send and
+    /// [`Self::record_clip_announce_sent`] after it.
+    pub async fn stamp_held_clip_announce(
+        &self,
+        clip_id: ClipId,
+        announce_id: &str,
+    ) -> Result<(), StoreError> {
+        let res = sqlx::query(
+            "UPDATE motion_clips
+                SET cloud_announce_id = ?,
+                    cloud_announce_core_id = (SELECT core_id FROM cloud_enrollment WHERE id = 1)
+              WHERE id = ?",
+        )
+        .bind(announce_id)
+        .bind(clip_id)
+        .execute(&self.pool)
+        .await?;
+        if res.rows_affected() == 0 {
+            return Err(StoreError::NotFound(format!("motion_clip id={clip_id}")));
+        }
+        Ok(())
+    }
+
+    /// SPEC-203 — per camera in `cameras`, the oldest closed motion clip
+    /// whose upload the cloud has not acknowledged (held, still uploading,
+    /// or uploaded with `clip_replicated` unacked) and the held totals.
+    /// Clips before `floor` are never sent to the cloud and are left out.
+    pub async fn held_clips_state(
+        &self,
+        floor: Option<DateTime<Utc>>,
+    ) -> Result<Vec<HeldCameraState>, StoreError> {
+        let rows = sqlx::query(&format!(
+            "SELECT c.id,
+                    (SELECT MIN(m.started_at) FROM motion_clips m
+                      WHERE m.camera_id = c.id
+                        AND m.ended_at IS NOT NULL
+                        AND (m.cloud_blob_url IS NULL OR m.cloud_announced_at IS NULL)
+                        AND (?1 IS NULL OR m.started_at >= ?1)) AS oldest_local,
+                    h.oldest_held,
+                    COALESCE(h.held_count, 0) AS held_count,
+                    COALESCE(h.held_bytes, 0) AS held_bytes
+               FROM cameras c
+               LEFT JOIN (SELECT camera_id, MIN(started_at) AS oldest_held,
+                                 COUNT(*) AS held_count, SUM(size_bytes) AS held_bytes
+                            FROM motion_clips WHERE {HELD_WHERE} AND NOT {SELECTED_GATE}
+                           GROUP BY camera_id) h ON h.camera_id = c.id
+              ORDER BY c.id"
+        ))
+        .bind(floor.map(|f| f.to_rfc3339()))
+        .fetch_all(&self.pool)
+        .await?;
+        let ts = |s: Option<String>| s.as_deref().map(parse_ts).transpose();
+        rows.into_iter()
+            .map(|r| {
+                Ok(HeldCameraState {
+                    camera_id: r.get(0),
+                    oldest_local_started_at: ts(r.get(1))?,
+                    oldest_held_started_at: ts(r.get(2))?,
+                    held_count: r.get(3),
+                    held_bytes: r.get(4),
+                })
             })
             .collect()
     }
@@ -2077,6 +2202,14 @@ pub(crate) fn uploader_query() -> String {
         MOTION_GATES.ready_where()
     )
 }
+
+/// SPEC-203 — the `held` partition of the motion upload queue: queued,
+/// hashed, on local media, unquarantined, at or after the floor bound as
+/// `?1`; callers add `AND NOT {SELECTED_GATE}`, unaliased.
+const HELD_WHERE: &str = "cold_handle IS NULL AND ended_at IS NOT NULL
+    AND sha256 IS NOT NULL AND hot_handle IS NOT NULL AND hot_path IS NOT NULL
+    AND cold_quarantined = 0
+    AND (?1 IS NULL OR started_at >= ?1)";
 
 const CLIP_SELECT_COLUMNS_BASE: &str = "SELECT id, camera_id, started_at, ended_at, duration_ms,
             size_bytes, codec, container,
