@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::Row;
 
 use crate::recording_delivery::{
-    add_to_bucket, take_back_loss, DeliveryCounters, RecordingSource, MOTION_GATES,
+    add_to_bucket, take_back_loss, DeliveryCounters, RecordingSource, MOTION_GATES, SELECTED_GATE,
 };
 use crate::{Store, StoreError};
 
@@ -224,6 +224,43 @@ pub struct ColdReplicaRow {
     pub backend_handle: Option<String>,
     pub throttle_bps: i64,
     pub updated_at: DateTime<Utc>,
+    /// SPEC-202 — which closed motion clips the replicator uploads.
+    pub upload_selection: UploadSelection,
+    /// Stamped each time `upload_selection` goes `rule_matches -> all`:
+    /// a held clip that started before it never uploads on its own.
+    pub upload_all_since: Option<DateTime<Utc>>,
+}
+
+/// SPEC-202 — `storage_cold_replica.upload_selection`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UploadSelection {
+    /// Every closed motion clip (the default).
+    All,
+    /// Clips with an alert, the clip directly before and after each, and
+    /// expedited clips; every other clip is held on the core.
+    RuleMatches,
+}
+
+impl UploadSelection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::RuleMatches => "rule_matches",
+        }
+    }
+}
+
+impl std::str::FromStr for UploadSelection {
+    type Err = StoreError;
+
+    fn from_str(s: &str) -> Result<Self, StoreError> {
+        match s {
+            "all" => Ok(Self::All),
+            "rule_matches" => Ok(Self::RuleMatches),
+            other => Err(StoreError::Decode(format!("upload_selection `{other}`"))),
+        }
+    }
 }
 
 /// Aggregate counts over `motion_clips` from the cold-mirror
@@ -258,6 +295,19 @@ pub struct ColdReplicaStats {
     pub replicated_count: i64,
     pub cold_only_count: i64,
     pub lifetime_uploaded_bytes: i64,
+    /// SPEC-202 — closed, hashed, hot-resident, unquarantined clips the
+    /// upload selection holds on the core; not in `pending_count`.
+    pub held_count: i64,
+    pub held_bytes: i64,
+}
+
+/// What [`Store::cascade_delete_clip_metadata`] deleted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeletedClip {
+    pub camera_id: CameraId,
+    pub size_bytes: i64,
+    /// Queued and not selected for upload (SPEC-202): not counted a loss.
+    pub held: bool,
 }
 
 /// Failure modes for [`Store::delete_storage_backend`]. The store
@@ -534,17 +584,21 @@ impl Store {
         if res.rows_affected() == 0 {
             return Err(StoreError::NotFound(format!("motion_clip id={clip_id}")));
         }
-        // SPEC-090 — count generation once, at the first finalization.
-        let counted = sqlx::query(
-            "UPDATE motion_clips SET acct_generated = 1
+        // SPEC-090 — count generation once, at the first finalization;
+        // SPEC-202 — and its bytes as held when the selection holds it then.
+        let counted = sqlx::query(&format!(
+            "UPDATE motion_clips SET acct_generated = 1, acct_held = NOT {SELECTED_GATE}
               WHERE id = ? AND acct_generated = 0
-              RETURNING camera_id, size_bytes, duration_ms",
-        )
+              RETURNING camera_id, size_bytes, duration_ms, acct_held"
+        ))
         .bind(clip_id)
         .fetch_optional(&mut *conn)
         .await?;
         if let Some(r) = counted {
-            let generated = DeliveryCounters::generated(r.get(1), r.get(2));
+            let mut generated = DeliveryCounters::generated(r.get(1), r.get(2));
+            if r.get::<bool, _>(3) {
+                generated.held_bytes = generated.generated_bytes;
+            }
             add_to_bucket(
                 self,
                 conn,
@@ -681,13 +735,20 @@ impl Store {
     /// same transaction, and that loss is recorded in
     /// `motion_clip_evictions` so a PUT that already read the clip can
     /// take it back (see [`Self::mark_cold_uploaded`]).
-    pub async fn cascade_delete_clip_metadata(&self, clip_id: ClipId) -> Result<(), StoreError> {
+    pub async fn cascade_delete_clip_metadata(
+        &self,
+        clip_id: ClipId,
+    ) -> Result<DeletedClip, StoreError> {
         let floor = self.eviction_floor().await;
         let now = Utc::now();
-        let mut tx = self.pool.begin().await?;
+        // Read-then-write, so the write lock is taken up front (BUG-334).
+        let mut tx = self.begin_tx().await?;
+        // SPEC-202 — the gate is read before the DELETE: `events.clip_id`
+        // cascades and `RETURNING` sees the row after it, so a gate read
+        // there never sees the clip's own alert and calls a matched clip held.
         let row = sqlx::query(&format!(
-            "DELETE FROM motion_clips WHERE id = ?1
-             RETURNING camera_id, size_bytes, ({} AND {}) AS lost",
+            "SELECT camera_id, size_bytes, ({} AND {}) AS queued, {SELECTED_GATE} AS selected
+               FROM motion_clips WHERE id = ?1",
             MOTION_GATES.queue, MOTION_GATES.after_floor
         ))
         .bind(clip_id)
@@ -695,7 +756,12 @@ impl Store {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| StoreError::NotFound(format!("motion_clip id={clip_id}")))?;
-        if row.get::<bool, _>(2) {
+        sqlx::query("DELETE FROM motion_clips WHERE id = ?")
+            .bind(clip_id)
+            .execute(&mut *tx)
+            .await?;
+        let (queued, selected) = (row.get::<bool, _>(2), row.get::<bool, _>(3));
+        if queued && selected {
             let evicted = DeliveryCounters::evicted(row.get(1));
             add_to_bucket(
                 self,
@@ -718,7 +784,11 @@ impl Store {
             .await?;
         }
         tx.commit().await?;
-        Ok(())
+        Ok(DeletedClip {
+            camera_id: row.get(0),
+            size_bytes: row.get(1),
+            held: queued && !selected,
+        })
     }
 
     /// Clip rows older than the supplied cutoff, oldest-first. Used by
@@ -1056,18 +1126,12 @@ impl Store {
         // A NULL floor disables the floor gate; otherwise compare
         // against the RFC3339 rendering that matches how `started_at`
         // is stored, so string ordering equals chronological ordering.
-        let rows = sqlx::query(&format!(
-            "{CLIP_SELECT_COLUMNS_BASE}
-              WHERE {}
-              ORDER BY priority DESC, ended_at ASC
-              LIMIT ?3",
-            MOTION_GATES.ready_where()
-        ))
-        .bind(now.to_rfc3339())
-        .bind(floor.map(|f| f.to_rfc3339()))
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await?;
+        let rows = sqlx::query(&uploader_query())
+            .bind(now.to_rfc3339())
+            .bind(floor.map(|f| f.to_rfc3339()))
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?;
         rows.into_iter().map(clip_row_from_row).collect()
     }
 
@@ -1083,7 +1147,7 @@ impl Store {
         &self,
         clip_id: ClipId,
     ) -> Result<Option<u32>, StoreError> {
-        let rows = sqlx::query(
+        let rows = sqlx::query(&format!(
             "SELECT id FROM motion_clips
               WHERE cold_handle IS NULL
                 AND ended_at IS NOT NULL
@@ -1091,8 +1155,9 @@ impl Store {
                 AND hot_handle IS NOT NULL
                 AND hot_path IS NOT NULL
                 AND cold_quarantined = 0
-              ORDER BY priority DESC, ended_at ASC",
-        )
+                AND {SELECTED_GATE}
+              ORDER BY priority DESC, ended_at ASC"
+        ))
         .fetch_all(&self.pool)
         .await?;
         Ok(rows
@@ -1143,7 +1208,7 @@ impl Store {
         camera_id: CameraId,
         new_priority: i64,
     ) -> Result<Option<ClipId>, StoreError> {
-        let Some(row) = sqlx::query(
+        let Some(row) = sqlx::query(&format!(
             "SELECT id FROM motion_clips
               WHERE camera_id = ?
                 AND cold_handle IS NULL
@@ -1152,9 +1217,10 @@ impl Store {
                 AND hot_handle IS NOT NULL
                 AND hot_path IS NOT NULL
                 AND cold_quarantined = 0
+                AND {SELECTED_GATE}
               ORDER BY ended_at DESC
-              LIMIT 1",
-        )
+              LIMIT 1"
+        ))
         .bind(camera_id)
         .fetch_optional(&self.pool)
         .await?
@@ -1174,16 +1240,26 @@ impl Store {
     /// pass with conditional-aggregate filters so it stays O(n) over
     /// the table (no per-bucket subqueries).
     pub async fn cold_replica_stats(&self) -> Result<ColdReplicaStats, StoreError> {
-        let row = sqlx::query(
-            "SELECT
-                COUNT(*) FILTER (
-                    WHERE cold_handle IS NULL
-                      AND ended_at IS NOT NULL
-                      AND sha256 IS NOT NULL
-                      AND hot_handle IS NOT NULL
-                      AND hot_path IS NOT NULL
-                      AND cold_quarantined = 0
-                )                                                 AS pending_count,
+        // `pending_count` and `held_*` are the same unselected-or-selected split.
+        let row = sqlx::query(&format!(
+            "WITH c AS (
+                SELECT *,
+                       (cold_handle IS NULL
+                        AND ended_at IS NOT NULL
+                        AND sha256 IS NOT NULL
+                        AND hot_handle IS NOT NULL
+                        AND hot_path IS NOT NULL
+                        AND cold_quarantined = 0) AS queued,
+                       {SELECTED_GATE} AS selected
+                  FROM motion_clips
+             )
+             SELECT
+                COUNT(*) FILTER (WHERE queued AND selected)       AS pending_count,
+                COUNT(*) FILTER (WHERE queued AND NOT selected)   AS held_count,
+                COALESCE(
+                    SUM(size_bytes) FILTER (WHERE queued AND NOT selected),
+                    0
+                )                                                 AS held_bytes,
                 COUNT(*) FILTER (WHERE cold_handle IS NOT NULL)   AS replicated_count,
                 COUNT(*) FILTER (
                     WHERE cold_handle IS NOT NULL
@@ -1193,8 +1269,8 @@ impl Store {
                     SUM(size_bytes) FILTER (WHERE cold_handle IS NOT NULL),
                     0
                 )                                                 AS lifetime_uploaded_bytes
-              FROM motion_clips",
-        )
+              FROM c"
+        ))
         .fetch_one(&self.pool)
         .await?;
         Ok(ColdReplicaStats {
@@ -1202,6 +1278,8 @@ impl Store {
             replicated_count: row.get::<i64, _>("replicated_count"),
             cold_only_count: row.get::<i64, _>("cold_only_count"),
             lifetime_uploaded_bytes: row.get::<i64, _>("lifetime_uploaded_bytes"),
+            held_count: row.get::<i64, _>("held_count"),
+            held_bytes: row.get::<i64, _>("held_bytes"),
         })
     }
 
@@ -1251,11 +1329,12 @@ impl Store {
             sqlx::query(
                 "UPDATE motion_clips SET acct_delivered = 1
                   WHERE id = ? AND acct_delivered = 0
-                  RETURNING camera_id, size_bytes",
+                  RETURNING camera_id, size_bytes, acct_held",
             )
             .bind(clip_id)
             .fetch_optional(&mut *tx)
             .await?
+            .map(|r| (r.get(0), r.get(1), r.get::<bool, _>(2)))
         } else {
             let lost = sqlx::query(
                 "DELETE FROM motion_clip_evictions WHERE clip_id = ?
@@ -1273,14 +1352,18 @@ impl Store {
                 lost.get(1),
             )
             .await?;
-            Some(lost)
+            Some((lost.get(0), lost.get(1), false))
         };
-        if let Some(r) = counted {
-            let delivered = DeliveryCounters::delivered(payload_bytes.unwrap_or_else(|| r.get(1)));
+        if let Some((camera_id, size_bytes, held)) = counted {
+            let mut delivered = DeliveryCounters::delivered(payload_bytes.unwrap_or(size_bytes));
+            if held {
+                // shortcut: released bytes are counted at delivery, not when the clip became selected; a fetched backlog that spans a window reads as not catching up while it drains
+                delivered.held_released_bytes = size_bytes.max(0);
+            }
             add_to_bucket(
                 self,
                 &mut tx,
-                r.get(0),
+                camera_id,
                 RecordingSource::Ordinary,
                 mark.cold_uploaded_at,
                 &delivered,
@@ -1679,7 +1762,7 @@ impl Store {
     /// never returns `NotFound` on an open store.
     pub async fn read_cold_replica(&self) -> Result<ColdReplicaRow, StoreError> {
         let row = sqlx::query(
-            "SELECT backend_handle, throttle_bps, updated_at
+            "SELECT backend_handle, throttle_bps, updated_at, upload_selection, upload_all_since
                FROM storage_cold_replica WHERE id = 1",
         )
         .fetch_optional(&self.pool)
@@ -1692,6 +1775,11 @@ impl Store {
             backend_handle: row.try_get::<Option<String>, _>(0)?,
             throttle_bps: row.get::<i64, _>(1),
             updated_at,
+            upload_selection: row.get::<String, _>(3).parse()?,
+            upload_all_since: row
+                .get::<Option<String>, _>(4)
+                .map(|s| parse_ts(&s))
+                .transpose()?,
         })
     }
 
@@ -1700,13 +1788,18 @@ impl Store {
     /// `storage_backends` prevents pointing at a non-existent
     /// backend; an `Err(StoreError::Sqlx(_))` carrying SQLite's
     /// constraint message surfaces here for the API layer to map.
+    ///
+    /// SPEC-202 — `upload_selection` going `rule_matches -> all` stamps
+    /// `upload_all_since = now`; any other change leaves it.
     pub async fn write_cold_replica(
         &self,
         backend_handle: Option<&str>,
         throttle_bps: i64,
+        upload_selection: UploadSelection,
+        now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await?;
-        self.write_cold_replica_tx(&mut tx, backend_handle, throttle_bps)
+        self.write_cold_replica_tx(&mut tx, backend_handle, throttle_bps, upload_selection, now)
             .await?;
         tx.commit().await?;
         Ok(())
@@ -1719,16 +1812,24 @@ impl Store {
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         backend_handle: Option<&str>,
         throttle_bps: i64,
+        upload_selection: UploadSelection,
+        now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
+        // `upload_all_since` is written as `started_at` is: the gate compares them as text.
         let res = sqlx::query(
             "UPDATE storage_cold_replica
-                SET backend_handle = ?, throttle_bps = ?,
-                    updated_at = ?
+                SET backend_handle = ?1, throttle_bps = ?2,
+                    updated_at = ?3,
+                    upload_all_since = CASE
+                        WHEN upload_selection = 'rule_matches' AND ?4 = 'all' THEN ?3
+                        ELSE upload_all_since END,
+                    upload_selection = ?4
               WHERE id = 1",
         )
         .bind(backend_handle)
         .bind(throttle_bps)
-        .bind(Utc::now().to_rfc3339())
+        .bind(now.to_rfc3339())
+        .bind(upload_selection.as_str())
         .execute(&mut **tx)
         .await?;
         if res.rows_affected() == 0 {
@@ -1965,6 +2066,18 @@ impl Store {
 /// the row decoder below can index by position instead of carrying a
 /// fragile column-name lookup. Every helper that returns
 /// `Result<ClipRow, _>` must SELECT these in this exact order.
+/// The cold replicator's selection: `?1` the backoff clock, `?2` the
+/// enrollment floor, `?3` the limit.
+pub(crate) fn uploader_query() -> String {
+    format!(
+        "{CLIP_SELECT_COLUMNS_BASE}
+          WHERE {}
+          ORDER BY priority DESC, ended_at ASC
+          LIMIT ?3",
+        MOTION_GATES.ready_where()
+    )
+}
+
 const CLIP_SELECT_COLUMNS_BASE: &str = "SELECT id, camera_id, started_at, ended_at, duration_ms,
             size_bytes, codec, container,
             hot_handle, hot_path, cold_handle, cold_path, cold_uploaded_at, sha256,

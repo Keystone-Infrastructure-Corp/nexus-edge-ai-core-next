@@ -459,7 +459,12 @@ async fn install_cloud_blob_backend(
         Ok(cur) => {
             if cur.backend_handle.is_none() {
                 if let Err(e) = store
-                    .write_cold_replica(Some("cloud"), cur.throttle_bps)
+                    .write_cold_replica(
+                        Some("cloud"),
+                        cur.throttle_bps,
+                        cur.upload_selection,
+                        chrono::Utc::now(),
+                    )
                     .await
                 {
                     warn!(
