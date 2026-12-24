@@ -270,7 +270,7 @@ function ColdReplicaCard({ data }: { data: StorageResponse }) {
       putColdReplica({ handle, throttle_bps: cold?.throttle_bps }),
     onSuccess: () => {
       setError(null);
-      qc.invalidateQueries({ queryKey: ["storage", "view"] });
+      return qc.invalidateQueries({ queryKey: ["storage", "view"] });
     },
     onError: (e: unknown) =>
       setError(e instanceof Error ? e.message : String(e)),
@@ -296,7 +296,7 @@ function ColdReplicaCard({ data }: { data: StorageResponse }) {
       }),
     onSuccess: () => {
       setError(null);
-      qc.invalidateQueries({ queryKey: ["storage", "view"] });
+      return qc.invalidateQueries({ queryKey: ["storage", "view"] });
     },
     onError: (e: unknown) =>
       setError(e instanceof Error ? e.message : String(e)),
@@ -308,11 +308,18 @@ function ColdReplicaCard({ data }: { data: StorageResponse }) {
     onSuccess: () => {
       setError(null);
       setThrottleEdit("");
-      qc.invalidateQueries({ queryKey: ["storage", "view"] });
+      return qc.invalidateQueries({ queryKey: ["storage", "view"] });
     },
     onError: (e: unknown) =>
       setError(e instanceof Error ? e.message : String(e)),
   });
+
+  // Each save resends the handle and throttle it last read, so one at a time:
+  // pending lasts until the refreshed view lands (onSuccess awaits the refetch).
+  const saving =
+    activateMutation.isPending ||
+    meteredMutation.isPending ||
+    throttleMutation.isPending;
 
   return (
     <Card>
@@ -355,7 +362,7 @@ function ColdReplicaCard({ data }: { data: StorageResponse }) {
                 const v = e.target.value;
                 activateMutation.mutate(v === "" ? null : v);
               }}
-              disabled={activateMutation.isPending || !isAdmin}
+              disabled={saving || !isAdmin}
             >
               <option value="">(disabled)</option>
               {remoteBackends.map((b) => (
@@ -388,9 +395,7 @@ function ColdReplicaCard({ data }: { data: StorageResponse }) {
                       throttleMutation.mutate(n);
                     }
                   }}
-                  disabled={
-                    !cold || throttleMutation.isPending || throttleEdit === ""
-                  }
+                  disabled={!cold || saving || throttleEdit === ""}
                 >
                   <Zap className="mr-1 h-3 w-3" />
                   Apply
@@ -411,13 +416,7 @@ function ColdReplicaCard({ data }: { data: StorageResponse }) {
               role="switch"
               checked={metered}
               onChange={(e) => meteredMutation.mutate(e.target.checked)}
-              disabled={
-                !cloudActive ||
-                !isAdmin ||
-                meteredMutation.isPending ||
-                // A backend change in flight would be undone by resending the old handle.
-                activateMutation.isPending
-              }
+              disabled={!cloudActive || !isAdmin || saving}
               aria-busy={meteredMutation.isPending}
               aria-describedby={meteredHelp ? "cold-metered-help" : undefined}
               className="h-4 w-4 rounded border-border disabled:cursor-not-allowed disabled:opacity-50"

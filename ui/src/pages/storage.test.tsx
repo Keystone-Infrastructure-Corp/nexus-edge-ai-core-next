@@ -59,7 +59,8 @@ function storage(handle: string, selection: "all" | "rule_matches"): StorageResp
 
 let puts: unknown[] = [];
 
-function stub(view: StorageResponse) {
+/** `hold` keeps the PUT in flight until it resolves. */
+function stub(view: StorageResponse, hold: Promise<void> = Promise.resolve()) {
   vi.stubGlobal(
     "fetch",
     vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
@@ -73,7 +74,7 @@ function stub(view: StorageResponse) {
       if (path === "/api/v1/admin/storage/cold" && init?.method === "PUT") {
         const body = JSON.parse(String(init.body));
         puts.push(body);
-        return Promise.resolve(json(body));
+        return hold.then(() => json(body));
       }
       return Promise.resolve(new Response(JSON.stringify({ error: "nf" }), { status: 404 }));
     }),
@@ -147,6 +148,26 @@ describe("Metered connection switch", () => {
     fireEvent.click(sw);
     await waitFor(() => expect(puts).toHaveLength(1));
     expect(puts[0]).toEqual({ handle: "cloud", throttle_bps: 2048, upload_selection: "all" });
+  });
+
+  it("locks the backend select while its save is in flight", async () => {
+    let release = () => {};
+    stub(
+      storage("cloud", "all"),
+      new Promise<void>((r) => (release = r)),
+    );
+    renderPage();
+    const sw = await screen.findByRole("switch", { name: "Metered connection" });
+    const select = screen.getByDisplayValue("cloud (azure_blob)");
+    expect(select).toBeEnabled();
+
+    // The save resends the old handle, so a backend change made meanwhile would be undone.
+    fireEvent.click(sw);
+    await waitFor(() => expect(puts).toHaveLength(1));
+    expect(select).toBeDisabled();
+
+    release();
+    await waitFor(() => expect(select).toBeEnabled());
   });
 
   it("is disabled for any backend other than the cloud one", async () => {
