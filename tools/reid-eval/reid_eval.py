@@ -289,11 +289,9 @@ def label_free_report(emb, clip, trk, ts, rng):
     a = np.array([mean(halves[k][0]) for k in ks])
     b = np.array([mean(halves[k][1]) for k in ks])
     index = {k: i for i, k in enumerate(ks)}
-    dp = 1 - (a * b).sum(1)
-    dn = np.array([1 - a[index[x]] @ a[index[y]] for x, y in covisible])
-    print(f"  {'track averages':30s} recall@1% {(dp <= np.quantile(dn, .01)).mean():6.1%} | recall@5% "
-          f"{(dp <= np.quantile(dn, .05)).mean():6.1%} | median dist same {np.median(dp):.2f} diff {np.median(dn):.2f}"
-          f" | {len(dp)} same / {len(dn)} diff pairs")
+    pos = np.array([(i, len(ks) + i) for i in range(len(ks))])
+    neg = np.array([(index[x], index[y]) for x, y in covisible])
+    print(row("track averages", np.concatenate([a, b]), pos, neg))
 
 
 def labelled_report(emb, person, camera, clip, trk, ts, rng):
@@ -303,7 +301,7 @@ def labelled_report(emb, person, camera, clip, trk, ts, rng):
     for i in np.where(person != "")[0]:
         groups.setdefault((key[i], person[i]), []).append(i)
     rows = list(groups.values())
-    means = np.array([emb[r].mean(0) for r in rows])
+    means = np.array([emb[r].mean(0) for r in rows]).reshape(len(rows), emb.shape[1])  # no labelled crop: 0 rows
     means /= np.linalg.norm(means, axis=1, keepdims=True)
     first = [r[0] for r in rows]
     t = (person[first], camera[first], np.array([key[i] for i in first]), clip[first], np.array([ts[r].min() for r in rows]))

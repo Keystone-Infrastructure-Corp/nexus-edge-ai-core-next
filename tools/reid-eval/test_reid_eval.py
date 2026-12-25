@@ -1,4 +1,6 @@
 """Tests for the pure scoring functions. Run with pytest or `python test_reid_eval.py`."""
+import contextlib
+import io
 import tempfile
 from pathlib import Path
 
@@ -168,6 +170,32 @@ def test_label_free_pairs_are_same_track_two_seconds_apart_and_same_frame_negati
     assert (trk[pos[:, 0]] == trk[pos[:, 1]]).all()
     assert (ts[pos[:, 1]] - ts[pos[:, 0]] >= 2.0).all()
     assert (trk[neg[:, 0]] != trk[neg[:, 1]]).all() and (ts[neg[:, 0]] == ts[neg[:, 1]]).all()
+
+
+def printed(fn, *args):
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        fn(*args)
+    return out.getvalue()
+
+
+def test_track_average_recall_is_na_when_too_few_negatives():
+    # 40 clips, each with two tracks seen together at t = 0..5: 80 long tracks, 40 co-visible track pairs
+    clip = np.repeat(np.arange(40), 12)
+    trk = np.tile(np.array([0] * 6 + [1] * 6), 40)
+    ts = np.tile(np.array(list(range(6)) * 2, float), 40)
+    emb = unit(np.random.default_rng(3).normal(size=(len(clip), 16)))
+    line = [l for l in printed(R.label_free_report, emb, clip, trk, ts, np.random.default_rng(1)).splitlines()
+            if "track averages" in l][0]
+    assert "recall@1%    n/a" in line and "recall@5%    n/a" in line and "40 diff pairs" in line, line
+
+
+def test_labelled_report_without_a_labelled_crop_reports_too_few_pairs():
+    emb, person, cam, track = synthetic(clustered=True)
+    n = len(person)
+    out = printed(R.labelled_report, emb, np.array([""] * n), cam, np.zeros(n, int), track, np.arange(n, dtype=float),
+                  np.random.default_rng(1))
+    assert out.count("too few pairs") == 4, out
 
 
 if __name__ == "__main__":
