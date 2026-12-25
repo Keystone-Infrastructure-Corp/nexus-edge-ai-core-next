@@ -370,6 +370,11 @@ def main() -> int:
         help="Which preset name to write as `default_preset` in the manifest "
         "(default 512x288, the Standard tier).",
     )
+    parser.add_argument(
+        "--no-manifest",
+        action="store_true",
+        help="Do not touch models-manifest.json; only write the ONNX file(s).",
+    )
     args = parser.parse_args()
 
     explicit_single = (
@@ -393,6 +398,7 @@ def main() -> int:
         shapes = [args.shape]
 
     sized_artifacts: List[dict] = []
+    outputs: List[Path] = []
     for w, h in shapes:
         output = (
             args.output
@@ -423,7 +429,12 @@ def main() -> int:
         size_mb = output.stat().st_size / (1024 * 1024)
         print(f"[gen_yoloe] {w}x{h} sha256 {sha}  size {size_mb:.2f} MB")
         sized_artifacts.append({"w": w, "h": h, "path": output.name, "sha": sha})
+        outputs.append(output)
 
+    if args.no_manifest:
+        for output in outputs:
+            print(f"[gen_yoloe] wrote {output} (manifest untouched)")
+        return 0
     upsert_manifest_entry(
         model_id=args.manifest_id,
         sized_artifacts=sized_artifacts,

@@ -1,0 +1,5 @@
+# Text-prompt vocabulary for the plate detector export (`gen_yoloe.py --no-manifest`).
+#
+# One prompt per line; blank lines and `# ...` comments are skipped.
+
+license plate
