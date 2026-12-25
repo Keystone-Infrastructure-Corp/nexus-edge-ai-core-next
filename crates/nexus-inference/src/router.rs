@@ -417,7 +417,8 @@ impl InferenceRouter {
         self.main_key(cam).size
     }
 
-    /// The camera's E3 low-res layer, when it asked for one and it built.
+    /// The camera's E3 low-res layer, when it asked for one and it built; a
+    /// small camera whose low-res shape was refused uses nano there.
     fn low_res_key(&self, cam: &CameraConfig) -> Option<LayerKey> {
         let key = LayerKey {
             input_w: cam.behavior.detector_downscale_to_width?,
@@ -428,7 +429,15 @@ impl InferenceRouter {
                 .as_ref()
                 .map_or_else(|| self.default_key.clone(), LayerKey::from_model)
         };
-        self.layers.contains_key(&key).then_some(key)
+        [
+            key.clone(),
+            LayerKey {
+                size: DetectorSize::N,
+                ..key
+            },
+        ]
+        .into_iter()
+        .find(|k| self.layers.contains_key(k))
     }
 
     /// Re-apply the camera's own threshold on top of a shared layer's.
@@ -1461,5 +1470,21 @@ mod tests {
         host.model.size = nexus_config::DetectorSize::S;
         let router = InferenceRouter::build(&host, &[]).unwrap();
         assert_eq!(router.layer_keys(), ["yolo@512x288"]);
+    }
+
+    /// A small camera whose low-res shape has no small file keeps its
+    /// adaptive downscale on the nano layer at that shape.
+    // A `yolo` layer opens a real ONNX Runtime session under `ort`; without it, a mock.
+    #[cfg(not(feature = "ort"))]
+    #[test]
+    fn small_low_res_without_its_file_uses_the_nano_layer_at_that_shape() {
+        let pack = tempfile::tempdir().unwrap();
+        std::fs::write(pack.path().join("yolo26s_1024x576.onnx"), b"").unwrap();
+        let mut c = with_override(1, small(1024, 576));
+        c.behavior.detector_downscale_to_width = Some(512);
+        c.behavior.detector_downscale_to_height = Some(288);
+        let router = InferenceRouter::build(&yolo_host(pack.path(), "cpu"), &[c.clone()]).unwrap();
+        assert_eq!(router.main_size(&c), nexus_config::DetectorSize::S);
+        assert!(router.detector_for_camera_low_res(&c).is_some());
     }
 }

@@ -3328,6 +3328,57 @@ mod tests {
         );
     }
 
+    /// SPEC-227 — with no small layer built at boot, a size edit leaves the
+    /// camera on nano: no restart, and the router reports `n`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_size_edit_without_that_size_built_does_not_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sized = |size| {
+            let mut c = cam(None);
+            c.detector.model_override = Some(nexus_config::ModelConfig {
+                kind: "mock".into(),
+                size,
+                ..Default::default()
+            });
+            c
+        };
+        let edited = sized(nexus_config::DetectorSize::S);
+        let recorder = ScriptedRecorder::new(&[(7, SourceScript::NeverEnds)]);
+        let args = reconciler_args(
+            recorder.clone(),
+            dir.path(),
+            &[sized(nexus_config::DetectorSize::N)],
+        )
+        .await;
+        reconcile(&args).await.expect("initial pass");
+        let original = args
+            .handles
+            .lock()
+            .get(&7)
+            .cloned()
+            .expect("camera 7 spawned");
+
+        args.store
+            .upsert_camera(&edited)
+            .await
+            .expect("edit the size");
+        reconcile(&args).await.expect("pass after the edit");
+
+        let now = args
+            .handles
+            .lock()
+            .get(&7)
+            .cloned()
+            .expect("camera 7 running");
+        let restarted = !Arc::ptr_eq(&now.task, &original.task);
+        abort_all(&args.handles);
+        assert!(!restarted, "a size with no layer restarted the camera");
+        assert_eq!(
+            args.router.main_size(&edited),
+            nexus_config::DetectorSize::N
+        );
+    }
+
     /// What [`ClipLogRecorder`] was asked to do, in the order it was asked.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum ClipCall {
