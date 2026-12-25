@@ -257,6 +257,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0045_clip_stills",
         include_str!("../migrations/0045_clip_stills.sql"),
     ),
+    (
+        "0046_delivery_override",
+        include_str!("../migrations/0046_delivery_override.sql"),
+    ),
 ];
 
 #[derive(Debug, Error)]
@@ -1478,7 +1482,7 @@ impl Store {
     /// silently dropping the schedule and over-delivering.
     pub async fn delivery_settings_get(&self) -> Result<DeliverySettings, StoreError> {
         let row = sqlx::query(
-            "SELECT enabled, schedule_json, timezone, attach_alert_clip, updated_at
+            "SELECT enabled, schedule_json, timezone, attach_alert_clip, override_json, updated_at
                FROM delivery_settings WHERE id = 1",
         )
         .fetch_one(&self.pool)
@@ -1487,6 +1491,7 @@ impl Store {
         let schedule_json: Option<String> = row.try_get("schedule_json")?;
         let timezone: String = row.get("timezone");
         let attach_alert_clip: i64 = row.get("attach_alert_clip");
+        let override_json: Option<String> = row.try_get("override_json")?;
         let updated_at_str: String = row.get("updated_at");
         let schedule = match schedule_json {
             Some(s) if !s.is_empty() => Some(serde_json::from_str::<DeliverySchedule>(&s)?),
@@ -1497,6 +1502,9 @@ impl Store {
             schedule,
             timezone,
             attach_alert_clip: attach_alert_clip != 0,
+            delivery_override: override_json
+                .map(|s| serde_json::from_str(&s))
+                .transpose()?,
             updated_at: parse_sqlite_timestamp(&updated_at_str)?,
         })
     }
@@ -1543,6 +1551,7 @@ impl Store {
                     schedule_json = ?,
                     timezone = ?,
                     attach_alert_clip = ?,
+                    override_json = ?,
                     updated_at = ?
               WHERE id = 1",
         )
@@ -1550,6 +1559,12 @@ impl Store {
         .bind(schedule_json)
         .bind(&settings.timezone)
         .bind(settings.attach_alert_clip as i64)
+        .bind(
+            settings
+                .delivery_override
+                .map(|o| serde_json::to_string(&o))
+                .transpose()?,
+        )
         .bind(Utc::now().to_rfc3339())
         .execute(&mut **tx)
         .await?;

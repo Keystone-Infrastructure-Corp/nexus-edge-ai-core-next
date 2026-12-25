@@ -713,8 +713,29 @@ pub struct DeliverySettings {
     /// `delivery.settings.changed` — no restart.
     #[serde(default = "default_true")]
     pub attach_alert_clip: bool,
+    /// SPEC-229: deliver or hold until a set time, in place of the weekly
+    /// grid. Absent means no override, and is not serialised, so settings
+    /// without it read and hash exactly as before.
+    #[serde(rename = "override", default, skip_serializing_if = "Option::is_none")]
+    pub delivery_override: Option<DeliveryOverride>,
     /// Last mutation timestamp. Set by the store on each put.
     pub updated_at: DateTime<Utc>,
+}
+
+/// SPEC-229: while `until` (UTC) is in the future the delivery cascade uses
+/// `deliver` instead of the weekly grid; once it passes, the grid applies
+/// again. An `until` already in the past is ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryOverride {
+    pub deliver: bool,
+    pub until: DateTime<Utc>,
+}
+
+impl DeliveryOverride {
+    /// `Some(deliver)` while the override is in force at `now`.
+    pub fn in_force(&self, now: DateTime<Utc>) -> Option<bool> {
+        (now < self.until).then_some(self.deliver)
+    }
 }
 
 impl Default for DeliverySettings {
@@ -724,6 +745,7 @@ impl Default for DeliverySettings {
             schedule: None,
             timezone: "UTC".to_string(),
             attach_alert_clip: true,
+            delivery_override: None,
             updated_at: chrono::Utc::now(),
         }
     }

@@ -670,6 +670,10 @@ async fn apply_delivery_settings(
         /// preserves the stored value rather than resetting it.
         #[serde(default)]
         attach_alert_clip: Option<bool>,
+        /// SPEC-229. Absent ends any override: the cloud sends it only to a
+        /// core that lists `delivery_override_v1`, and ending removes it.
+        #[serde(default, rename = "override")]
+        delivery_override: Option<nexus_types::DeliveryOverride>,
     }
     let payload: DeliveryPayload = serde_json::from_value(effective.clone()).map_err(|e| {
         ApiError(
@@ -702,6 +706,7 @@ async fn apply_delivery_settings(
         schedule: payload.schedule,
         timezone,
         attach_alert_clip,
+        delivery_override: payload.delivery_override,
         updated_at: chrono::Utc::now(),
     };
     let mut tx = s.store.begin_tx().await?;
