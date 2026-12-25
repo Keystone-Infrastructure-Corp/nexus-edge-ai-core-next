@@ -134,9 +134,12 @@
     if (clicks.length === 1) return say("Left edge marked; click the right edge.");
     const t = Number($("time").value);
     say("Asking for a proposal...");
+    // Every new selection and every new pass replaces `clicks`, so a late answer to an earlier one is dropped.
+    const asked = clicks;
     try {
       const a = await call("/propose", { pass_id: item.pass_id, t: t, x1: clicks[0][0], y1: clicks[0][1],
                                          x2: clicks[1][0], y2: clicks[1][1] });
+      if (clicks !== asked) return;
       const width = "Plate width at 1536x864: " + a.width + " px. ";
       if (a.error) {
         say(width + a.error + ". Type the plate.", true);
@@ -147,6 +150,7 @@
             a.confidence.toFixed(2) + "). Correct it if needed and press Enter, or mark the pass unreadable.");
       }
     } catch (err) {
+      if (clicks !== asked) return;
       say(err.message + ". Type the plate.", true);
     }
     plate.focus();
