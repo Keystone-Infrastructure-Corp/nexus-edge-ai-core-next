@@ -27,6 +27,7 @@ repo's `models/` directory by absolute path.
 | Script | Output | Used by |
 |---|---|---|
 | `gen_yolo26n.py` | `models/yolo26n_{512x288,1024x576,1536x864}.onnx` (~10 MB each) | M1 closed-vocab detector (`YoloOrtDetector`); ships the native 16:9 ladder (M_NATIVE_ASPECT, exact 16:9 &cap; stride-32). `--all-static` is the release path. |
+| `gen_yolo26n.py --size s` | `models/yolo26s_{512x288,1024x576,1536x864}.onnx` (~37 MB each) | SPEC-227 small closed-vocab detector, selected with `size = "s"` in a detector config. Same ladder, cut and parity check as nano. ONNX Runtime only: no Hailo or NPU build, and a core on those backends refuses the selection. |
 | `gen_yolo_world.py` | `models/yolo_world_v2_s_{512x288,1024x576,1536x864}.onnx` (~50&nbsp;MB each) | M3 open-vocab detector (`YoloWorldDetector`). Embeds the text encoder into the graph and bakes the operator-supplied prompt vocabulary as fixed text inputs. Ships the full native 16:9 ladder; `--all-static` is the release path. |
 | `gen_yoloe.py` | `models/yoloe26_s_{512x288,1024x576,1536x864}.onnx` (~42&nbsp;MB each) | M3.1 text-mode YOLOE detector (`YoloeDetector`). Mirrors `gen_yolo_world.py` against the upstream `ultralytics.YOLOE` checkpoint; native 16:9 ladder, `--all-static`. |
 | `gen_yoloe_visual.py` | `models/yoloe26_s_image_encoder.onnx` (~15–20 MB) | M3.1 visual-prompt encoder for `YoloeVisualDetector`. Run AFTER `gen_yoloe.py`; produces the standalone image-embedding ONNX the engine's admin upload path uses to encode reference crops. |
@@ -54,6 +55,18 @@ Both scripts:
 * exit non-zero on any error so CI can wire them up later (NOT in M3
   scope — the artifacts stay gitignored and operator-built, but the
   exit-code contract is in place).
+
+## Detector size: nano and small (SPEC-227)
+
+`size = "s"` in a detector config loads `yolo26s_<W>x<H>.onnx` instead of
+`yolo26n_<W>x<H>.onnx`. A core refuses the config, naming the file, when its
+pack lacks the small file for the shape, and refuses it on the Hailo and NPU
+backends; the camera keeps its current model either way.
+
+Measured cost on the reference Intel box (inference milliseconds per frame,
+highest frame rate three cameras sustain, and precision and recall per label
+from `cargo xtask detector-eval --size n|s` on the labelled frame set):
+**not yet measured.** The table goes here once it is.
 
 ## Why a separate venv?
 

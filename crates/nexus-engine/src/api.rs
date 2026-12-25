@@ -1749,6 +1749,15 @@ fn compare_and_set_recording_policy(
     Ok(())
 }
 
+/// SPEC-227 — refuse a `model_override` size this core cannot run, so the
+/// camera keeps the model it runs now.
+fn refuse_unrunnable_size(s: &ApiState, cam: &CameraConfig) -> Result<(), String> {
+    cam.detector
+        .model_override
+        .as_ref()
+        .map_or(Ok(()), |m| s.inference_router.refuse_unrunnable_size(m))
+}
+
 async fn upsert_camera(
     State(s): State<ApiState>,
     Path(id): Path<CameraId>,
@@ -1766,6 +1775,7 @@ async fn upsert_camera(
     cam.id = id;
     validate_analysis_url(&cam.ingest)?;
     cam.validate_finite()
+        .and_then(|()| refuse_unrunnable_size(&s, &cam))
         .map_err(|why| ApiError(StatusCode::BAD_REQUEST, why))?;
     // SPEC-088 — no other save commits, and no read requests, between this
     // commit and the request below, so the registry sees saves in order.
@@ -2004,6 +2014,7 @@ async fn create_camera(
     cam.id = 0;
     validate_analysis_url(&cam.ingest)?;
     cam.validate_finite()
+        .and_then(|()| refuse_unrunnable_size(&s, &cam))
         .map_err(|why| ApiError(StatusCode::BAD_REQUEST, why))?;
     // Codec autodetect: if the operator didn't specify a codec
     // and the source is rtsp/rtsps, run one RTSP DESCRIBE probe
@@ -14388,6 +14399,73 @@ mod tests {
             .await
             .expect("the camera list must stay readable");
         assert!(cameras[0].detector.model_override.is_none());
+    }
+
+    /// SPEC-227 — a `size: "s"` detector config is refused, naming the
+    /// missing file, while this core's pack lacks the small model for the
+    /// shape; no camera is written, so each keeps the model it runs. Once the
+    /// file is there the same push applies.
+    #[tokio::test]
+    async fn fleet_apply_detector_config_refuses_a_size_without_its_file() {
+        const SECRET: &[u8] = b"fleet-detector-size-secret";
+        let pack = tempfile::tempdir().unwrap();
+        let host = nexus_config::ModelConfig {
+            pack_path: Some(pack.path().to_path_buf()),
+            ..Default::default()
+        };
+        let (app, store, _dir, _reg, _bus) = build_test_router_with_model(Some(SECRET), host).await;
+        store
+            .upsert_camera(&fleet_test_camera(1, "front"))
+            .await
+            .unwrap();
+
+        let body = serde_json::json!({
+            "kind": "yolo", "preset": "1024x576", "input_width": 1024, "input_height": 576,
+            "size": "s",
+        });
+        let res = fleet_apply(&app, SECRET, "detector_config", body.clone()).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let why = String::from_utf8(
+            to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(why.contains("yolo26s_1024x576.onnx"), "{why}");
+        assert!(store.list_cameras().await.unwrap()[0]
+            .detector
+            .model_override
+            .is_none());
+
+        std::fs::write(pack.path().join("yolo26s_1024x576.onnx"), b"").unwrap();
+        let res = fleet_apply(&app, SECRET, "detector_config", body).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let cam = &store.list_cameras().await.unwrap()[0];
+        assert_eq!(
+            cam.detector.model_override.as_ref().map(|m| m.size),
+            Some(nexus_config::DetectorSize::S)
+        );
+    }
+
+    /// SPEC-227 — a camera saved with a small `model_override` this core
+    /// cannot run is refused the same way, and the saved camera is unchanged.
+    #[tokio::test]
+    async fn a_camera_save_with_an_unrunnable_size_is_refused() {
+        let (app, store, _dir) = build_test_router(None).await;
+        store_default_camera(&store, true).await;
+        let saved = store.list_cameras().await.unwrap()[0].clone();
+        let mut edit = saved.clone();
+        edit.detector.model_override = Some(nexus_config::ModelConfig {
+            size: nexus_config::DetectorSize::S,
+            ..Default::default()
+        });
+        let (status, body) = put_camera_expecting(app, edit, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(store.list_cameras().await.unwrap()[0]
+            .detector
+            .model_override
+            .is_none());
     }
 
     /// `delivery_settings` upserts the singleton row.

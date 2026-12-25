@@ -163,6 +163,12 @@ pub struct ModelConfig {
     pub input_height: u32,
     #[serde(default = "default_score_threshold")]
     pub score_threshold: f32,
+    /// SPEC-227 — closed-vocabulary detector size: `n` (nano, default) loads
+    /// `yolo26n_<W>x<H>.onnx`, `s` (small) `yolo26s_<W>x<H>.onnx`. Left out
+    /// at the default so a config without it serialises, and hashes, as
+    /// before.
+    #[serde(default, skip_serializing_if = "DetectorSize::is_n")]
+    pub size: DetectorSize,
     /// M3.2 — same-camera detector ensemble. Meaningful when
     /// `kind == "ensemble"`: each entry is itself a `ModelConfig`
     /// (so members can be `yolo`, `yolo_world`, `yoloe`,
@@ -217,10 +223,36 @@ impl Default for ModelConfig {
             input_width: default_input_width(),
             input_height: default_input_height(),
             score_threshold: default_score_threshold(),
+            size: DetectorSize::N,
             members: Vec::new(),
             top_k: None,
             min_bbox_area_px: None,
             nms_spatial_bucket_size_px: None,
+        }
+    }
+}
+
+/// SPEC-227 — which closed-vocabulary detector size a [`ModelConfig`] runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DetectorSize {
+    /// YOLO26 nano.
+    #[default]
+    N,
+    /// YOLO26 small.
+    S,
+}
+
+impl DetectorSize {
+    fn is_n(&self) -> bool {
+        *self == DetectorSize::N
+    }
+
+    /// The model-file stem for this size: `yolo26n` or `yolo26s`.
+    pub fn yolo_stem(self) -> &'static str {
+        match self {
+            DetectorSize::N => "yolo26n",
+            DetectorSize::S => "yolo26s",
         }
     }
 }

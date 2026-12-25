@@ -104,14 +104,15 @@ trace_id = %trace_id,
 ## `cargo xtask detector-eval`
 
 Runs the engine's closed-vocabulary detector session (`YoloOrtDetector`, the
-`yolo26n_<W>x<H>.onnx` for `--shape`) over a labelled frame set and prints
+`yolo26<size>_<W>x<H>.onnx` for `--shape` and `--size`, `n` by default or `s`
+for the small model of SPEC-227) over a labelled frame set and prints
 precision and recall per label (SPEC-226). The frame set is private: pass it by
 path and never commit it.
 
 ```sh
 ORT_DYLIB_PATH=/path/to/libonnxruntime.so \
   cargo xtask detector-eval --dataset /path/to/frames --shape 512x288 \
-  [--rule-threshold 0.6] [--models models] [--report out.json]
+  [--size n|s] [--rule-threshold 0.6] [--models models] [--report out.json]
 ```
 
 `<dataset>/annotations.json` is COCO: `images` (`id`, `file_name` relative to
@@ -132,7 +133,8 @@ the engine are; another shape is refused rather than squashed.
   (between the detector threshold and 1), and again for boxes under 32 pixels high: small recall over small labels,
   small precision over small detections.
 - The same figures go to `--report` (default
-  `<dataset>/detector-eval-<W>x<H>.json`).
+  `<dataset>/detector-eval-<W>x<H>.json`, `-s.json` for `--size s`); the
+  report names the `model` it ran.
 
 The command rebuilds xtask in release mode with its `ort` feature, which stays off by default
 so workspace builds never pull in ONNX Runtime. Tests run the matching and the

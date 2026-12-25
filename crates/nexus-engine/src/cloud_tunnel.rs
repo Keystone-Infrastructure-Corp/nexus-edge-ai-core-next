@@ -1306,6 +1306,9 @@ async fn pump_rpc_dispatch<H: TunnelHandle>(
 /// `rule_zone_report_v1` says the rules read (`GET /admin/rules`) lists each
 /// rule's `unresolved_zones`, the camera and zone ids it names that the camera
 /// does not have (SPEC-223); every build does.
+/// `detector_size_v1` says this engine reads a detector config's `size`
+/// (SPEC-227) and refuses, with the reason, a size it cannot run (missing
+/// model file, Hailo or NPU backend); every build does.
 pub(crate) fn heartbeat_caps(
     hd_transport: Option<nexus_types::HdTransport>,
     talkdown_hw_volume: bool,
@@ -1323,6 +1326,7 @@ pub(crate) fn heartbeat_caps(
         "rule_local_time_v1".to_string(),
         "rule_alert_scope_v1".to_string(),
         "rule_zone_report_v1".to_string(),
+        "detector_size_v1".to_string(),
     ];
     caps.extend(hd_transport.map(|t| t.cap_tag().to_string()));
     caps.extend(talkdown_hw_volume.then(|| "talkdown_hw_volume".to_string()));
@@ -2857,7 +2861,8 @@ mod health_tests {
                 "parking_policy_v2",
                 "rule_local_time_v1",
                 "rule_alert_scope_v1",
-                "rule_zone_report_v1"
+                "rule_zone_report_v1",
+                "detector_size_v1"
             ]
         );
         for t in nexus_types::HdTransport::all() {
@@ -2875,6 +2880,7 @@ mod health_tests {
                     "rule_local_time_v1",
                     "rule_alert_scope_v1",
                     "rule_zone_report_v1",
+                    "detector_size_v1",
                     t.cap_tag()
                 ]
             );
@@ -2908,6 +2914,7 @@ mod health_tests {
                 "rule_local_time_v1",
                 "rule_alert_scope_v1",
                 "rule_zone_report_v1",
+                "detector_size_v1",
                 "talkdown_tts"
             ]
         );

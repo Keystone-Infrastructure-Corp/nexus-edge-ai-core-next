@@ -626,12 +626,15 @@ async fn apply_detector_config(
             format!("detector_config payload: {e}"),
         )
     })?;
-    model.validate_finite().map_err(|why| {
-        ApiError(
-            StatusCode::BAD_REQUEST,
-            format!("detector_config payload: {why}"),
-        )
-    })?;
+    model
+        .validate_finite()
+        .and_then(|()| s.inference_router.refuse_unrunnable_size(&model))
+        .map_err(|why| {
+            ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("detector_config payload: {why}"),
+            )
+        })?;
     // SPEC-088 — see `save_cameras`.
     let saving = s.frame_stats.zone_application().saves().write().await;
     let mut cameras = s.store.list_cameras().await?;
