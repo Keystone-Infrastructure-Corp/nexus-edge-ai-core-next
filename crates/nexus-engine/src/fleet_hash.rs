@@ -617,6 +617,26 @@ mod tests {
         );
     }
 
+    /// An ensemble whose members leave `size` at the default, or spell it
+    /// `"n"`, carries no `size` key and hashes as it did before SPEC-227.
+    #[test]
+    fn detector_config_ensemble_default_member_size_is_left_out() {
+        let ensemble = |member: serde_json::Value| {
+            let m: ModelConfig = serde_json::from_value(json!({
+                "kind": "ensemble",
+                "members": [member.clone(), member],
+            }))
+            .expect("model config");
+            let json = serde_json::to_string(&m).unwrap();
+            assert!(!json.contains("size"), "{json}");
+            hash_detector_config(&[camera(1, &[], Some(m))])
+        };
+        assert_eq!(
+            ensemble(json!({"kind": "yolo"})),
+            ensemble(json!({"kind": "yolo", "size": "n"}))
+        );
+    }
+
     /// FROZEN cross-repo vector for `rules`. A rule authored by the
     /// console — which emits neither `verify` (no UI for it) nor the
     /// debounce knobs beyond `cooldown_ms` — round-trips through the

@@ -3365,6 +3365,9 @@ struct CameraFrameStatsView {
 struct LongDistanceView {
     effective_detector_input_width: Option<u32>,
     effective_model_kind: Option<String>,
+    /// SPEC-227 — the size the camera runs, which a saved `s` only becomes
+    /// at the next engine restart.
+    effective_detector_size: Option<nexus_config::DetectorSize>,
     inherited_detector_input_width: u32,
     inherited_model_kind: String,
     in_effect: Option<bool>,
@@ -3382,6 +3385,7 @@ fn long_distance_view(
         return LongDistanceView {
             effective_detector_input_width: None,
             effective_model_kind: None,
+            effective_detector_size: None,
             inherited_detector_input_width: core.input_width,
             inherited_model_kind: core.kind.clone(),
             in_effect: None,
@@ -3393,6 +3397,7 @@ fn long_distance_view(
     LongDistanceView {
         effective_detector_input_width: Some(width),
         effective_model_kind: Some(kind),
+        effective_detector_size: Some(router.main_size(cam)),
         inherited_detector_input_width: core.input_width,
         inherited_model_kind: core.kind.clone(),
         in_effect: Some(tiling.long_distance_in_effect),
@@ -11839,7 +11844,8 @@ mod tests {
         (one["long_distance"].clone(), row)
     }
 
-    /// SPEC-093 — the six-key object, hand-written per case.
+    /// SPEC-093 — the seven-key object, hand-written per case; the size is
+    /// nano unless a case sets it.
     fn long_distance_json(
         effective: Option<(u32, &str)>,
         inherited: (u32, &str),
@@ -11849,6 +11855,7 @@ mod tests {
         serde_json::json!({
             "effective_detector_input_width": effective.map(|e| e.0),
             "effective_model_kind": effective.map(|e| e.1),
+            "effective_detector_size": effective.map(|_| "n"),
             "inherited_detector_input_width": inherited.0,
             "inherited_model_kind": inherited.1,
             "in_effect": in_effect,
@@ -11908,7 +11915,40 @@ mod tests {
             want: serde_json::Value,
         }
         let yolo_1024 = r#"{"kind":"yolo","input_width":1024,"input_height":576}"#;
+        // SPEC-227: the pack holds the small file at 1024x576 only.
+        let pack = tempfile::tempdir().unwrap();
+        std::fs::write(pack.path().join("yolo26s_1024x576.onnx"), b"").unwrap();
+        let packed_core = nexus_config::ModelConfig {
+            pack_path: Some(pack.path().to_path_buf()),
+            ..yolo_core(512)
+        };
+        let small_ran = {
+            let mut want =
+                long_distance_json(Some((1024, "yolo")), (512, "yolo"), Some(false), None);
+            want["effective_detector_size"] = "s".into();
+            want
+        };
         let cases = [
+            Case {
+                name: "a small override with its file runs size s",
+                core: packed_core.clone(),
+                mode: false,
+                model_override: Some(
+                    r#"{"kind":"yolo","input_width":1024,"input_height":576,"size":"s"}"#,
+                ),
+                frames: false,
+                want: small_ran,
+            },
+            Case {
+                name: "a small override without its file runs size n at its shape",
+                core: packed_core.clone(),
+                mode: false,
+                model_override: Some(
+                    r#"{"kind":"yolo","input_width":1536,"input_height":864,"size":"s"}"#,
+                ),
+                frames: false,
+                want: long_distance_json(Some((1536, "yolo")), (512, "yolo"), Some(false), None),
+            },
             Case {
                 name: "mode off, inherits, with frames",
                 core: yolo_core(512),

@@ -411,6 +411,12 @@ impl InferenceRouter {
         (key.kind, key.input_w, key.input_h)
     }
 
+    /// SPEC-227 — the detector size of the layer [`Self::main_key`] picks:
+    /// `n` when a requested `s` was refused at boot.
+    pub fn main_size(&self, cam: &CameraConfig) -> DetectorSize {
+        self.main_key(cam).size
+    }
+
     /// The camera's E3 low-res layer, when it asked for one and it built.
     fn low_res_key(&self, cam: &CameraConfig) -> Option<LayerKey> {
         let key = LayerKey {
@@ -534,7 +540,7 @@ impl InferenceRouter {
 
     /// SPEC-227 — why this core cannot run `model`'s detector size, checked
     /// before a config is saved so a refused one leaves the camera on the
-    /// model it runs now.
+    /// model it runs now. Size `s` on an ensemble member is always refused.
     pub fn refuse_unrunnable_size(&self, model: &ModelConfig) -> Result<(), String> {
         refuse_unrunnable_size(&derive_inference_cfg(&self.host, model))
     }
@@ -553,10 +559,19 @@ pub(crate) fn closed_vocab_onnx(size: DetectorSize, w: u32, h: u32) -> String {
 /// See [`InferenceRouter::refuse_unrunnable_size`]; `cfg` is the derived
 /// per-layer config, so `pack_path` is already inherited from the host.
 fn refuse_unrunnable_size(cfg: &InferenceConfig) -> Result<(), String> {
-    for member in &cfg.model.members {
-        refuse_unrunnable_size(&derive_inference_cfg(cfg, member))?;
+    fn any_small(m: &ModelConfig) -> bool {
+        m.size != DetectorSize::N || m.members.iter().any(any_small)
     }
     let m = &cfg.model;
+    // `LayerKey` does not carry member sizes, so a small member could share
+    // a layer with a camera that asked for nano.
+    if m.members.iter().any(any_small) {
+        return Err(
+            "detector size `s` is refused on an ensemble member: ensemble member sizes are not \
+             supported; set `size` on a single `yolo` detector"
+                .to_owned(),
+        );
+    }
     if m.size == DetectorSize::N {
         return Ok(());
     }
@@ -1369,7 +1384,7 @@ mod tests {
     /// `size` means a closed-vocabulary size; on another kind, or on an
     /// ensemble member, it is checked the same way.
     #[test]
-    fn small_size_is_checked_on_other_kinds_and_members() {
+    fn small_size_is_refused_on_other_kinds_and_ensemble_members() {
         let pack = tempfile::tempdir().unwrap();
         let router = InferenceRouter::build(&yolo_host(pack.path(), "cpu"), &[]).unwrap();
         let mut world = small(512, 288);
@@ -1382,7 +1397,24 @@ mod tests {
             ..Default::default()
         };
         let why = router.refuse_unrunnable_size(&ensemble).unwrap_err();
-        assert!(why.contains("yolo26s_512x288.onnx"), "{why}");
+        assert!(
+            why.contains("ensemble member sizes are not supported"),
+            "{why}"
+        );
+        // Refused even when the small file is present: the layer key does not
+        // carry member sizes, so two cameras could share the wrong model.
+        std::fs::write(pack.path().join("yolo26s_512x288.onnx"), b"").unwrap();
+        let why = router.refuse_unrunnable_size(&ensemble).unwrap_err();
+        assert!(
+            why.contains("ensemble member sizes are not supported"),
+            "{why}"
+        );
+        let default_members = ModelConfig {
+            kind: "ensemble".into(),
+            members: vec![ModelConfig::default(), ModelConfig::default()],
+            ..Default::default()
+        };
+        assert_eq!(router.refuse_unrunnable_size(&default_members), Ok(()));
     }
 
     /// The same shape at two sizes is two layers.
