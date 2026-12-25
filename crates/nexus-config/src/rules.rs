@@ -63,6 +63,18 @@ pub struct RuleDebounce {
     pub consecutive_frames: u32,
     #[serde(default = "default_cooldown_ms")]
     pub cooldown_ms: u64,
+    /// SPEC-218 — `object` alerts once per real object; `camera` (default)
+    /// keeps the camera-wide cooldown. Skipped at its default so the rule
+    /// hash is unchanged.
+    #[serde(default, skip_serializing_if = "AlertScope::is_camera")]
+    pub alert_scope: AlertScope,
+    /// SPEC-218 — with `object` scope, how long a still-present object waits
+    /// before it alerts again; `0` = never while present.
+    #[serde(
+        default = "default_realert_after_ms",
+        skip_serializing_if = "is_default_realert_after_ms"
+    )]
+    pub realert_after_ms: u64,
 }
 
 impl Default for RuleDebounce {
@@ -71,7 +83,24 @@ impl Default for RuleDebounce {
             min_track_age_ms: default_min_track_age_ms(),
             consecutive_frames: default_consecutive_frames(),
             cooldown_ms: default_cooldown_ms(),
+            alert_scope: AlertScope::Camera,
+            realert_after_ms: default_realert_after_ms(),
         }
+    }
+}
+
+/// SPEC-218 — what one rule's alert suppression is keyed on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertScope {
+    #[default]
+    Camera,
+    Object,
+}
+
+impl AlertScope {
+    fn is_camera(&self) -> bool {
+        *self == AlertScope::Camera
     }
 }
 
@@ -246,6 +275,49 @@ fn default_consecutive_frames() -> u32 {
 }
 fn default_cooldown_ms() -> u64 {
     30_000
+}
+/// SPEC-218 — the default re-alert interval, also how long an object
+/// under `realert_after_ms: 0` may go unseen and still be present.
+pub const DEFAULT_REALERT_AFTER_MS: u64 = 1_800_000;
+fn default_realert_after_ms() -> u64 {
+    DEFAULT_REALERT_AFTER_MS
+}
+fn is_default_realert_after_ms(v: &u64) -> bool {
+    *v == default_realert_after_ms()
+}
+
+#[cfg(test)]
+mod alert_scope_tests {
+    use super::*;
+
+    fn rule(extra: serde_json::Value) -> RuleConfig {
+        let mut base =
+            serde_json::json!({"id": "r", "name": "n", "when": "true", "severity": "low"});
+        base.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(base).unwrap()
+    }
+
+    #[test]
+    fn defaults_are_camera_scope_and_thirty_minutes_and_write_no_key() {
+        let r = rule(serde_json::json!({}));
+        assert_eq!(r.debounce.alert_scope, AlertScope::Camera);
+        assert_eq!(r.debounce.realert_after_ms, 1_800_000);
+        let v = serde_json::to_value(&r).unwrap();
+        assert!(v.get("alert_scope").is_none());
+        assert!(v.get("realert_after_ms").is_none());
+    }
+
+    #[test]
+    fn object_scope_and_interval_round_trip() {
+        let r = rule(serde_json::json!({"alert_scope": "object", "realert_after_ms": 0}));
+        assert_eq!(r.debounce.alert_scope, AlertScope::Object);
+        assert_eq!(r.debounce.realert_after_ms, 0);
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["alert_scope"], "object");
+        assert_eq!(v["realert_after_ms"], 0);
+    }
 }
 
 #[cfg(test)]

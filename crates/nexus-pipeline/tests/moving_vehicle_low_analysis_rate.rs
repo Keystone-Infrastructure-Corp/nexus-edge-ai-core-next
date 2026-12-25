@@ -42,6 +42,7 @@ fn field_rule(consecutive_frames: u32, cooldown_ms: u64) -> RuleConfig {
             min_track_age_ms: 500,
             consecutive_frames,
             cooldown_ms,
+            ..Default::default()
         },
         enabled: true,
         sinks: Vec::new(),
