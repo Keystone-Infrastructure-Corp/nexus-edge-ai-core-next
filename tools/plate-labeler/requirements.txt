@@ -1,0 +1,3 @@
+# Developer tools, not engine dependencies. review.py measure and plates.py need neither.
+anthropic==2.25.0
+opencv-python-headless==5.1.0.95

@@ -1,0 +1,7 @@
+# Allowlist: frames, crops, labels and reports of plates must never be committed, so nothing else is.
+*
+!.gitignore
+!*.py
+!*.html
+!README.md
+!requirements.txt

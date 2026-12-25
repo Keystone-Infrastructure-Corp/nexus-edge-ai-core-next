@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Plate width</title>
+<style>
+  body { margin: 0; font: 14px sans-serif; }
+  #bar { padding: 8px; border-bottom: 1px solid #ccc; }
+  #view { position: relative; overflow: auto; height: calc(100vh - 40px); }
+  #view img { display: block; max-width: none; cursor: crosshair; }
+  .mark { position: absolute; top: 0; width: 1px; background: red; pointer-events: none; }
+</style>
+</head>
+<body>
+<div id="bar">Click the left edge of the plate, then the right edge. <span id="status"></span></div>
+<div id="view"><img id="frame" src="/image" alt="frame"></div>
+<script>
+  // The image is shown at its natural size, so a click offset is a full-resolution pixel.
+  const img = document.getElementById("frame");
+  const view = document.getElementById("view");
+  const status = document.getElementById("status");
+  let clicks = [];
+
+  function mark(x) {
+    const line = document.createElement("div");
+    line.className = "mark";
+    line.style.left = x + "px";
+    line.style.height = img.naturalHeight + "px";
+    view.appendChild(line);
+  }
+
+  img.addEventListener("click", async (e) => {
+    if (clicks.length === 2) {
+      clicks = [];
+      view.querySelectorAll(".mark").forEach((m) => m.remove());
+    }
+    const x = Math.round(e.offsetX * img.naturalWidth / img.clientWidth);
+    clicks.push(x);
+    mark(e.offsetX);
+    if (clicks.length === 1) {
+      status.textContent = "left edge at x=" + x;
+      return;
+    }
+    const reply = await fetch("/measure", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ x1: clicks[0], x2: clicks[1], frame_w: img.naturalWidth, frame_h: img.naturalHeight }),
+    });
+    const result = await reply.json();
+    status.textContent = "edges at x=" + clicks[0] + " and x=" + clicks[1] + " in " + img.naturalWidth + "x" +
+      img.naturalHeight + ": width at 1536x864 is " + result.width + " px. Click again to measure another.";
+  });
+</script>
+</body>
+</html>
