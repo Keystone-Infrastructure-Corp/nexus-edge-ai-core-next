@@ -343,24 +343,32 @@ fn label_group(label: &str) -> &str {
 
 /// SPEC-218 — the remembered object `o` (detected at `b`) is, if any: by track
 /// id, else the best overlapping entry of its label group inside its window.
-/// A static entry's window is `realert_after_ms`, unbounded when that is `0`.
+/// A static entry's window is `realert_after_ms`, or 30 minutes when that is
+/// `0`. `live` holds the frame's detected tracks: an entry one of them owns by
+/// id is not open to another track by overlap.
 fn find_alerted(
     memory: &[AlertedObject],
     o: &TrackedObject,
     b: &BBox,
     now: Instant,
     realert_after_ms: u64,
+    live: &[(u64, &str)],
 ) -> Option<usize> {
-    let group = label_group(&o.label);
     // A camera restart resets the tracker's ids, so an id counts only for a
     // same-group entry seen within the moved window.
-    if let Some(i) = memory.iter().position(|e| {
-        e.track_ids.contains(&o.track_id)
+    let owns = |e: &AlertedObject, id: u64, group: &str| {
+        e.track_ids.contains(&id)
             && e.label_group == group
             && now.saturating_duration_since(e.last_seen) <= MOVED_MATCH_WINDOW
-    }) {
+    };
+    let group = label_group(&o.label);
+    if let Some(i) = memory.iter().position(|e| owns(e, o.track_id, group)) {
         return Some(i);
     }
+    let static_window = Duration::from_millis(match realert_after_ms {
+        0 => nexus_config::DEFAULT_REALERT_AFTER_MS,
+        ms => ms,
+    });
     let (cx, cy) = b.center();
     memory
         .iter()
@@ -368,11 +376,16 @@ fn find_alerted(
         .filter(|(_, e)| e.label_group == group)
         .filter(|(_, e)| {
             let window = if e.moved() {
-                Some(MOVED_MATCH_WINDOW)
+                MOVED_MATCH_WINDOW
             } else {
-                (realert_after_ms > 0).then(|| Duration::from_millis(realert_after_ms))
+                static_window
             };
-            window.is_none_or(|w| now.saturating_duration_since(e.last_seen) <= w)
+            now.saturating_duration_since(e.last_seen) <= window
+        })
+        .filter(|(_, e)| {
+            !live
+                .iter()
+                .any(|&(id, g)| id != o.track_id && owns(e, id, g))
         })
         .map(|(i, e)| (i, e, e.last_box.iou(b)))
         .filter(|(_, e, iou)| {
@@ -538,6 +551,26 @@ impl RuleEvaluator {
             let mut v = Vec::with_capacity(objects.clone().count());
             v.extend(objects.map(|o| (o, None)));
             v
+        };
+        // SPEC-218 — the frame's detected, evaluated tracks, for the object
+        // memory only; empty unless a rule uses `alert_scope: object`.
+        let live: Vec<(u64, &str)> = if rules
+            .iter()
+            .any(|r| r.config.debounce.alert_scope == AlertScope::Object)
+        {
+            objects
+                .iter()
+                .filter(|(o, _)| {
+                    o.detection_bbox.is_some()
+                        && o.attributes
+                            .get(STATIC_ATTRIBUTE_KEY)
+                            .and_then(JsonValue::as_bool)
+                            != Some(true)
+                })
+                .map(|(o, _)| (o.track_id, label_group(&o.label)))
+                .collect()
+        } else {
+            Vec::new()
         };
 
         for rule in rules.iter() {
@@ -717,6 +750,7 @@ impl RuleEvaluator {
                         &detection_bbox,
                         captured_mono,
                         realert_ms,
+                        &live,
                     ) {
                         let e = &mut entry.alerted[i];
                         e.last_box = detection_bbox;
@@ -2370,15 +2404,63 @@ mod tests {
         );
     }
 
-    /// Ruling: with `realert_after_ms: 0` a static entry matches its box until
-    /// it is evicted, so a later object parked on the same box stays hidden.
+    /// With `realert_after_ms: 0` a static object seen within 30 minutes is
+    /// still present and never re-alerts; unseen for longer it is gone, and
+    /// the next object on its box is new.
     #[test]
-    fn object_scope_realert_zero_keeps_a_static_box_without_a_time_limit() {
+    fn object_scope_realert_zero_forgets_a_static_object_unseen_for_30_minutes() {
         let ev = object_scope(0, 0);
         let base = Instant::now();
         let car = |id| thing(id, "vehicle.car", 100.0, 100.0, 300.0, 200.0);
+        const MIN: u64 = 60_000;
         assert_eq!(alerts_at(&ev, base, 0, &[car(1)]), 1);
-        assert_eq!(alerts_at(&ev, base, 3_600_000, &[car(2)]), 0);
+        for (i, m) in [10, 20, 30, 40].into_iter().enumerate() {
+            assert_eq!(
+                alerts_at(&ev, base, m * MIN, &[car(10 + i as u64)]),
+                0,
+                "seen at {m} min"
+            );
+        }
+        assert_eq!(
+            alerts_at(&ev, base, 71 * MIN, &[car(20)]),
+            1,
+            "31 min unseen"
+        );
+        assert_eq!(alerts_at(&ev, base, 72 * MIN, &[car(21)]), 0);
+    }
+
+    /// The box rule is for id churn. An entry whose own track is detected on
+    /// this frame does not take a different track by overlap.
+    #[test]
+    fn object_scope_a_live_owner_does_not_absorb_a_crossing_track() {
+        let ev = object_scope(600_000, 0);
+        let base = Instant::now();
+        let a = thing(1, "person", 100.0, 100.0, 200.0, 300.0);
+        let b = thing(2, "person", 120.0, 100.0, 220.0, 300.0); // IoU about 0.67
+        assert_eq!(alerts_at(&ev, base, 0, std::slice::from_ref(&a)), 1);
+        assert_eq!(
+            alerts_at(&ev, base, 1_000, &[b.clone(), a.clone()]),
+            1,
+            "B alerts"
+        );
+        {
+            let state = ev.track_state.lock();
+            let memory = &state[&("zone_gated".to_string(), 1, 0)].alerted;
+            assert_eq!(memory.len(), 2);
+            assert!(
+                memory.iter().all(|e| e.track_ids.len() == 1),
+                "B not added to A"
+            );
+        }
+        assert_eq!(alerts_at(&ev, base, 2_000, &[a.clone(), b.clone()]), 0);
+
+        // A coasting owner is not live: a new id on its box is churn.
+        let ev = object_scope(600_000, 0);
+        assert_eq!(alerts_at(&ev, base, 0, std::slice::from_ref(&a)), 1);
+        let mut coasting_a = a.clone();
+        coasting_a.detection_bbox = None;
+        let c = thing(3, "person", 110.0, 100.0, 210.0, 300.0);
+        assert_eq!(alerts_at(&ev, base, 5_000, &[coasting_a, c]), 0);
     }
 
     #[test]

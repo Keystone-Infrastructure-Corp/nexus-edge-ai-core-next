@@ -276,8 +276,11 @@ fn default_consecutive_frames() -> u32 {
 fn default_cooldown_ms() -> u64 {
     30_000
 }
+/// SPEC-218 — the default re-alert interval, also how long an object
+/// under `realert_after_ms: 0` may go unseen and still be present.
+pub const DEFAULT_REALERT_AFTER_MS: u64 = 1_800_000;
 fn default_realert_after_ms() -> u64 {
-    1_800_000
+    DEFAULT_REALERT_AFTER_MS
 }
 fn is_default_realert_after_ms(v: &u64) -> bool {
     *v == default_realert_after_ms()
