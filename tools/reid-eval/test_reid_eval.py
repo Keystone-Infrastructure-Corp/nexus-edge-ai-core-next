@@ -1,7 +1,9 @@
 """Tests for the pure scoring functions. Run with pytest or `python test_reid_eval.py`."""
 import contextlib
 import io
+import pickle
 import tempfile
+import zipfile
 from pathlib import Path
 
 import numpy as np
@@ -221,6 +223,54 @@ def test_detector_layouts_keep_people_only():
         assert "7" in str(e)
     else:
         raise AssertionError("no SystemExit")
+
+
+def stops(fn, *args):
+    try:
+        fn(*args)
+    except SystemExit as e:
+        return str(e)
+    raise AssertionError("no SystemExit")
+
+
+def test_a_model_that_cannot_tell_people_apart_scores_zero():
+    # every embedding identical: all distances tie, so no threshold keeps false matches at 1%
+    emb = unit(np.ones((60, 8)))
+    pos = np.array([(i, i + 1) for i in range(0, 40, 2)])
+    neg = np.array([(i, 59 - i) for i in range(25)])
+    assert R.recall_at(emb, pos, neg, 0.01) == 0.0 and R.recall_at(emb, pos, neg, 0.05) == 0.0
+
+
+def test_analysis_frame_keeps_the_aspect_ratio():
+    wide, scale = R.analysis_frame(np.zeros((1080, 1920, 3), np.uint8), (512, 288))
+    assert wide.shape[:2] == (288, 512) and abs(scale - 512 / 1920) < 1e-9
+    # a 4:3 camera fills 384x288 of the 512x288 analysis frame; the rest is border
+    narrow, scale = R.analysis_frame(np.zeros((480, 640, 3), np.uint8), (512, 288))
+    assert narrow.shape[:2] == (288, 384) and abs(scale - 0.6) < 1e-9
+
+
+def test_export_picks_one_legacy_checkpoint_or_stops():
+    import export_osnet as E
+    d = Path(tempfile.mkdtemp())
+    assert E.pick_checkpoint(d, "m", "m_msmt17*") is None
+    (d / "m_msmt17_a.pth").write_bytes(b"legacy")
+    assert E.pick_checkpoint(d, "m", "m_msmt17*").name == "m_msmt17_a.pth"
+    (d / "m_msmt17_b.pth").write_bytes(b"legacy")
+    assert "more than one" in stops(E.pick_checkpoint, d, "m", "m_msmt17*")
+    (d / "m_msmt17_b.pth").unlink()
+    with zipfile.ZipFile(d / "m_msmt17_a.pth", "w") as z:
+        z.writestr("data.pkl", b"x")
+    assert "zip" in stops(E.pick_checkpoint, d, "m", "m_msmt17*")
+
+
+def test_export_unpickler_blocks_names_off_the_allowlist():
+    import export_osnet as E
+    try:
+        E.SAFE.load(io.BytesIO(pickle.dumps(Path)))
+    except pickle.UnpicklingError as e:
+        assert "blocked" in str(e)
+    else:
+        raise AssertionError("loaded a class off the allowlist")
 
 
 if __name__ == "__main__":

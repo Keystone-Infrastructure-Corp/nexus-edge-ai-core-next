@@ -101,7 +101,7 @@ clips change, the tool also stops if it notices). Without `--labels` only the la
 
 Every crop is stored at 128x256, so without `--frame` a model sees at most
 that. `--frame <the size your engine embeds from>` (for example
-`--frame 512x288`) cuts each crop from the frame resized to that size first, and
+`--frame 512x288`) cuts each crop from the frame scaled to fit that size first (aspect ratio kept), and
 is the comparison that matches production.
 
 ## Reading the output

@@ -110,9 +110,10 @@ def distances(emb, pairs):
 
 
 def recall_at(emb, pos, neg, false_match_rate):
-    """Share of positive pairs closer than the distance that only false_match_rate of negatives beat."""
+    """Share of positive pairs closer than the distance that only false_match_rate of negatives beat.
+    Strictly closer: with tied distances `<=` would let more negatives through than the rate allows."""
     dp, dn = distances(emb, pos), distances(emb, neg)
-    return float((dp <= np.quantile(dn, false_match_rate)).mean())
+    return float((dp < np.quantile(dn, false_match_rate)).mean())
 
 
 # ---------------------------------------------------------------- video and models
@@ -151,6 +152,14 @@ def detect(det, frame):
     return boxes[np.array(keep).reshape(-1)]
 
 
+def analysis_frame(frame, frame_size):
+    """The frame scaled to fit frame_size (w, h) with its aspect ratio kept, and the scale used.
+    An engine that letterboxes a non-16:9 camera gives a person the same pixels; the border holds none."""
+    h, w = frame.shape[:2]
+    s = min(frame_size[0] / w, frame_size[1] / h)
+    return cv2.resize(frame, (round(w * s), round(h * s))), s
+
+
 def extract_crops(video, det, frame_size=None):
     """Detect and track people in one video. Returns (records, crops); a record is
     (track, seconds, width, height). Overlapped boxes are skipped: their identity is ambiguous.
@@ -171,7 +180,8 @@ def extract_crops(video, det, frame_size=None):
         boxes = detect(det, frame)
         source, sx, sy = frame, 1.0, 1.0
         if frame_size:
-            source, sx, sy = cv2.resize(frame, frame_size), frame_size[0] / w, frame_size[1] / h
+            source, sx = analysis_frame(frame, frame_size)
+            sy = sx
         ids = [-1] * len(boxes)
         if len(boxes) and tracks:  # greedy IoU matching to live tracks
             tids = list(tracks)
