@@ -146,6 +146,10 @@ pub(crate) struct EntryKey {
     /// router wraps the shared detector with it at spawn, so only a
     /// respawn applies an edit.
     score_threshold: Option<u32>,
+    /// SPEC-227 — the size of the layer the router runs the camera on
+    /// ([`InferenceRouter::main_size`]), picked at spawn, so a size edit
+    /// restarts the camera onto a layer of that size when boot built one.
+    detector_size: nexus_config::DetectorSize,
     /// SPEC-093 — the `(kind, input width, input height)` of the layer the
     /// router really runs the camera on ([`InferenceRouter::main_model`]): a
     /// never-built override runs on the default. A fixed long-distance frame
@@ -184,6 +188,7 @@ impl PartialEq for EntryKey {
             codec,
             analysis_url,
             score_threshold,
+            detector_size,
             // Compared in `detector_changed`, only while the mode is stored on.
             detector: _,
             tiling,
@@ -195,6 +200,7 @@ impl PartialEq for EntryKey {
             && *codec == other.codec
             && *analysis_url == other.analysis_url
             && *score_threshold == other.score_threshold
+            && *detector_size == other.detector_size
             && !self.detector_changed(other)
             && EffectiveTiling {
                 supervisor_width: None,
@@ -231,6 +237,7 @@ impl EntryKey {
                 .model_override
                 .as_ref()
                 .map(|m| m.score_threshold.to_bits()),
+            detector_size: args.router.main_size(cam),
             tiling: cam.behavior.effective_tiling(width, &kind),
             detector: (kind, width, height),
             behavior: cam.behavior.clone(),
@@ -797,6 +804,13 @@ async fn reconcile(args: &ReconcilerArgs) -> anyhow::Result<()> {
                     info!(
                         camera_id = cam_id,
                         "camera reconciler: score threshold changed; restarting supervisor"
+                    );
+                } else if entry.key.detector_size != want.detector_size {
+                    info!(
+                        camera_id = cam_id,
+                        prev_size = ?entry.key.detector_size,
+                        new_size = ?want.detector_size,
+                        "camera reconciler: detector size changed; restarting supervisor"
                     );
                 } else if entry.key.detector_changed(&want) {
                     info!(
@@ -3241,6 +3255,76 @@ mod tests {
         assert!(
             restarted,
             "the supervisor kept the detector wrapped at the old threshold"
+        );
+    }
+
+    /// SPEC-227 — the router picks a camera's layer when its supervisor is
+    /// spawned, so a size-only edit must restart the camera onto the other
+    /// size's layer when one was built at boot; otherwise the old supervisor
+    /// keeps the old size while stats report the new one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_size_edit_restarts_the_camera_when_that_size_is_built() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pack = tempfile::tempdir().expect("pack");
+        std::fs::write(pack.path().join("yolo26s_512x288.onnx"), b"").unwrap();
+        let sized = |size| {
+            let mut c = cam(None);
+            c.detector.model_override = Some(nexus_config::ModelConfig {
+                kind: "yolo".into(),
+                size,
+                ..Default::default()
+            });
+            c
+        };
+        let recorder = ScriptedRecorder::new(&[(7, SourceScript::NeverEnds)]);
+        let mut args = reconciler_args(
+            recorder.clone(),
+            dir.path(),
+            &[sized(nexus_config::DetectorSize::N)],
+        )
+        .await;
+        // A second camera on size `s` at boot builds that layer too.
+        let mut other = sized(nexus_config::DetectorSize::S);
+        other.id = 8;
+        let host = nexus_config::InferenceConfig {
+            backend: nexus_config::InferenceBackendKind::InProcess,
+            model: nexus_config::ModelConfig {
+                kind: "yolo".into(),
+                pack_path: Some(pack.path().to_path_buf()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        args.router = Arc::new(
+            InferenceRouter::build(&host, &[sized(nexus_config::DetectorSize::N), other])
+                .expect("router"),
+        );
+
+        reconcile(&args).await.expect("initial pass");
+        let original = args
+            .handles
+            .lock()
+            .get(&7)
+            .cloned()
+            .expect("camera 7 spawned");
+
+        args.store
+            .upsert_camera(&sized(nexus_config::DetectorSize::S))
+            .await
+            .expect("edit the size");
+        reconcile(&args).await.expect("pass after the edit");
+
+        let now = args
+            .handles
+            .lock()
+            .get(&7)
+            .cloned()
+            .expect("camera 7 running");
+        let restarted = !Arc::ptr_eq(&now.task, &original.task);
+        abort_all(&args.handles);
+        assert!(
+            restarted,
+            "the supervisor kept the nano layer after a size edit"
         );
     }
 
@@ -6275,6 +6359,7 @@ mod tests {
             codec: c.ingest.codec,
             analysis_url: None,
             score_threshold: None,
+            detector_size: nexus_config::DetectorSize::N,
             detector: ("mock".into(), 512, 288),
             tiling: behavior.effective_tiling(512, "mock"),
             behavior: behavior.clone(),

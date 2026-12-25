@@ -3365,8 +3365,8 @@ struct CameraFrameStatsView {
 struct LongDistanceView {
     effective_detector_input_width: Option<u32>,
     effective_model_kind: Option<String>,
-    /// SPEC-227 — the size the camera runs, which a saved `s` only becomes
-    /// at the next engine restart.
+    /// SPEC-227 — the size the camera runs: a saved size whose layer boot
+    /// did not build runs only after the next engine restart.
     effective_detector_size: Option<nexus_config::DetectorSize>,
     inherited_detector_input_width: u32,
     inherited_model_kind: String,

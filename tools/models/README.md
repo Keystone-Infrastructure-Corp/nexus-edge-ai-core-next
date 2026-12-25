@@ -66,8 +66,9 @@ The export script's helper tests are a manual check (no CI job runs them):
 pack lacks the small file for the shape, and refuses it on the Hailo and NPU
 backends; the camera keeps its current model either way. `size` on an
 ensemble member is refused: set it on a single `yolo` detector. A saved size
-takes effect at the next engine restart; camera stats report the size the
-camera runs as `long_distance.effective_detector_size`.
+runs at once when boot built that size's layer at the camera's shape (the
+camera restarts onto it), otherwise at the next engine restart; camera stats
+report the size the camera runs as `long_distance.effective_detector_size`.
 
 Measured cost on the reference Intel box (inference milliseconds per frame,
 highest frame rate three cameras sustain, and precision and recall per label
