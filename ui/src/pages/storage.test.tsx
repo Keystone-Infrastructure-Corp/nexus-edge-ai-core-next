@@ -170,6 +170,63 @@ describe("Metered connection switch", () => {
     await waitFor(() => expect(select).toBeEnabled());
   });
 
+  // SPEC-249: a backend change stores `all`, so it ends metered mode.
+  const ENDS_METERED =
+    "Changing the backend turns Metered connection off. Every new clip will be copied to the new backend. Continue?";
+
+  it("changing the backend while metered asks first, and cancelling changes nothing", async () => {
+    stub(storage("cloud", "rule_matches"));
+    const confirm = vi.fn(() => false);
+    vi.stubGlobal("confirm", confirm);
+    renderPage();
+    await screen.findByRole("switch", { name: "Metered connection" });
+    const select = screen.getByDisplayValue("cloud (azure_blob)");
+
+    fireEvent.change(select, { target: { value: "vault" } });
+    expect(confirm).toHaveBeenCalledWith(ENDS_METERED);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(puts).toHaveLength(0);
+    expect(select).toHaveValue("cloud");
+  });
+
+  it("accepting sends the change", async () => {
+    stub(storage("cloud", "rule_matches"));
+    vi.stubGlobal("confirm", vi.fn(() => true));
+    renderPage();
+    await screen.findByRole("switch", { name: "Metered connection" });
+
+    fireEvent.change(screen.getByDisplayValue("cloud (azure_blob)"), {
+      target: { value: "vault" },
+    });
+    await waitFor(() => expect(puts).toHaveLength(1));
+    expect(puts[0]).toEqual({ handle: "vault", throttle_bps: 2048 });
+  });
+
+  it("changing the backend while not metered does not ask", async () => {
+    stub(storage("cloud", "all"));
+    const confirm = vi.fn(() => false);
+    vi.stubGlobal("confirm", confirm);
+    renderPage();
+    await screen.findByRole("switch", { name: "Metered connection" });
+
+    fireEvent.change(screen.getByDisplayValue("cloud (azure_blob)"), {
+      target: { value: "vault" },
+    });
+    await waitFor(() => expect(puts).toHaveLength(1));
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it("a viewer is told only an admin can change this", async () => {
+    const session = JSON.parse(localStorage.getItem("nexus_session")!);
+    session.user.role = "viewer";
+    localStorage.setItem("nexus_session", JSON.stringify(session));
+    stub(storage("cloud", "rule_matches"));
+    renderPage();
+    const sw = await screen.findByRole("switch", { name: "Metered connection" });
+    expect(sw).toBeDisabled();
+    expect(sw).toHaveAccessibleDescription("Only an admin can change this.");
+  });
+
   it("is disabled for any backend other than the cloud one", async () => {
     stub(storage("vault", "all"));
     renderPage();

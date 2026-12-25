@@ -281,11 +281,13 @@ function ColdReplicaCard({ data }: { data: StorageResponse }) {
     (b) => b.handle === cold?.handle && b.kind === "azure_blob",
   );
   const metered = cold?.upload_selection === "rule_matches";
-  const meteredHelp = !cloudActive
-    ? "Available when the cloud is the active backend"
-    : metered
-      ? "Only clips with a rule match, and the clip before and after each, upload. Other clips stay on this core and can be fetched on request."
-      : null;
+  const meteredHelp = !isAdmin
+    ? "Only an admin can change this."
+    : !cloudActive
+      ? "Available when the cloud is the active backend"
+      : metered
+        ? "Only clips with a rule match, and the clip before and after each, upload. Other clips stay on this core and can be fetched on request."
+        : null;
   const meteredMutation = useMutation({
     // `handle` is required: a body without it disables cold replication.
     mutationFn: (on: boolean) =>
@@ -360,6 +362,15 @@ function ColdReplicaCard({ data }: { data: StorageResponse }) {
               value={activeHandle}
               onChange={(e) => {
                 const v = e.target.value;
+                // The server stores `all` for any change, which ends metered mode.
+                if (
+                  metered &&
+                  !confirm(
+                    "Changing the backend turns Metered connection off. Every new clip will be copied to the new backend. Continue?",
+                  )
+                ) {
+                  return;
+                }
                 activateMutation.mutate(v === "" ? null : v);
               }}
               disabled={saving || !isAdmin}
