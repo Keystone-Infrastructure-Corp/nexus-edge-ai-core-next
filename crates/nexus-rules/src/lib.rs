@@ -876,9 +876,12 @@ impl RuleEvaluator {
                         // new object on a still one's box: the entry keeps its
                         // place, and the track is new once it moves away, unless
                         // it already alerted as the still object.
+                        // The newest join wins: older ones may be another
+                        // object's under a reused id, or a stale sighting.
                         let joined = entry
                             .absorbed
                             .iter()
+                            .rev()
                             .find(|(id, ..)| *id == o.track_id && e.track_ids.contains(id));
                         if let Some(&(_, _, seen)) = joined.filter(|(_, at, seen)| {
                             e.last_alerted <= *seen && moved_from(at, &detection_bbox)
@@ -893,6 +896,7 @@ impl RuleEvaluator {
                                 let held = entry
                                     .absorbed
                                     .iter()
+                                    .rev()
                                     .find(|(id, ..)| e.track_ids.contains(id))
                                     .map(|&(_, at, seen)| (at, seen));
                                 if gap > MOVED_MATCH_WINDOW {
@@ -3159,6 +3163,44 @@ mod tests {
             alerts_at(&ev, base, t0 + 60_000, &[at(5, 102.0)]),
             0,
             "the still object, at its place inside its interval"
+        );
+    }
+
+    /// A still object re-detected under several new ids holds several joins;
+    /// a walker that inherits one takes the newest, so when it leaves the
+    /// still object's last sighting does not go back past its re-detections.
+    #[test]
+    fn object_scope_a_walker_inherits_the_newest_join() {
+        let ev = object_scope(0, 0);
+        let base = Instant::now();
+        let at = |id: u64, x: f32| thing(id, "person", x, 100.0, x + 100.0, 300.0);
+        let still: usize = (0..5)
+            .map(|s| alerts_at(&ev, base, s * 1000, &[at(1, 100.0)]))
+            .sum();
+        assert_eq!(still, 1);
+        for (id, t) in [
+            (10, 60_000),
+            (11, 600_000),
+            (12, 1_200_000),
+            (13, 1_700_000),
+        ] {
+            assert_eq!(
+                alerts_at(&ev, base, t, &[at(id, 100.0)]),
+                0,
+                "re-detected at {t}"
+            );
+        }
+        let walked: Vec<u64> = (0..=8u64)
+            .filter(|&k| {
+                let p = at(20, 100.0 + 20.0 * k as f32);
+                alerts_at(&ev, base, 1_705_000 + k * 1000, &[p]) == 1
+            })
+            .collect();
+        assert_eq!(walked, vec![6]);
+        assert_eq!(
+            alerts_at(&ev, base, 1_900_000, &[at(21, 100.0)]),
+            0,
+            "seen at 1700 s, inside its 30 min window"
         );
     }
 
