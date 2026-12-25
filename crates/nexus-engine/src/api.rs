@@ -2559,6 +2559,7 @@ async fn validate_rule(
             min_track_age_ms: 0,
             consecutive_frames: 1,
             cooldown_ms: 0,
+            ..Default::default()
         },
         enabled: true,
         sinks: Vec::new(),
@@ -13312,6 +13313,7 @@ mod tests {
                     min_track_age_ms: 0,
                     consecutive_frames: 1,
                     cooldown_ms: 0,
+                    ..Default::default()
                 },
                 enabled: true,
                 sinks: Vec::new(),
@@ -13357,6 +13359,7 @@ mod tests {
                     min_track_age_ms: 0,
                     consecutive_frames: 1,
                     cooldown_ms: 0,
+                    ..Default::default()
                 },
                 enabled: true,
                 sinks: Vec::new(),
@@ -13428,6 +13431,7 @@ mod tests {
                     min_track_age_ms: 0,
                     consecutive_frames: 1,
                     cooldown_ms: 0,
+                    ..Default::default()
                 },
                 enabled: true,
                 sinks: Vec::new(),

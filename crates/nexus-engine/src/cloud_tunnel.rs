@@ -1298,6 +1298,8 @@ async fn pump_rpc_dispatch<H: TunnelHandle>(
 /// camera's `parking_policy_v2`, restarts the camera when that policy changes,
 /// and reports the tuple it runs as `parking_runtime` in the camera's stats and
 /// `parking_revision` in its config snapshot (SPEC-077); every build does.
+/// `rule_alert_scope_v1` says this engine evaluates a rule's `alert_scope` and
+/// `realert_after_ms` (SPEC-218); every build does.
 pub(crate) fn heartbeat_caps(
     hd_transport: Option<nexus_types::HdTransport>,
     talkdown_hw_volume: bool,
@@ -1312,6 +1314,7 @@ pub(crate) fn heartbeat_caps(
         "recording_activity_v1".to_string(),
         "recording_policy_write_v1".to_string(),
         "parking_policy_v2".to_string(),
+        "rule_alert_scope_v1".to_string(),
     ];
     caps.extend(hd_transport.map(|t| t.cap_tag().to_string()));
     caps.extend(talkdown_hw_volume.then(|| "talkdown_hw_volume".to_string()));
@@ -2843,7 +2846,8 @@ mod health_tests {
                 "camera_config_snapshot_v1",
                 "recording_activity_v1",
                 "recording_policy_write_v1",
-                "parking_policy_v2"
+                "parking_policy_v2",
+                "rule_alert_scope_v1"
             ]
         );
         for t in nexus_types::HdTransport::all() {
@@ -2858,9 +2862,19 @@ mod health_tests {
                     "recording_activity_v1",
                     "recording_policy_write_v1",
                     "parking_policy_v2",
+                    "rule_alert_scope_v1",
                     t.cap_tag()
                 ]
             );
+        }
+    }
+
+    /// SPEC-218 — every build evaluates `alert_scope: object`, so the cloud
+    /// may send it to any core that reports this.
+    #[test]
+    fn rule_alert_scope_is_advertised_unconditionally() {
+        for (hw, tts) in [(false, false), (true, true)] {
+            assert!(heartbeat_caps(None, hw, tts).contains(&"rule_alert_scope_v1".to_string()));
         }
     }
 
@@ -2879,6 +2893,7 @@ mod health_tests {
                 "recording_activity_v1",
                 "recording_policy_write_v1",
                 "parking_policy_v2",
+                "rule_alert_scope_v1",
                 "talkdown_tts"
             ]
         );
@@ -4747,7 +4762,8 @@ mod heartbeat_ack_tests {
                     "camera_config_snapshot_v1",
                     "recording_activity_v1",
                     "recording_policy_write_v1",
-                    "parking_policy_v2"
+                    "parking_policy_v2",
+                    "rule_alert_scope_v1"
                 ],
                 "{t}"
             );
@@ -4773,6 +4789,7 @@ mod heartbeat_ack_tests {
                 "recording_activity_v1",
                 "recording_policy_write_v1",
                 "parking_policy_v2",
+                "rule_alert_scope_v1",
                 "hd_sfu"
             ]
         );
@@ -4797,6 +4814,7 @@ mod heartbeat_ack_tests {
                 "recording_activity_v1",
                 "recording_policy_write_v1",
                 "parking_policy_v2",
+                "rule_alert_scope_v1",
                 "hd_moq",
             ]
         } else {
@@ -4809,6 +4827,7 @@ mod heartbeat_ack_tests {
                 "recording_activity_v1",
                 "recording_policy_write_v1",
                 "parking_policy_v2",
+                "rule_alert_scope_v1",
             ]
         };
         assert_eq!(

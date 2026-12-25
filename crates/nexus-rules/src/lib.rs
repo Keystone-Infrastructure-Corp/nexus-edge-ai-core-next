@@ -18,8 +18,10 @@ use async_trait::async_trait;
 use cel_interpreter::objects::{Key, Map as CelMap};
 use cel_interpreter::{Context, Program, Value as CelValue};
 use chrono::{DateTime, Utc};
-use nexus_config::{RuleConfig, RulesBackendKind, RulesConfig, ZoneConfig};
-use nexus_types::{AlertEvent, Artifacts, CameraId, FrameId, Severity, TraceId, TrackedObject};
+use nexus_config::{AlertScope, RuleConfig, RulesBackendKind, RulesConfig, ZoneConfig};
+use nexus_types::{
+    AlertEvent, Artifacts, BBox, CameraId, FrameId, Severity, TraceId, TrackedObject,
+};
 use parking_lot::Mutex;
 use serde_json::Value as JsonValue;
 use thiserror::Error;
@@ -301,6 +303,81 @@ struct TrackState {
     /// Capture stamp of the frame the last alert fired on.
     last_emitted: Option<Instant>,
     static_alerts: HashMap<u64, StaticAlertState>,
+    /// SPEC-218 — objects this rule alerted on, under `alert_scope: object`.
+    alerted: Vec<AlertedObject>,
+}
+
+/// SPEC-218 — the memory holds at most this many objects per rule and camera.
+const ALERTED_OBJECTS_CAP: usize = 64;
+/// SPEC-218 — an entry that has moved matches a new box only this long.
+const MOVED_MATCH_WINDOW: Duration = Duration::from_secs(15);
+/// Track ids kept per entry; older ids of the same object still match by box.
+const ALERTED_TRACK_IDS_CAP: usize = 8;
+
+#[derive(Clone)]
+struct AlertedObject {
+    label_group: String,
+    track_ids: Vec<u64>,
+    first_box: BBox,
+    last_box: BBox,
+    last_seen: Instant,
+    last_alerted: Instant,
+}
+
+impl AlertedObject {
+    /// Moved by more than its own box size since it was first seen.
+    fn moved(&self) -> bool {
+        let ((fx, fy), (lx, ly)) = (self.first_box.center(), self.last_box.center());
+        (lx - fx).abs() > self.first_box.width() || (ly - fy).abs() > self.first_box.height()
+    }
+}
+
+/// Every `vehicle.*` label is one group: the detector flips car and truck.
+fn label_group(label: &str) -> &str {
+    if label.starts_with("vehicle.") {
+        "vehicle"
+    } else {
+        label
+    }
+}
+
+/// SPEC-218 — the remembered object `o` (detected at `b`) is, if any: by track
+/// id, else the best overlapping entry of its label group inside its window.
+/// A static entry's window is `realert_after_ms`, unbounded when that is `0`.
+fn find_alerted(
+    memory: &[AlertedObject],
+    o: &TrackedObject,
+    b: &BBox,
+    now: Instant,
+    realert_after_ms: u64,
+) -> Option<usize> {
+    if let Some(i) = memory
+        .iter()
+        .position(|e| e.track_ids.contains(&o.track_id))
+    {
+        return Some(i);
+    }
+    let group = label_group(&o.label);
+    let (cx, cy) = b.center();
+    memory
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.label_group == group)
+        .filter(|(_, e)| {
+            let window = if e.moved() {
+                Some(MOVED_MATCH_WINDOW)
+            } else {
+                (realert_after_ms > 0).then(|| Duration::from_millis(realert_after_ms))
+            };
+            window.is_none_or(|w| now.saturating_duration_since(e.last_seen) <= w)
+        })
+        .map(|(i, e)| (i, e, e.last_box.iou(b)))
+        .filter(|(_, e, iou)| {
+            let l = &e.last_box;
+            *iou >= 0.3 || (l.x1..=l.x2).contains(&cx) && (l.y1..=l.y2).contains(&cy)
+        })
+        .max_by(|a, b| a.2.total_cmp(&b.2))
+        .map(|(i, _, _)| i)
 }
 
 pub struct RuleEvaluator {
@@ -624,6 +701,36 @@ impl RuleEvaluator {
                 if repeated {
                     continue;
                 }
+                // SPEC-218 — a remembered object alerts again only after
+                // `realert_after_ms`; a parking episode keeps its own path.
+                let per_object =
+                    cfg.debounce.alert_scope == AlertScope::Object && static_alert_epoch.is_none();
+                let mut remembered = None;
+                if per_object {
+                    let realert_ms = cfg.debounce.realert_after_ms;
+                    if let Some(i) = find_alerted(
+                        &entry.alerted,
+                        o,
+                        &detection_bbox,
+                        captured_mono,
+                        realert_ms,
+                    ) {
+                        let e = &mut entry.alerted[i];
+                        e.last_box = detection_bbox;
+                        e.last_seen = captured_mono;
+                        if !e.track_ids.contains(&o.track_id) {
+                            if e.track_ids.len() == ALERTED_TRACK_IDS_CAP {
+                                e.track_ids.remove(0);
+                            }
+                            e.track_ids.push(o.track_id);
+                        }
+                        let since = captured_mono.saturating_duration_since(e.last_alerted);
+                        if realert_ms == 0 || since < Duration::from_millis(realert_ms) {
+                            continue;
+                        }
+                        remembered = Some(i);
+                    }
+                }
                 let cooldown = Duration::from_millis(cfg.debounce.cooldown_ms);
                 if entry
                     .last_emitted
@@ -634,6 +741,25 @@ impl RuleEvaluator {
                 entry.last_emitted = Some(captured_mono);
                 if static_alert_epoch.is_some() {
                     entry.static_alerts.entry(o.track_id).or_default().emitted = true;
+                }
+                if let Some(i) = remembered {
+                    entry.alerted[i].last_alerted = captured_mono;
+                } else if per_object {
+                    if entry.alerted.len() == ALERTED_OBJECTS_CAP {
+                        if let Some(oldest) =
+                            (0..entry.alerted.len()).min_by_key(|&i| entry.alerted[i].last_seen)
+                        {
+                            entry.alerted.swap_remove(oldest);
+                        }
+                    }
+                    entry.alerted.push(AlertedObject {
+                        label_group: label_group(&o.label).to_string(),
+                        track_ids: vec![o.track_id],
+                        first_box: detection_bbox,
+                        last_box: detection_bbox,
+                        last_seen: captured_mono,
+                        last_alerted: captured_mono,
+                    });
                 }
 
                 let severity = parse_severity(&cfg.predicate.severity);
@@ -780,6 +906,7 @@ mod tests {
                 min_track_age_ms: 0,
                 consecutive_frames: 1,
                 cooldown_ms: 0,
+                ..Default::default()
             },
             enabled: true,
             sinks: Vec::new(),
@@ -855,6 +982,7 @@ mod tests {
                 min_track_age_ms: 0,
                 consecutive_frames: 1,
                 cooldown_ms: 0,
+                ..Default::default()
             },
             enabled: true,
             sinks: Vec::new(),
@@ -1639,6 +1767,7 @@ mod tests {
             min_track_age_ms: 0,
             consecutive_frames: 1,
             cooldown_ms: 0,
+            ..Default::default()
         };
         r
     }
@@ -2029,5 +2158,284 @@ mod tests {
             "a skipped frame is not a second frame"
         );
         assert_eq!(frame(&ev, true, 3), 1);
+    }
+
+    // -----------------------------------------------------------------
+    // SPEC-218 — `alert_scope: object` alerts once per real object.
+    // -----------------------------------------------------------------
+
+    fn object_scope(realert_after_ms: u64, cooldown_ms: u64) -> RuleEvaluator {
+        let mut rule = rule_with_zones(None);
+        rule.predicate.when = "object.label != 'none'".into();
+        rule.debounce.cooldown_ms = cooldown_ms;
+        rule.debounce.alert_scope = nexus_config::AlertScope::Object;
+        rule.debounce.realert_after_ms = realert_after_ms;
+        RuleEvaluator::new(&unit_rules_cfg(), &[rule]).unwrap()
+    }
+
+    fn thing(track_id: u64, label: &str, x1: f32, y1: f32, x2: f32, y2: f32) -> TrackedObject {
+        let mut o = obj_at_pixels(x1, y1, x2, y2);
+        o.track_id = track_id;
+        o.label = label.into();
+        o
+    }
+
+    /// Alerts on one frame `t_ms` after `base`; frame ids follow the stamp.
+    fn alerts_at(ev: &RuleEvaluator, base: Instant, t_ms: u64, objects: &[TrackedObject]) -> usize {
+        ev.evaluate(
+            1,
+            t_ms,
+            Utc::now(),
+            base + Duration::from_millis(t_ms),
+            &"t".into(),
+            1000,
+            1000,
+            &[],
+            objects,
+        )
+        .len()
+    }
+
+    #[test]
+    fn object_scope_alerts_one_object_once_then_after_realert_after_ms() {
+        let ev = object_scope(60_000, 0);
+        let base = Instant::now();
+        let p = thing(1, "person", 100.0, 100.0, 200.0, 300.0);
+        let first_minute: usize = (0..60)
+            .map(|s| alerts_at(&ev, base, s * 1000, std::slice::from_ref(&p)))
+            .sum();
+        assert_eq!(first_minute, 1, "one object on 60 frames alerts once");
+        assert_eq!(alerts_at(&ev, base, 60_000, std::slice::from_ref(&p)), 1);
+    }
+
+    #[test]
+    fn object_scope_realert_zero_never_realerts_while_present() {
+        let ev = object_scope(0, 0);
+        let base = Instant::now();
+        let p = thing(1, "person", 100.0, 100.0, 200.0, 300.0);
+        let fired: usize = (0..120)
+            .map(|m| alerts_at(&ev, base, m * 60_000, std::slice::from_ref(&p)))
+            .sum();
+        assert_eq!(fired, 1);
+    }
+
+    #[test]
+    fn object_scope_a_new_track_id_on_the_same_box_within_15s_does_not_alert() {
+        let ev = object_scope(600_000, 0);
+        let base = Instant::now();
+        assert_eq!(
+            alerts_at(
+                &ev,
+                base,
+                0,
+                &[thing(1, "person", 100.0, 100.0, 200.0, 300.0)]
+            ),
+            1
+        );
+        // Shifted 20 px: intersection over union about 0.6.
+        assert_eq!(
+            alerts_at(
+                &ev,
+                base,
+                10_000,
+                &[thing(2, "person", 120.0, 100.0, 220.0, 300.0)]
+            ),
+            0,
+            "overlap under a new id"
+        );
+        // A small box whose centre is inside the last box (IoU under 0.3).
+        assert_eq!(
+            alerts_at(
+                &ev,
+                base,
+                20_000,
+                &[thing(3, "person", 150.0, 180.0, 180.0, 220.0)]
+            ),
+            0,
+            "centre inside under a new id"
+        );
+    }
+
+    #[test]
+    fn object_scope_a_moving_object_lost_for_over_15s_is_new() {
+        let ev = object_scope(600_000, 0);
+        let base = Instant::now();
+        assert_eq!(
+            alerts_at(&ev, base, 0, &[thing(1, "person", 0.0, 0.0, 100.0, 200.0)]),
+            1
+        );
+        // It walks well past its own size, then is lost.
+        assert_eq!(
+            alerts_at(
+                &ev,
+                base,
+                5_000,
+                &[thing(1, "person", 400.0, 0.0, 500.0, 200.0)]
+            ),
+            0
+        );
+        assert_eq!(
+            alerts_at(
+                &ev,
+                base,
+                21_000,
+                &[thing(2, "person", 400.0, 0.0, 500.0, 200.0)]
+            ),
+            1,
+            "outside the 15 s window a moved entry no longer matches"
+        );
+    }
+
+    #[test]
+    fn object_scope_a_second_object_elsewhere_alerts_subject_only_to_cooldown() {
+        let ev = object_scope(600_000, 10_000);
+        let base = Instant::now();
+        let a = thing(1, "person", 100.0, 100.0, 200.0, 300.0);
+        let b = thing(2, "person", 700.0, 100.0, 800.0, 300.0);
+        assert_eq!(alerts_at(&ev, base, 0, std::slice::from_ref(&a)), 1);
+        assert_eq!(
+            alerts_at(&ev, base, 1_000, &[a.clone(), b.clone()]),
+            0,
+            "cooldown still spaces two different objects"
+        );
+        let both = ev.evaluate(
+            1,
+            11_000,
+            Utc::now(),
+            base + Duration::from_millis(11_000),
+            &"t".into(),
+            1000,
+            1000,
+            &[],
+            &[a.clone(), b.clone()],
+        );
+        assert_eq!(both.len(), 1);
+        assert_eq!(both[0].track_id, Some(2), "the new object, not the first");
+    }
+
+    #[test]
+    fn object_scope_a_static_object_seen_minutes_apart_alerts_once_per_interval() {
+        let ev = object_scope(600_000, 30_000);
+        let base = Instant::now();
+        // One detection every three minutes, each under a fresh track id,
+        // jittering by a few pixels.
+        let fired: Vec<u64> = (0..10u64)
+            .filter(|&i| {
+                let j = (i % 3) as f32 * 3.0;
+                let car = thing(100 + i, "person", 300.0 + j, 300.0, 400.0 + j, 500.0);
+                alerts_at(&ev, base, i * 180_000, &[car]) == 1
+            })
+            .map(|i| i * 3)
+            .collect();
+        assert_eq!(fired, vec![0, 12, 24], "minutes at which it alerted");
+    }
+
+    #[test]
+    fn object_scope_car_and_truck_on_the_same_box_are_one_object() {
+        let ev = object_scope(600_000, 0);
+        let base = Instant::now();
+        assert_eq!(
+            alerts_at(
+                &ev,
+                base,
+                0,
+                &[thing(1, "vehicle.car", 100.0, 100.0, 300.0, 200.0)]
+            ),
+            1
+        );
+        assert_eq!(
+            alerts_at(
+                &ev,
+                base,
+                1_000,
+                &[thing(2, "vehicle.truck", 100.0, 100.0, 300.0, 200.0)]
+            ),
+            0
+        );
+        // Outside the vehicle group the label still separates objects.
+        assert_eq!(
+            alerts_at(
+                &ev,
+                base,
+                2_000,
+                &[thing(3, "person", 100.0, 100.0, 300.0, 200.0)]
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn object_scope_memory_holds_64_and_evicts_the_entry_seen_longest_ago() {
+        let ev = object_scope(3_600_000, 0);
+        let base = Instant::now();
+        let cell = |i: u64| {
+            let (x, y) = ((i % 10) as f32 * 50.0, (i / 10) as f32 * 50.0);
+            thing(i + 1, "person", x, y, x + 20.0, y + 20.0)
+        };
+        for i in 0..64 {
+            assert_eq!(alerts_at(&ev, base, i * 1000, &[cell(i)]), 1, "object {i}");
+        }
+        // Object 0 is seen again, so object 1 is now the one seen longest ago.
+        assert_eq!(alerts_at(&ev, base, 64_000, &[cell(0)]), 0);
+        assert_eq!(alerts_at(&ev, base, 65_000, &[cell(64)]), 1, "the 65th");
+        assert_eq!(alerts_at(&ev, base, 66_000, &[cell(0)]), 0, "kept");
+        assert_eq!(alerts_at(&ev, base, 67_000, &[cell(1)]), 1, "evicted");
+    }
+
+    /// The gates ahead of the memory, and the parking episode path, are the
+    /// same under object scope.
+    #[test]
+    fn object_scope_keeps_the_debounce_gates_and_parking_episodes() {
+        let mut rule = two_frame_rule();
+        rule.debounce.min_track_age_ms = 500;
+        rule.debounce.alert_scope = nexus_config::AlertScope::Object;
+        let ev = RuleEvaluator::new(&unit_rules_cfg(), std::slice::from_ref(&rule)).unwrap();
+        let mut young = person(1);
+        young.age_ms = 0;
+        assert_eq!(frame_alerts(&ev, 1, &[young]), 0, "too young");
+        assert_eq!(frame_alerts(&ev, 2, &[coasting(1)]), 0, "coasting");
+        assert_eq!(frame_alerts(&ev, 3, &[person(1)]), 0, "first of two frames");
+        assert_eq!(frame_alerts(&ev, 4, &[person(1)]), 1);
+
+        rule.gates.zones = Some(vec!["z_topleft".into()]);
+        let ev = RuleEvaluator::new(&unit_rules_cfg(), std::slice::from_ref(&rule)).unwrap();
+        let outside = |f: FrameId| {
+            ev.evaluate(
+                1,
+                f,
+                Utc::now(),
+                Instant::now(),
+                &"t".into(),
+                100,
+                100,
+                &[top_left_quad_zone()],
+                &[obj_at_pixels(60.0, 60.0, 90.0, 90.0)],
+            )
+            .len()
+        };
+        assert_eq!(outside(1) + outside(2) + outside(3), 0, "zone gate");
+
+        // A parking episode alerts once per static epoch, whatever the scope.
+        let mut parking = two_frame_rule();
+        parking.predicate.when = "object.label == 'vehicle.car'".into();
+        parking.debounce.alert_scope = nexus_config::AlertScope::Object;
+        let ev = RuleEvaluator::new(&unit_rules_cfg(), &[parking]).unwrap();
+        let car = |epoch: u64| {
+            let mut c = person(10);
+            c.label = "vehicle.car".into();
+            c.attributes.insert(
+                STATIC_ALERT_EPOCH_ATTRIBUTE_KEY.into(),
+                JsonValue::Number(epoch.into()),
+            );
+            c
+        };
+        let fired: usize = (1..=4).map(|f| frame_alerts(&ev, f, &[car(0)])).sum();
+        assert_eq!(fired, 1);
+        assert_eq!(frame_alerts(&ev, 5, &[car(1)]), 0);
+        assert_eq!(
+            frame_alerts(&ev, 6, &[car(1)]),
+            1,
+            "a new episode alerts again"
+        );
     }
 }

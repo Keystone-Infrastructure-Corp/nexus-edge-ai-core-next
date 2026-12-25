@@ -626,6 +626,48 @@ mod tests {
         );
     }
 
+    /// FROZEN cross-repo vector for SPEC-218 `alert_scope` and
+    /// `realert_after_ms`. A rule that spells out the defaults hashes exactly
+    /// as [`rules_default_frozen_vector`]; a rule with `object` scope carries
+    /// both keys. The cloud's `normalize_rule` must produce the same SHA.
+    #[test]
+    fn rules_alert_scope_frozen_vector() {
+        let rule = |extra: Value| {
+            let mut v = json!({
+                "id": "r1",
+                "name": "Person Detected",
+                "when": "object.label == 'person'",
+                "severity": "warning",
+                "camera_filter": null,
+                "zones": null,
+                "cooldown_ms": 30000,
+                "enabled": true,
+                "sinks": [],
+            });
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let r: nexus_config::RuleConfig = serde_json::from_value(v).unwrap();
+            Value::Array(vec![serde_json::to_value(&r).unwrap()])
+        };
+        assert_eq!(
+            sha256_canonical(&rule(
+                json!({"alert_scope": "camera", "realert_after_ms": 1_800_000})
+            )),
+            "287fd83ed4c1b99c190d9c14e5f4bfe5e75eb30434d3a2281d13620b4d7864bb",
+            "the defaults hash as a rule without the fields"
+        );
+        let object = rule(json!({"alert_scope": "object", "realert_after_ms": 600_000}));
+        assert_eq!(
+            canonical_json(&object),
+            r#"[{"alert_scope":"object","camera_filter":null,"consecutive_frames":2,"cooldown_ms":30000,"enabled":true,"id":"r1","min_track_age_ms":500,"name":"Person Detected","realert_after_ms":600000,"severity":"warning","sinks":[],"verify":false,"when":"object.label == 'person'","zones":null}]"#
+        );
+        assert_eq!(
+            sha256_canonical(&object),
+            "9371d794d8771e8fca479c440e05a16a5eee4492e8ea5db7d92d1c9959e587a2"
+        );
+    }
+
     /// FROZEN cross-repo vector for rules bound to talk-down audio
     /// (SPEC-086 / ADR-095). r1 omits every defaulted binding field and
     /// carries a null `schedule`; r2 sets all of them. Persisted and hashed

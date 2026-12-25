@@ -240,6 +240,7 @@ fn corpus_to_rule_configs() -> Vec<RuleConfig> {
                 min_track_age_ms: 0,
                 consecutive_frames: 1,
                 cooldown_ms: 0,
+                ..Default::default()
             },
             enabled: true,
             sinks: Vec::new(),
@@ -917,6 +918,7 @@ fn every_corpus_rule_compiles() {
                 min_track_age_ms: 0,
                 consecutive_frames: 1,
                 cooldown_ms: 0,
+                ..Default::default()
             },
             enabled: true,
             sinks: Vec::new(),
@@ -969,6 +971,7 @@ fn golden_fixtures_match_expected_verdicts() {
                 min_track_age_ms: 0,
                 consecutive_frames: 1,
                 cooldown_ms: 0,
+                ..Default::default()
             },
             enabled: true,
             sinks: Vec::new(),
