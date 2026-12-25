@@ -70,10 +70,30 @@ runs at once when boot built that size's layer at the camera's shape (the
 camera restarts onto it), otherwise at the next engine restart; camera stats
 report the size the camera runs as `long_distance.effective_detector_size`.
 
-Measured cost on the reference Intel box (inference milliseconds per frame,
-highest frame rate three cameras sustain, and precision and recall per label
-from `cargo xtask detector-eval --size n|s` on the labelled frame set):
-**not yet measured.** The table goes here once it is.
+Measured inference cost on the reference Intel box (13th Gen Core i5-1340P,
+integrated GPU, engine 0.1.245, model pack v9), 2026-12-25:
+
+| Shape | Nano ms per frame (median / p95) | Small ms per frame (median / p95) | Small / Nano | Per-camera ceiling with three cameras, nano / small |
+| --- | --- | --- | --- | --- |
+| 512x288 | 5.1 / 9.1 | 9.0 / 14.3 | 1.8x | 65.8 / 37.2 fps |
+| 1024x576 | 13.7 / 20.6 | 31.3 / 39.3 | 2.3x | 24.3 / 10.7 fps |
+| 1536x864 | 34.0 / 42.5 | 96.8 / 114.7 | 2.8x | 9.8 / 3.4 fps |
+
+How it was taken, and what it does not show:
+
+* Each model ran on the GPU for 20 seconds after 30 warm-up runs, one
+  synchronous request at a time, with the engine's own OpenVINO 2025.4.1
+  libraries. The engine reaches the same libraries through ONNX Runtime's
+  OpenVINO provider, which this run did not go through.
+* It is inference only: no decode, scaling or tracking.
+* The engine kept running its seven cameras during the run. A repeat of the
+  first model at the end gave the same median (5.07 ms, then 5.06 ms).
+* The three-camera column is derived, not measured through the pipeline:
+  cameras share one detector session, so each of three gets at most a third
+  of `1000 / median`. A camera's own `max_fps` caps it below that.
+* Not yet measured: the frame rate three cameras sustain through the whole
+  pipeline, the CPU provider, and precision and recall per label from
+  `cargo xtask detector-eval --size n|s` (needs the labelled frame set).
 
 ## Why a separate venv?
 
