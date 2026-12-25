@@ -207,3 +207,143 @@ working pack for Hailo hosts running detector-only workloads.
 * HEFs are tied to a specific DFC version; bumping requires a
   re-compile pass anyway. Pinning to operator-run keeps the release
   tooling simple.
+
+## Plate reading (SPEC-251)
+
+These tools measure how well a plate localiser and a plate text recogniser read plates on our
+own footage, and train the candidates to compare. They are developer tools: nothing here is
+linked into the engine, and Slice 0 changes no engine code.
+
+Candidates and everything the tools produce live in a private data folder (`<data>`) and a
+private output folder (`<private>`), both outside every checkout, and never go into `models/`.
+`cargo xtask check-models` fails on any file in `models/` that no manifest entry names, and
+Slice 0 adds no manifest entry. A winner is added to the manifest and a `models-vN` release in
+Slice 1, as every shipped model is. Footage, frames, crops, labels and reports are never
+committed.
+
+### Setup
+
+Same environment as above, plus the plate recogniser package (pinned, with its `onnx` and
+`train` extras):
+
+```bash
+pip install -r tools/models/requirements.txt -r tools/models/requirements-plate.txt
+```
+
+The labelling steps use `tools/plate-labeler/requirements.txt` as that README says.
+
+### Private data layout
+
+The scripts here read and write these files in `<data>`; the full column table is in
+`tools/plate-labeler/README.md`.
+
+| File | Read or written by |
+|---|---|
+| `clips/<site>/<camera>/...` | read by `plate_harvest.py` and `plate_eval.py` (people put the clips there) |
+| `crops.csv`, `crops/`, `frames/` | written by `plate_harvest.py`; `train_plate_cct.py` and `train_plate_yolo26n.py` read the `part` = `train` rows |
+| `passes.csv` | read by `plate_eval.py` (only the rows of the part scored); never by the training scripts |
+| `frozen.json` | written by `plate_eval.py --freeze`, read by the test run |
+| `scorings.csv` | appended to by each test run |
+
+The training scripts write under their `--out` folder (`<private>/...`), `plate_eval.py` writes
+its JSON report to `--report`, and the scripts that write refuse a path inside the checkout.
+
+### Scripts
+
+Plate localiser export, from the repository root. `--no-manifest` writes only the ONNX file and
+needs `--output` outside `models/`:
+
+```bash
+python tools/models/gen_yoloe.py --prompts tools/models/yoloe_plate_prompts.txt \
+    --shape 1536x864 --no-manifest --output <private>/yoloe26_s_plate.onnx
+```
+
+Harvest training crops: finds plates in the clips under `<data>/clips/<subfolder>` at one frame
+per second, keeps boxes at least 80 px wide, and adds rows to `crops.csv`. A rerun adds none.
+
+```bash
+python tools/models/plate_harvest.py --data <data> --localiser <onnx> --clips <subfolder>
+```
+
+Train the recogniser from random weights (`fast-plate-ocr`, no published weights are loaded) and
+export `best.onnx` and `train_run.json` under `--out`:
+
+```bash
+python tools/models/train_plate_cct.py --data <data> --out <private>/cct [--device <name>]
+```
+
+Train the one-class localiser from the published `yolo26n` checkpoint and export a static
+1536x864 ONNX (end-to-end head, not cut) and `train_run.json`:
+
+```bash
+python tools/models/train_plate_yolo26n.py --data <data> --out <private>/yolo [--device <name>]
+```
+
+Score a localiser and recogniser on the development part. `--freeze` also writes
+`<data>/frozen.json`; `--yardstick` marks a run of the published weights so the report does not
+count toward the exit (it cannot be frozen):
+
+```bash
+python tools/models/plate_eval.py --data <data> --part dev --localiser <onnx> \
+    --recogniser <onnx> --recogniser-config <yaml> --threshold-px <100..128> \
+    --min-confidence <0..1> --fps <n> --report <private>/dev.json [--freeze | --yardstick]
+```
+
+Score the test part, only from the frozen file:
+
+```bash
+python tools/models/plate_eval.py --data <data> --part test --frozen <data>/frozen.json \
+    --localiser <onnx> --recogniser <onnx> --recogniser-config <yaml> --report <private>/test.json
+```
+
+CPU cost of one run of a model (one recogniser run is one plate read; a pass costs this times
+its reads). It needs only `numpy` and `onnxruntime`, so the file can be copied alone to the
+machine to measure. One thread, random input shaped like the model's first input (dynamic
+dimensions taken as 1), 30 warm-up runs and then 20 seconds; prints the median and 95th
+percentile in milliseconds, the number of runs, the `onnxruntime` version and the CPU name:
+
+```bash
+python tools/models/plate_bench.py --model <onnx>
+```
+
+### Order
+
+1. Record clips into `<data>/clips/` and list the passes in `passes.csv` (see
+   `tools/plate-labeler/README.md`).
+2. Export the plate localiser with `gen_yoloe.py --no-manifest`.
+3. `plate_harvest.py` over the clips to find training crops.
+4. Label the crops (`tools/plate-labeler/propose.py`, then review) and label the passes in the
+   review page.
+5. `plates.py split`, then `plates.py check-split` and `plates.py stats` (plate-labeler).
+6. `train_plate_cct.py` and `train_plate_yolo26n.py`.
+7. `plate_eval.py --part dev` (also a `--yardstick` run with the published weights), then the
+   same with `--freeze` once the threshold and floor are chosen.
+8. `plate_eval.py --part test --frozen ...`.
+9. `plate_bench.py` on the recogniser, on the box whose cost is wanted.
+
+### Rules the harness enforces
+
+- The width threshold is between 100 and 128 px.
+- The test part is scored only from the frozen file, and only if the localiser, recogniser and
+  config files hash the same as when frozen.
+- Each test scoring appends one line to `<data>/scorings.csv`.
+- A read of a pass becomes final by `consensus` in `plate_eval.py`: only the reads of the most
+  common text length are kept (a tie goes to the length with the higher summed confidence);
+  each kept read casts its confidence for its character at each position; a position's winner is
+  the character with the highest summed confidence, and its winning share is that sum divided by
+  the number of kept reads. The read is final when the mean winning share over the positions
+  reaches the `--min-confidence` floor frozen with the threshold.
+
+### Not verified by automated tests
+
+- Anything on real footage: the harvest, the scoring and the figures.
+- The training calls of the one-class localiser (`train_plate_yolo26n.py`).
+- The yardstick run with the published weights.
+
+### Tests
+
+```bash
+python3 -m unittest tools/models/test_plate_models.py tools/models/test_plate_eval.py \
+    tools/models/test_gen_yoloe.py tools/models/test_train_plate_cct.py \
+    tools/models/test_train_plate_yolo26n.py
+```
