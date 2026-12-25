@@ -135,6 +135,7 @@ pub fn spawn_tunnel(
     entitlement_cache: Arc<nexus_cloud_client::entitlements::EntitlementCache>,
     pending_acks: Arc<crate::cloud_alert_sink::PendingAckRegistry>,
     snapshot_uploader_slot: crate::cloud_alert_sink::SnapshotUploaderSlot,
+    stills_uploader_slot: crate::cold_replicator::StillsUploaderSlot,
     live_view: Arc<crate::live_view::LiveViewManager>,
     frame_stats: Arc<nexus_pipeline::FrameStatsRegistry>,
     engine_health: Arc<EngineHealth>,
@@ -192,6 +193,7 @@ pub fn spawn_tunnel(
             &registry,
             &replicator_kick,
             &snapshot_uploader_slot,
+            &stills_uploader_slot,
         )
         .await;
         if let Some(trace_rx) = trace_rx {
@@ -369,6 +371,7 @@ async fn install_cloud_blob_backend(
     registry: &Registry,
     replicator_kick: &Arc<Notify>,
     snapshot_uploader_slot: &crate::cloud_alert_sink::SnapshotUploaderSlot,
+    stills_uploader_slot: &crate::cold_replicator::StillsUploaderSlot,
 ) {
     // Reuse the trace-uploader's mTLS recipe verbatim for the SAS
     // issuance hop; the gateway authenticates the edge by client
@@ -423,11 +426,16 @@ async fn install_cloud_blob_backend(
             issuer: (*issuer).clone(),
         })
             as Arc<dyn crate::cloud_alert_sink::SnapshotUploader>);
-    let backend: Arc<dyn nexus_storage::ColdBackend> = Arc::new(AzureBlobBackend::new(
+    let azure = Arc::new(AzureBlobBackend::new(
         crate::cold_replicator::CLOUD_HANDLE,
         issuer,
         azure_http,
     ));
+    // SPEC-211 — the same backend uploads held clips' preview stills.
+    stills_uploader_slot
+        .write()
+        .replace(azure.clone() as Arc<dyn crate::cold_replicator::StillsUploader>);
+    let backend: Arc<dyn nexus_storage::ColdBackend> = azure;
 
     // Persist a `storage_backends` row so the admin UI surfaces
     // the cloud backend. `build_any_backend` refuses to (re)build

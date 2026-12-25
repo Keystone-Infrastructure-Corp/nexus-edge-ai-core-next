@@ -665,6 +665,8 @@ async fn run_camera(
         // whichever policy it runs. `None` for a tracker that cannot tell an
         // observation from a prediction: its tracks count as none.
         let mut evidence = recording_guard.evidence_producer();
+        // SPEC-211 — preview stills of the clip the controller has open.
+        let mut clip_stills: Option<crate::stills::ClipStills> = None;
         let backend = tracker_backend(tracker.name());
         // Lets a stop end a frame whose detect never answers (SPEC-089 R-4).
         let mut frame_stop = stop.clone();
@@ -1447,7 +1449,21 @@ async fn run_camera(
                     counts,
                     Some(motion),
                 );
-                record(&recording, cfg.id, RecordingCommand::Evidence(analysed)).await;
+                let receipt =
+                    record(&recording, cfg.id, RecordingCommand::Evidence(analysed)).await;
+                // SPEC-211 — a still of this frame for the open clip, when due.
+                // A controller that did not answer leaves the stills as they are.
+                if let Some(receipt) = receipt {
+                    clip_stills = crate::stills::follow(
+                        clip_stills.take(),
+                        receipt.clip.map(|c| c.clip_id),
+                        &frame,
+                        &store,
+                        &clips_cfg.clips_dir,
+                        cfg.id,
+                    )
+                    .await;
+                }
 
                 // Link this frame's alerts to the clip the controller has open
                 // now that it has decided on the frame. With
@@ -1568,6 +1584,9 @@ async fn run_camera(
         // Pipeline ended — the controller closes any clip still open so its
         // row doesn't sit forever with NULL ended_at, and answers once it has.
         record(&recording, cfg.id, RecordingCommand::Stop).await;
+        if let Some(stills) = clip_stills.take() {
+            stills.finish(&store, &clips_cfg.clips_dir).await;
+        }
         emitter.forget_camera(cfg.id);
 
         let _ = bus

@@ -983,6 +983,9 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
     // sink delivers alerts without a thumbnail. Both the sink and
     // `spawn_tunnel` share one `Arc`.
     let snapshot_uploader_slot = cloud_alert_sink::new_uploader_slot();
+    // SPEC-211 — the held-clip stills uploader, filled the same way and
+    // shared by `spawn_tunnel` and the cold replicator.
+    let stills_uploader_slot = cold_replicator::StillsUploaderSlot::default();
     let snapshots_dir = cfg.runtime.state_dir.join("snapshots");
 
     // Phase 5.6 · slice 4c-ii — build the per-engine entity-sighting
@@ -1279,6 +1282,7 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
             // byte-explosion and is quarantined rather than uploaded.
             max_cold_upload_bytes: cfg.runtime.clips.max_clip_bytes.saturating_mul(2),
             motion_clips_retention_days: cfg.runtime.clips.motion_clips_retention_days,
+            stills: stills_uploader_slot.clone(),
         };
         tokio::spawn(async move {
             cold_replicator::run_cold_replicator(cfg, store, bus, registry, async {
@@ -1302,6 +1306,7 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
             outbox: Some(cloud_outbox.clone()),
             max_cold_upload_bytes: cfg.runtime.clips.max_clip_bytes.saturating_mul(2),
             motion_clips_retention_days: cfg.runtime.clips.motion_clips_retention_days,
+            stills: Default::default(),
         };
         let kick = alert_cold_kick.clone();
         tokio::spawn(async move {
@@ -1675,6 +1680,7 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
         entitlement_cache.clone(),
         pending_acks.clone(),
         snapshot_uploader_slot.clone(),
+        stills_uploader_slot.clone(),
         live_view_manager.clone(),
         frame_stats.clone(),
         engine_health.clone(),

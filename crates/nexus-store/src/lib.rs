@@ -253,6 +253,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0044_upload_selection",
         include_str!("../migrations/0044_upload_selection.sql"),
     ),
+    (
+        "0045_clip_stills",
+        include_str!("../migrations/0045_clip_stills.sql"),
+    ),
 ];
 
 #[derive(Debug, Error)]
