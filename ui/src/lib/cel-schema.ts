@@ -94,7 +94,7 @@ export const CEL_VARIABLES: readonly CelVariable[] = [
     name: "now",
     type: "object",
     objectType: "Now",
-    doc: "Wall-clock components from the rule-engine context: hour, day_of_week.",
+    doc: "Wall-clock components from the rule-engine context: hour and day_of_week in UTC, local_hour and local_day_of_week in the delivery settings' time zone.",
   },
 ];
 
@@ -121,7 +121,7 @@ export const OBJECT_TYPES: Record<string, CelObjectType> = {
         name: "box",
         type: "object",
         objectType: "Box",
-        doc: "Bounding box in detector-frame coordinates (960x540).",
+        doc: "Bounding box in pixels of the analysis frame (512 by 288 by default).",
       },
       {
         name: "age_ms",
@@ -142,8 +142,8 @@ export const OBJECT_TYPES: Record<string, CelObjectType> = {
       { name: "y1", type: "number", doc: "Top-left y in pixels." },
       { name: "x2", type: "number", doc: "Bottom-right x in pixels." },
       { name: "y2", type: "number", doc: "Bottom-right y in pixels." },
-      { name: "w", type: "number", doc: "Width in pixels." },
-      { name: "h", type: "number", doc: "Height in pixels." },
+      { name: "width", type: "number", doc: "Width in pixels." },
+      { name: "height", type: "number", doc: "Height in pixels." },
     ],
   },
   Track: {
@@ -168,11 +168,21 @@ export const OBJECT_TYPES: Record<string, CelObjectType> = {
   },
   Now: {
     properties: [
-      { name: "hour", type: "number", doc: "Hour of day, 0-23." },
+      { name: "hour", type: "number", doc: "Hour of day in UTC, 0-23." },
       {
         name: "day_of_week",
         type: "number",
-        doc: "Day of week, 0=Sunday, 6=Saturday.",
+        doc: "Day of week in UTC, 1=Monday to 7=Sunday.",
+      },
+      {
+        name: "local_hour",
+        type: "number",
+        doc: "Hour of day in the delivery settings' time zone, 0-23.",
+      },
+      {
+        name: "local_day_of_week",
+        type: "number",
+        doc: "Day of week in the delivery settings' time zone, 1=Monday to 7=Sunday.",
       },
     ],
   },
@@ -208,7 +218,7 @@ export const ATTRIBUTE_KEYS: Record<AttributeKeyCatalog, readonly AttributeKey[]
     {
       name: "motion.dwell_seconds",
       type: "number",
-      doc: "Integer seconds since this track was first observed.",
+      doc: "Integer seconds since the object was first seen, moving or not.",
     },
     {
       name: "motion.zone_state",
@@ -385,23 +395,23 @@ export const CEL_SNIPPETS: readonly CelSnippet[] = [
   },
   {
     label: "loitering",
-    detail: "Track has been observed for N+ seconds",
-    template: "object.attributes['motion.dwell_seconds'] >= ${30}",
+    detail: "Object first seen N+ seconds ago, moving or not",
+    template: "object.attributes['motion.dwell_seconds'] >= ${1:30}",
   },
   {
     label: "crowd forming",
     detail: "N+ other same-label tracks within proximity",
-    template: "object.attributes['group.size'] >= ${3}",
+    template: "object.attributes['group.size'] >= ${1:3}",
   },
   {
     label: "after hours",
-    detail: "Between 22:00 and 06:00 local",
-    template: "now.hour >= ${22} || now.hour < ${6}",
+    detail: "Between 22:00 and 06:00 in the delivery settings' time zone",
+    template: "now.local_hour >= ${1:22} || now.local_hour < ${2:6}",
   },
   {
     label: "weekend activity",
-    detail: "Saturday or Sunday",
-    template: "now.day_of_week == 0 || now.day_of_week == 6",
+    detail: "Saturday or Sunday in the delivery settings' time zone",
+    template: "now.local_day_of_week >= 6",
   },
   {
     label: "specific camera",
