@@ -584,6 +584,72 @@ mod tests {
         );
     }
 
+    /// FROZEN cross-repo vector for SPEC-227 `size`. An explicit `"n"` is the
+    /// default and hashes exactly as [`detector_config_default_frozen_vector`];
+    /// `"s"` carries the key. The cloud's `normalize_detector_config` (SPEC-228)
+    /// must produce the same two SHAs.
+    #[test]
+    fn detector_config_size_frozen_vector() {
+        let sized = |size: &str| {
+            let m: ModelConfig = serde_json::from_value(json!({
+                "kind": "yolo",
+                "preset": "512x288",
+                "input_width": 512,
+                "input_height": 288,
+                "size": size,
+            }))
+            .expect("model config");
+            hash_detector_config(&[camera(1, &[], Some(m))])
+        };
+        assert_eq!(
+            sized("n"),
+            Some("5c14a4012b1233ed210e7cdeb28a629e7bfe20a85e37db0338bd4d0c245dd142".to_owned()),
+            "the default hashes as a config without the field"
+        );
+        let m: ModelConfig = serde_json::from_value(json!({"kind": "yolo", "size": "s"})).unwrap();
+        assert_eq!(
+            canonical_json(&serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap()),
+            r#"{"input_height":288,"input_width":512,"kind":"yolo","preset":"512x288","score_threshold":0.3,"size":"s"}"#
+        );
+        assert_eq!(
+            sized("s"),
+            Some("ee8e4d94c27f971c37cfdda49861a8c8bcb8ed60c7181e75bf3f602742819300".to_owned()),
+        );
+    }
+
+    /// FROZEN: an ensemble whose members leave `size` at the default, or
+    /// spell it `"n"`, canonicalizes with no `size` key — the form it had
+    /// before SPEC-227 (`ModelConfig` otherwise unchanged) — and hashes to it.
+    #[test]
+    fn detector_config_ensemble_default_member_size_is_left_out() {
+        let ensemble = |member: serde_json::Value| {
+            let m: ModelConfig = serde_json::from_value(json!({
+                "kind": "ensemble",
+                "members": [member.clone(), member],
+            }))
+            .expect("model config");
+            let value: serde_json::Value =
+                serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+            (
+                canonical_json(&value),
+                hash_detector_config(&[camera(1, &[], Some(m))]),
+            )
+        };
+        let (canonical, hash) = ensemble(json!({"kind": "yolo"}));
+        assert_eq!(
+            canonical,
+            r#"{"input_height":288,"input_width":512,"kind":"ensemble","members":[{"input_height":288,"input_width":512,"kind":"yolo","preset":"512x288","score_threshold":0.3},{"input_height":288,"input_width":512,"kind":"yolo","preset":"512x288","score_threshold":0.3}],"preset":"512x288","score_threshold":0.3}"#
+        );
+        assert_eq!(
+            hash.as_deref(),
+            Some("5b17dcd7a71ed4699d28a98d3938a59a9f0377abbfb538492dcbab95f23ba7e2")
+        );
+        assert_eq!(
+            ensemble(json!({"kind": "yolo", "size": "n"})),
+            (canonical, hash)
+        );
+    }
+
     /// FROZEN cross-repo vector for `rules`. A rule authored by the
     /// console — which emits neither `verify` (no UI for it) nor the
     /// debounce knobs beyond `cooldown_ms` — round-trips through the

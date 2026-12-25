@@ -37,7 +37,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use nexus_config::{CameraConfig, InferenceConfig, ModelConfig};
+use nexus_config::{CameraConfig, DetectorSize, InferenceConfig, ModelConfig};
 use tracing::{error, info, warn};
 
 use crate::detectors::{Detector, InferenceError};
@@ -54,6 +54,8 @@ struct LayerKey {
     kind: String,
     input_w: u32,
     input_h: u32,
+    /// SPEC-227 — nano and small at one shape are different models.
+    size: DetectorSize,
 }
 
 impl LayerKey {
@@ -62,6 +64,7 @@ impl LayerKey {
             kind: model.kind.clone(),
             input_w: model.input_width,
             input_h: model.input_height,
+            size: model.size,
         }
     }
 
@@ -80,7 +83,11 @@ impl LayerKey {
     }
 
     fn display(&self) -> String {
-        format!("{}@{}x{}", self.kind, self.input_w, self.input_h)
+        let size = match self.size {
+            DetectorSize::N => "",
+            DetectorSize::S => ":s",
+        };
+        format!("{}{size}@{}x{}", self.kind, self.input_w, self.input_h)
     }
 }
 
@@ -99,6 +106,8 @@ pub struct InferenceRouter {
     /// is shared, so this is a floor: nothing below it ever leaves the
     /// detector, whatever a camera on it asks for.
     floors: BTreeMap<LayerKey, f32>,
+    /// The host config every layer derives from (backend, EPs, model pack).
+    host: InferenceConfig,
 }
 
 impl InferenceRouter {
@@ -128,6 +137,13 @@ impl InferenceRouter {
         visual_prompt_store: Option<Arc<dyn VisualPromptStore>>,
         visual_embedding_dim: Option<usize>,
     ) -> Result<Self, InferenceError> {
+        // SPEC-227 — a small default this core cannot run boots on nano.
+        let mut host = default_cfg.clone();
+        if let Err(why) = refuse_unrunnable_size(&host) {
+            error!("router: inference.model {why}; ignoring size `s`, running size `n`");
+            to_nano(&mut host.model);
+        }
+        let default_cfg = &host;
         let default_key = LayerKey::from_model(&default_cfg.model);
         let mut layers: BTreeMap<LayerKey, InferenceLayer> = BTreeMap::new();
 
@@ -137,6 +153,18 @@ impl InferenceRouter {
         // lost its candidates inside the detector, by camera order.
         let mut floors: BTreeMap<LayerKey, f32> = BTreeMap::new();
         floors.insert(default_key.floor_key(), default_cfg.model.score_threshold);
+        // SPEC-227 — the key a model's layer really gets: a size `s` this
+        // core cannot run is built as nano, so it lowers the nano floor.
+        let resolved = |m: &ModelConfig| {
+            let key = LayerKey::from_model(m);
+            match refuse_unrunnable_size(&derive_inference_cfg(default_cfg, m)) {
+                Ok(()) => key,
+                Err(_) => LayerKey {
+                    size: DetectorSize::N,
+                    ..key
+                },
+            }
+        };
         let mut lower = |key: LayerKey, threshold: f32| {
             floors
                 .entry(key.floor_key())
@@ -147,20 +175,16 @@ impl InferenceRouter {
             let base = cam.detector.model_override.as_ref();
             let threshold = base.map_or(default_cfg.model.score_threshold, |m| m.score_threshold);
             if let Some(m) = base {
-                lower(LayerKey::from_model(m), threshold);
+                lower(resolved(m), threshold);
             }
             if let (Some(dw), Some(dh)) = (
                 cam.behavior.detector_downscale_to_width,
                 cam.behavior.detector_downscale_to_height,
             ) {
-                lower(
-                    LayerKey {
-                        kind: base.map_or(&default_cfg.model.kind, |m| &m.kind).clone(),
-                        input_w: dw,
-                        input_h: dh,
-                    },
-                    threshold,
-                );
+                let mut low = base.unwrap_or(&default_cfg.model).clone();
+                low.input_width = dw;
+                low.input_height = dh;
+                lower(resolved(&low), threshold);
             }
         }
         // An ensemble member shares a standalone layer's detector on Hailo
@@ -173,7 +197,12 @@ impl InferenceRouter {
                 .filter_map(|c| c.detector.model_override.as_ref()),
         );
         for member in models.flat_map(|m| &m.members) {
-            lower(LayerKey::from_model(member), member.score_threshold);
+            // A member's `s` is always refused, so every member builds as nano.
+            let key = LayerKey {
+                size: DetectorSize::N,
+                ..LayerKey::from_model(member)
+            };
+            lower(key, member.score_threshold);
         }
         let ctx = BuildContext {
             visual_prompt_store,
@@ -214,7 +243,7 @@ impl InferenceRouter {
             let Some(override_cfg) = cam.detector.model_override.as_ref() else {
                 continue;
             };
-            let key = LayerKey::from_model(override_cfg);
+            let mut key = LayerKey::from_model(override_cfg);
             if key == default_key || layers.contains_key(&key) {
                 continue;
             }
@@ -228,7 +257,21 @@ impl InferenceRouter {
                 })
                 .map(|c| c.id)
                 .collect();
-            let derived = with_floor(derive_inference_cfg(default_cfg, override_cfg), &key);
+            let mut derived = with_floor(derive_inference_cfg(default_cfg, override_cfg), &key);
+            if let Err(why) = refuse_unrunnable_size(&derived) {
+                warn!(
+                    key = %key.display(),
+                    camera_ids = ?camera_ids,
+                    "router: per-camera model_override {why}; ignoring size `s`, these \
+                     cameras run size `n` at the same shape"
+                );
+                to_nano(&mut derived.model);
+                key = LayerKey::from_model(&derived.model);
+                if layers.contains_key(&key) {
+                    continue;
+                }
+                derived = with_floor(derived, &key);
+            }
             match build_with_context(&derived, &ctx) {
                 Ok(layer) => {
                     // A fail-soft build still returns Ok, with a detector
@@ -286,11 +329,24 @@ impl InferenceRouter {
             let mut low_model = base_model.clone();
             low_model.input_width = dw;
             low_model.input_height = dh;
-            let key = LayerKey::from_model(&low_model);
+            let mut key = LayerKey::from_model(&low_model);
             if layers.contains_key(&key) {
                 continue;
             }
-            let derived = with_floor(derive_inference_cfg(default_cfg, &low_model), &key);
+            let mut derived = with_floor(derive_inference_cfg(default_cfg, &low_model), &key);
+            if let Err(why) = refuse_unrunnable_size(&derived) {
+                warn!(
+                    key = %key.display(),
+                    camera_id = cam.id,
+                    "router: low-res layer {why}; ignoring size `s`, it runs size `n` at that shape"
+                );
+                to_nano(&mut derived.model);
+                key = LayerKey::from_model(&derived.model);
+                if layers.contains_key(&key) {
+                    continue;
+                }
+                derived = with_floor(derived, &key);
+            }
             match build_with_context(&derived, &ctx) {
                 Ok(layer) => {
                     info!(
@@ -316,6 +372,7 @@ impl InferenceRouter {
             layers,
             default_threshold: default_cfg.model.score_threshold,
             floors,
+            host: default_cfg.clone(),
         })
     }
 
@@ -343,13 +400,26 @@ impl InferenceRouter {
 
     /// The layer a camera's main detector really runs on: its override's
     /// when that was built, the default otherwise.
+    /// SPEC-227: a small override this core could not run, runs nano.
     fn main_key(&self, cam: &CameraConfig) -> LayerKey {
-        cam.detector
+        let Some(key) = cam
+            .detector
             .model_override
             .as_ref()
             .map(LayerKey::from_model)
-            .filter(|k| self.layers.contains_key(k))
-            .unwrap_or_else(|| self.default_key.clone())
+        else {
+            return self.default_key.clone();
+        };
+        [
+            key.clone(),
+            LayerKey {
+                size: DetectorSize::N,
+                ..key
+            },
+        ]
+        .into_iter()
+        .find(|k| self.layers.contains_key(k))
+        .unwrap_or_else(|| self.default_key.clone())
     }
 
     /// The `(kind, input width, input height)` of the layer
@@ -360,19 +430,33 @@ impl InferenceRouter {
         (key.kind, key.input_w, key.input_h)
     }
 
-    /// The camera's E3 low-res layer, when it asked for one and it built.
+    /// SPEC-227 — the detector size of the layer [`Self::main_key`] picks:
+    /// `n` when a requested `s` was refused at boot.
+    pub fn main_size(&self, cam: &CameraConfig) -> DetectorSize {
+        self.main_key(cam).size
+    }
+
+    /// The camera's E3 low-res layer, when it asked for one and it built; a
+    /// small camera whose low-res shape was refused runs nano there.
     fn low_res_key(&self, cam: &CameraConfig) -> Option<LayerKey> {
         let key = LayerKey {
-            kind: cam
+            input_w: cam.behavior.detector_downscale_to_width?,
+            input_h: cam.behavior.detector_downscale_to_height?,
+            ..cam
                 .detector
                 .model_override
                 .as_ref()
-                .map_or(&self.default_key.kind, |m| &m.kind)
-                .clone(),
-            input_w: cam.behavior.detector_downscale_to_width?,
-            input_h: cam.behavior.detector_downscale_to_height?,
+                .map_or_else(|| self.default_key.clone(), LayerKey::from_model)
         };
-        self.layers.contains_key(&key).then_some(key)
+        [
+            key.clone(),
+            LayerKey {
+                size: DetectorSize::N,
+                ..key
+            },
+        ]
+        .into_iter()
+        .find(|k| self.layers.contains_key(k))
     }
 
     /// Re-apply the camera's own threshold on top of a shared layer's.
@@ -480,6 +564,72 @@ impl InferenceRouter {
 
     pub fn default_kind(&self) -> &str {
         &self.default_key.kind
+    }
+
+    /// SPEC-227 — why this core cannot run `model`'s detector size, checked
+    /// before a config is saved so a refused one leaves the camera on the
+    /// model it runs now. Size `s` on an ensemble member is always refused.
+    pub fn refuse_unrunnable_size(&self, model: &ModelConfig) -> Result<(), String> {
+        refuse_unrunnable_size(&derive_inference_cfg(&self.host, model))
+    }
+}
+
+fn to_nano(model: &mut ModelConfig) {
+    model.size = DetectorSize::N;
+    model.members.iter_mut().for_each(to_nano);
+}
+
+/// The closed-vocabulary ONNX for `size` at one shape, e.g. `yolo26s_512x288.onnx`.
+pub(crate) fn closed_vocab_onnx(size: DetectorSize, w: u32, h: u32) -> String {
+    format!("{}_{w}x{h}.onnx", size.yolo_stem())
+}
+
+/// See [`InferenceRouter::refuse_unrunnable_size`]; `cfg` is the derived
+/// per-layer config, so `pack_path` is already inherited from the host.
+fn refuse_unrunnable_size(cfg: &InferenceConfig) -> Result<(), String> {
+    fn any_small(m: &ModelConfig) -> bool {
+        m.size != DetectorSize::N || m.members.iter().any(any_small)
+    }
+    let m = &cfg.model;
+    // `LayerKey` does not carry member sizes, so a small member could share
+    // a layer with a camera that asked for nano.
+    if m.members.iter().any(any_small) {
+        return Err(
+            "detector size `s` is refused on an ensemble member: ensemble member sizes are not \
+             supported; set `size` on a single `yolo` detector"
+                .to_owned(),
+        );
+    }
+    if m.size == DetectorSize::N {
+        return Ok(());
+    }
+    if !matches!(m.kind.as_str(), "yolo" | "yolo26n" | "closed_vocab") {
+        return Err(format!(
+            "detector size `s` applies only to the closed-vocabulary `yolo` detector, not `{}`",
+            m.kind
+        ));
+    }
+    if let Some(ep) = cfg
+        .ep_priority
+        .iter()
+        .map(|ep| ep.trim().to_ascii_lowercase())
+        .find(|ep| ep == "hailo" || ep == "npu")
+    {
+        return Err(format!(
+            "detector size `s` is refused: this core runs the `{ep}` backend, and the small \
+             detector ships only for ONNX Runtime on the CPU or GPU"
+        ));
+    }
+    let file = closed_vocab_onnx(m.size, m.input_width, m.input_height);
+    match &m.pack_path {
+        Some(pack) if pack.join(&file).is_file() => Ok(()),
+        Some(pack) => Err(format!(
+            "detector size `s` needs `{}`, which this core does not have",
+            pack.join(&file).display()
+        )),
+        None => Err(format!(
+            "detector size `s` needs `{file}`, and this core has no model pack configured"
+        )),
     }
 }
 
@@ -955,6 +1105,57 @@ mod tests {
         }
     }
 
+    /// SPEC-227 — a small override the core cannot run shares the nano layer
+    /// at its shape, so that layer is built at the lower of both cameras'
+    /// thresholds whichever camera the router met first. `EMITS` is not the
+    /// closed-vocabulary kind, so its `s` is refused and runs as nano.
+    #[tokio::test]
+    async fn a_refused_small_override_shares_the_nano_floor_in_either_order() {
+        let cfg = cfg_with_kind("mock");
+        let mut strict_small = override_cam(1, 0.95, 640);
+        if let Some(m) = strict_small.detector.model_override.as_mut() {
+            m.size = nexus_config::DetectorSize::S;
+        }
+        let loose = override_cam(2, 0.20, 640);
+        for cams in [
+            vec![strict_small.clone(), loose.clone()],
+            vec![loose.clone(), strict_small.clone()],
+        ] {
+            let router = InferenceRouter::build(&cfg, &cams).unwrap();
+            assert_eq!(router.layer_keys().len(), 2, "one shared nano layer");
+            assert_eq!(detection_count(&router, &loose).await, 1);
+            assert_eq!(detection_count(&router, &strict_small).await, 0);
+            assert_eq!(
+                router.score_thresholds_for_camera(&loose),
+                Some((0.20, 0.20))
+            );
+        }
+    }
+
+    /// The other way round: the refused small override asks for less, so it
+    /// lowers the shared nano floor and keeps what it asked for.
+    #[tokio::test]
+    async fn a_refused_small_override_lowers_the_nano_floor_in_either_order() {
+        let cfg = cfg_with_kind("mock");
+        let mut loose_small = override_cam(1, 0.20, 640);
+        if let Some(m) = loose_small.detector.model_override.as_mut() {
+            m.size = nexus_config::DetectorSize::S;
+        }
+        let strict = override_cam(2, 0.95, 640);
+        for cams in [
+            vec![loose_small.clone(), strict.clone()],
+            vec![strict.clone(), loose_small.clone()],
+        ] {
+            let router = InferenceRouter::build(&cfg, &cams).unwrap();
+            assert_eq!(detection_count(&router, &loose_small).await, 1);
+            assert_eq!(detection_count(&router, &strict).await, 0);
+            assert_eq!(
+                router.score_thresholds_for_camera(&loose_small),
+                Some((0.20, 0.20))
+            );
+        }
+    }
+
     /// An override that resolves to the DEFAULT layer's identity still gets
     /// its own threshold, lower or higher than `inference.model`'s.
     #[tokio::test]
@@ -1194,5 +1395,179 @@ mod tests {
             crate::member_build_threshold(&members, &members[2], &ctx),
             0.90
         );
+    }
+
+    /// SPEC-227 — a host on ONNX Runtime with `pack` as its model pack.
+    fn yolo_host(pack: &std::path::Path, ep: &str) -> InferenceConfig {
+        let mut cfg = cfg_with_kind("yolo");
+        cfg.ep_priority = vec![ep.into(), "cpu".into()];
+        cfg.model.pack_path = Some(pack.to_path_buf());
+        cfg
+    }
+
+    fn small(width: u32, height: u32) -> ModelConfig {
+        ModelConfig {
+            kind: "yolo".into(),
+            size: nexus_config::DetectorSize::S,
+            input_width: width,
+            input_height: height,
+            preset: format!("{width}x{height}"),
+            ..Default::default()
+        }
+    }
+
+    #[cfg(not(feature = "ort"))]
+    fn with_override(id: i64, model: ModelConfig) -> CameraConfig {
+        let mut c = cam(id, None);
+        c.detector.model_override = Some(model);
+        c
+    }
+
+    /// The small model is refused, naming the file, until the pack holds it.
+    #[test]
+    fn small_size_needs_its_own_file_for_the_shape() {
+        let pack = tempfile::tempdir().unwrap();
+        let router = InferenceRouter::build(&yolo_host(pack.path(), "openvino"), &[]).unwrap();
+        let why = router
+            .refuse_unrunnable_size(&small(1024, 576))
+            .unwrap_err();
+        assert!(why.contains("yolo26s_1024x576.onnx"), "{why}");
+
+        std::fs::write(pack.path().join("yolo26s_1024x576.onnx"), b"").unwrap();
+        assert_eq!(router.refuse_unrunnable_size(&small(1024, 576)), Ok(()));
+        let why = router.refuse_unrunnable_size(&small(512, 288)).unwrap_err();
+        assert!(why.contains("yolo26s_512x288.onnx"), "{why}");
+        assert_eq!(
+            router.refuse_unrunnable_size(&ModelConfig::default()),
+            Ok(())
+        );
+    }
+
+    /// Hailo and NPU hosts have no small build: refused with the reason,
+    /// even when the ONNX file is present.
+    #[test]
+    fn small_size_is_refused_on_hailo_and_npu() {
+        let pack = tempfile::tempdir().unwrap();
+        std::fs::write(pack.path().join("yolo26s_512x288.onnx"), b"").unwrap();
+        for ep in ["hailo", "NPU"] {
+            let router = InferenceRouter::build(&yolo_host(pack.path(), ep), &[]).unwrap();
+            let why = router.refuse_unrunnable_size(&small(512, 288)).unwrap_err();
+            assert!(why.contains(&ep.to_ascii_lowercase()), "{why}");
+            assert_eq!(
+                router.refuse_unrunnable_size(&ModelConfig::default()),
+                Ok(())
+            );
+        }
+    }
+
+    /// `size` means a closed-vocabulary size: it is refused on another kind,
+    /// and always refused on an ensemble member, nested ones included.
+    #[test]
+    fn small_size_is_refused_on_other_kinds_and_ensemble_members() {
+        let pack = tempfile::tempdir().unwrap();
+        let router = InferenceRouter::build(&yolo_host(pack.path(), "cpu"), &[]).unwrap();
+        let mut world = small(512, 288);
+        world.kind = "yolo_world".into();
+        let why = router.refuse_unrunnable_size(&world).unwrap_err();
+        assert!(why.contains("yolo_world"), "{why}");
+        let ensemble = ModelConfig {
+            kind: "ensemble".into(),
+            members: vec![ModelConfig::default(), small(512, 288)],
+            ..Default::default()
+        };
+        let why = router.refuse_unrunnable_size(&ensemble).unwrap_err();
+        assert!(
+            why.contains("ensemble member sizes are not supported"),
+            "{why}"
+        );
+        // Refused even when the small file is present: the layer key does not
+        // carry member sizes, so two cameras could share the wrong model.
+        std::fs::write(pack.path().join("yolo26s_512x288.onnx"), b"").unwrap();
+        let why = router.refuse_unrunnable_size(&ensemble).unwrap_err();
+        assert!(
+            why.contains("ensemble member sizes are not supported"),
+            "{why}"
+        );
+        let default_members = ModelConfig {
+            kind: "ensemble".into(),
+            members: vec![ModelConfig::default(), ModelConfig::default()],
+            ..Default::default()
+        };
+        assert_eq!(router.refuse_unrunnable_size(&default_members), Ok(()));
+        let nested = ModelConfig {
+            kind: "ensemble".into(),
+            members: vec![ModelConfig::default(), ensemble],
+            ..Default::default()
+        };
+        let why = router.refuse_unrunnable_size(&nested).unwrap_err();
+        assert!(
+            why.contains("ensemble member sizes are not supported"),
+            "{why}"
+        );
+    }
+
+    /// The same shape at two sizes is two layers.
+    // A `yolo` layer opens a real ONNX Runtime session under `ort`; without it, a mock.
+    #[cfg(not(feature = "ort"))]
+    #[test]
+    fn small_and_nano_at_one_shape_are_separate_layers() {
+        let pack = tempfile::tempdir().unwrap();
+        std::fs::write(pack.path().join("yolo26s_512x288.onnx"), b"").unwrap();
+        let cams = [cam(1, None), with_override(2, small(512, 288))];
+        let router = InferenceRouter::build(&yolo_host(pack.path(), "cpu"), &cams).unwrap();
+        assert_eq!(router.layer_keys(), ["yolo@512x288", "yolo:s@512x288"]);
+    }
+
+    /// A saved small override whose file is gone by boot runs nano at its own
+    /// shape, and a small default falls back to nano, rather than building a
+    /// detector that reports nothing.
+    // A `yolo` layer opens a real ONNX Runtime session under `ort`; without it, a mock.
+    #[cfg(not(feature = "ort"))]
+    #[test]
+    fn small_without_its_file_at_boot_runs_the_nano_model() {
+        let pack = tempfile::tempdir().unwrap();
+        let mut host = yolo_host(pack.path(), "cpu");
+        let cams = [
+            with_override(1, small(512, 288)),
+            with_override(2, small(1024, 576)),
+        ];
+        let router = InferenceRouter::build(&host, &cams).unwrap();
+        assert_eq!(router.layer_keys(), ["yolo@512x288", "yolo@1024x576"]);
+        assert_eq!(router.main_model(&cams[0]), ("yolo".into(), 512, 288));
+        // Nano at the override's own shape, not the default's.
+        assert_eq!(router.main_model(&cams[1]), ("yolo".into(), 1024, 576));
+
+        host.model.size = nexus_config::DetectorSize::S;
+        let router = InferenceRouter::build(&host, &[]).unwrap();
+        assert_eq!(router.layer_keys(), ["yolo@512x288"]);
+    }
+
+    /// A small camera whose low-res shape has no small file keeps its
+    /// adaptive downscale on the nano layer at that shape.
+    // A `yolo` layer opens a real ONNX Runtime session under `ort`; without it, a mock.
+    #[cfg(not(feature = "ort"))]
+    #[test]
+    fn small_low_res_without_its_file_uses_the_nano_layer_at_that_shape() {
+        let pack = tempfile::tempdir().unwrap();
+        std::fs::write(pack.path().join("yolo26s_1024x576.onnx"), b"").unwrap();
+        let mut c = with_override(1, small(1024, 576));
+        c.behavior.detector_downscale_to_width = Some(512);
+        c.behavior.detector_downscale_to_height = Some(288);
+        let router = InferenceRouter::build(&yolo_host(pack.path(), "cpu"), &[c.clone()]).unwrap();
+        assert_eq!(router.main_size(&c), nexus_config::DetectorSize::S);
+        assert!(router.detector_for_camera_low_res(&c).is_some());
+
+        // A low-res shape no other camera uses gets its own nano layer.
+        let pack = tempfile::tempdir().unwrap();
+        std::fs::write(pack.path().join("yolo26s_1536x864.onnx"), b"").unwrap();
+        let mut c = with_override(2, small(1536, 864));
+        c.behavior.detector_downscale_to_width = Some(1024);
+        c.behavior.detector_downscale_to_height = Some(576);
+        let router = InferenceRouter::build(&yolo_host(pack.path(), "cpu"), &[c.clone()]).unwrap();
+        assert_eq!(
+            router.layer_keys(),
+            ["yolo@512x288", "yolo@1024x576", "yolo:s@1536x864"]
+        );
+        assert!(router.detector_for_camera_low_res(&c).is_some());
     }
 }

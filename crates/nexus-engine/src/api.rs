@@ -1749,6 +1749,15 @@ fn compare_and_set_recording_policy(
     Ok(())
 }
 
+/// SPEC-227 — refuse a `model_override` size this core cannot run, so the
+/// camera keeps the model it runs now.
+fn refuse_unrunnable_size(s: &ApiState, cam: &CameraConfig) -> Result<(), String> {
+    cam.detector
+        .model_override
+        .as_ref()
+        .map_or(Ok(()), |m| s.inference_router.refuse_unrunnable_size(m))
+}
+
 async fn upsert_camera(
     State(s): State<ApiState>,
     Path(id): Path<CameraId>,
@@ -1813,6 +1822,15 @@ async fn upsert_camera(
         return Err(recording_policy_conflict());
     }
     let before = cameras.into_iter().find(|c| c.id == id);
+    // SPEC-227 — only a changed override is checked: one saved earlier whose
+    // file an update has since removed must not block an unrelated edit.
+    if before
+        .as_ref()
+        .and_then(|b| b.detector.model_override.as_ref())
+        != cam.detector.model_override.as_ref()
+    {
+        refuse_unrunnable_size(&s, &cam).map_err(|why| ApiError(StatusCode::BAD_REQUEST, why))?;
+    }
     compare_and_set_recording_policy(before.as_ref(), &mut cam, expected.as_deref())?;
     commit_camera_write(
         &s,
@@ -2004,6 +2022,7 @@ async fn create_camera(
     cam.id = 0;
     validate_analysis_url(&cam.ingest)?;
     cam.validate_finite()
+        .and_then(|()| refuse_unrunnable_size(&s, &cam))
         .map_err(|why| ApiError(StatusCode::BAD_REQUEST, why))?;
     // Codec autodetect: if the operator didn't specify a codec
     // and the source is rtsp/rtsps, run one RTSP DESCRIBE probe
@@ -3346,6 +3365,9 @@ struct CameraFrameStatsView {
 struct LongDistanceView {
     effective_detector_input_width: Option<u32>,
     effective_model_kind: Option<String>,
+    /// SPEC-227 — the size the camera runs: a saved size whose layer boot
+    /// did not build runs only after the next engine restart.
+    effective_detector_size: Option<nexus_config::DetectorSize>,
     inherited_detector_input_width: u32,
     inherited_model_kind: String,
     in_effect: Option<bool>,
@@ -3363,6 +3385,7 @@ fn long_distance_view(
         return LongDistanceView {
             effective_detector_input_width: None,
             effective_model_kind: None,
+            effective_detector_size: None,
             inherited_detector_input_width: core.input_width,
             inherited_model_kind: core.kind.clone(),
             in_effect: None,
@@ -3374,6 +3397,7 @@ fn long_distance_view(
     LongDistanceView {
         effective_detector_input_width: Some(width),
         effective_model_kind: Some(kind),
+        effective_detector_size: Some(router.main_size(cam)),
         inherited_detector_input_width: core.input_width,
         inherited_model_kind: core.kind.clone(),
         in_effect: Some(tiling.long_distance_in_effect),
@@ -11820,7 +11844,8 @@ mod tests {
         (one["long_distance"].clone(), row)
     }
 
-    /// SPEC-093 — the six-key object, hand-written per case.
+    /// SPEC-093 — the seven-key object, hand-written per case; the size is
+    /// nano unless a case sets it.
     fn long_distance_json(
         effective: Option<(u32, &str)>,
         inherited: (u32, &str),
@@ -11830,6 +11855,7 @@ mod tests {
         serde_json::json!({
             "effective_detector_input_width": effective.map(|e| e.0),
             "effective_model_kind": effective.map(|e| e.1),
+            "effective_detector_size": effective.map(|_| "n"),
             "inherited_detector_input_width": inherited.0,
             "inherited_model_kind": inherited.1,
             "in_effect": in_effect,
@@ -11889,7 +11915,40 @@ mod tests {
             want: serde_json::Value,
         }
         let yolo_1024 = r#"{"kind":"yolo","input_width":1024,"input_height":576}"#;
+        // SPEC-227: the pack holds the small file at 1024x576 only.
+        let pack = tempfile::tempdir().unwrap();
+        std::fs::write(pack.path().join("yolo26s_1024x576.onnx"), b"").unwrap();
+        let packed_core = nexus_config::ModelConfig {
+            pack_path: Some(pack.path().to_path_buf()),
+            ..yolo_core(512)
+        };
+        let small_ran = {
+            let mut want =
+                long_distance_json(Some((1024, "yolo")), (512, "yolo"), Some(false), None);
+            want["effective_detector_size"] = "s".into();
+            want
+        };
         let cases = [
+            Case {
+                name: "a small override with its file runs size s",
+                core: packed_core.clone(),
+                mode: false,
+                model_override: Some(
+                    r#"{"kind":"yolo","input_width":1024,"input_height":576,"size":"s"}"#,
+                ),
+                frames: false,
+                want: small_ran,
+            },
+            Case {
+                name: "a small override without its file runs size n at its shape",
+                core: packed_core.clone(),
+                mode: false,
+                model_override: Some(
+                    r#"{"kind":"yolo","input_width":1536,"input_height":864,"size":"s"}"#,
+                ),
+                frames: false,
+                want: long_distance_json(Some((1536, "yolo")), (512, "yolo"), Some(false), None),
+            },
             Case {
                 name: "mode off, inherits, with frames",
                 core: yolo_core(512),
@@ -14388,6 +14447,93 @@ mod tests {
             .await
             .expect("the camera list must stay readable");
         assert!(cameras[0].detector.model_override.is_none());
+    }
+
+    /// SPEC-227 — a `size: "s"` detector config is refused, naming the
+    /// missing file, while this core's pack lacks the small model for the
+    /// shape; no camera is written, so each keeps the model it runs. Once the
+    /// file is there the same push applies.
+    #[tokio::test]
+    async fn fleet_apply_detector_config_refuses_a_size_without_its_file() {
+        const SECRET: &[u8] = b"fleet-detector-size-secret";
+        let pack = tempfile::tempdir().unwrap();
+        let host = nexus_config::ModelConfig {
+            pack_path: Some(pack.path().to_path_buf()),
+            ..Default::default()
+        };
+        let (app, store, _dir, _reg, _bus) = build_test_router_with_model(Some(SECRET), host).await;
+        store
+            .upsert_camera(&fleet_test_camera(1, "front"))
+            .await
+            .unwrap();
+
+        let body = serde_json::json!({
+            "kind": "yolo", "preset": "1024x576", "input_width": 1024, "input_height": 576,
+            "size": "s",
+        });
+        let res = fleet_apply(&app, SECRET, "detector_config", body.clone()).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let why = String::from_utf8(
+            to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(why.contains("yolo26s_1024x576.onnx"), "{why}");
+        assert!(store.list_cameras().await.unwrap()[0]
+            .detector
+            .model_override
+            .is_none());
+
+        std::fs::write(pack.path().join("yolo26s_1024x576.onnx"), b"").unwrap();
+        let res = fleet_apply(&app, SECRET, "detector_config", body).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let cam = &store.list_cameras().await.unwrap()[0];
+        assert_eq!(
+            cam.detector.model_override.as_ref().map(|m| m.size),
+            Some(nexus_config::DetectorSize::S)
+        );
+    }
+
+    /// SPEC-227 — a camera saved with a small `model_override` this core
+    /// cannot run is refused the same way, and the saved camera is unchanged.
+    #[tokio::test]
+    async fn a_camera_save_with_an_unrunnable_size_is_refused() {
+        let (app, store, _dir) = build_test_router(None).await;
+        store_default_camera(&store, true).await;
+        let saved = store.list_cameras().await.unwrap()[0].clone();
+        let mut edit = saved.clone();
+        edit.detector.model_override = Some(nexus_config::ModelConfig {
+            size: nexus_config::DetectorSize::S,
+            ..Default::default()
+        });
+        let (status, body) = put_camera_expecting(app, edit, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(store.list_cameras().await.unwrap()[0]
+            .detector
+            .model_override
+            .is_none());
+    }
+
+    /// SPEC-227 — a small override saved while its file was there, and
+    /// lost since (an update restages the pack), does not block an
+    /// unrelated edit that resends it unchanged.
+    #[tokio::test]
+    async fn a_camera_save_keeping_its_saved_size_is_not_refused() {
+        let (app, store, _dir) = build_test_router(None).await;
+        store_default_camera(&store, true).await;
+        let mut saved = store.list_cameras().await.unwrap()[0].clone();
+        saved.detector.model_override = Some(nexus_config::ModelConfig {
+            size: nexus_config::DetectorSize::S,
+            ..Default::default()
+        });
+        store.upsert_camera(&saved).await.unwrap();
+        let mut edit = saved.clone();
+        edit.name = "renamed".into();
+        let (status, body) = put_camera_expecting(app, edit, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(store.list_cameras().await.unwrap()[0].name, "renamed");
     }
 
     /// `delivery_settings` upserts the singleton row.
