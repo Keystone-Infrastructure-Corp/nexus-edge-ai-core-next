@@ -206,6 +206,9 @@ pub struct SightingSchedulerConfig {
     /// M_PERF_CROWD B2 — cadence used while the per-camera
     /// tracked-object count exceeds [`crowded_track_threshold`].
     pub crowded_emit_interval: std::time::Duration,
+    /// SPEC-232 — see [`SightingScheduler::with_max_overlap_iou`]. `0.0`
+    /// disables the overlap check.
+    pub max_overlap_iou: f32,
 }
 
 impl Default for SightingSchedulerConfig {
@@ -215,6 +218,7 @@ impl Default for SightingSchedulerConfig {
             emit_interval: std::time::Duration::from_secs(5),
             crowded_track_threshold: 15,
             crowded_emit_interval: std::time::Duration::from_secs(15),
+            max_overlap_iou: 0.0,
         }
     }
 }
@@ -645,6 +649,7 @@ async fn run_camera(
             sighting_cfg.crowded_track_threshold,
             sighting_cfg.crowded_emit_interval,
         )
+        .with_max_overlap_iou(sighting_cfg.max_overlap_iou)
         .with_first_emit_jitter();
         // Alert snapshot output dir — created once per camera task so the
         // per-alert write path (below) never races a mkdir. Failure to

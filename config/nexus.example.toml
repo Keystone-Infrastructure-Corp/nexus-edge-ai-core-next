@@ -406,12 +406,18 @@ capacity = 1024
 # min_track_age_frames = 5
 # # Supervisor-frame bbox-size floor for the worker. Snapshots
 # # below this are dropped before the ORT call AND before reaching
-# # the cloud — DINOv2-S embeddings on heavily-upsampled tiny
-# # crops are noise and poison the cross-camera linker. Defaults
-# # 40×96; bump higher (e.g. 64×128) if false matches dominate the
-# # graph. `0` disables either floor.
-# min_crop_w_px = 40
-# min_crop_h_px = 96
+# # the cloud. Defaults 16x40: measured on production footage at the
+# # 512x288 analysis frame, 31% of detected people fell below the
+# # former 40x96 floor and the smaller crops separated people nearly
+# # as well. Bump higher (e.g. 64x128) if false matches dominate the
+# # graph. In pixels of the analysis frame; does not scale with its size.
+# # `0` disables either floor.
+# min_crop_w_px = 16
+# min_crop_h_px = 40
+# # A due track whose box overlaps another same-class object seen on this frame by more than
+# # this IoU is held back (its crop would mix two people) until a clear
+# # frame, or one emit_interval_s at most. `0.0` disables the check.
+# max_overlap_iou = 0.1
 # # DINOv2-S is a Vision Transformer. On the CPU EP it is far heavier
 # # than the CNN detector, so name the accelerator EXPLICITLY here —
 # # a bare "openvino" resolves to device_type=AUTO, which can only

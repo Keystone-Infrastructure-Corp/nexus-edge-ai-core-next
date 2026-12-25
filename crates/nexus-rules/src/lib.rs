@@ -312,6 +312,10 @@ struct TrackState {
     static_alerts: HashMap<u64, StaticAlertState>,
     /// SPEC-218 — objects this rule alerted on, under `alert_scope: object`.
     alerted: Vec<AlertedObject>,
+    /// SPEC-218 — tracks that joined an entry through its static window, with
+    /// the box each joined at and the entry's `last_seen` before it joined.
+    /// Bounded by the entries' track ids.
+    absorbed: Vec<(u64, BBox, Instant)>,
 }
 
 /// SPEC-218 — the memory holds at most this many objects per rule and camera.
@@ -334,9 +338,14 @@ struct AlertedObject {
 impl AlertedObject {
     /// Moved by more than its own box size since it was first seen.
     fn moved(&self) -> bool {
-        let ((fx, fy), (lx, ly)) = (self.first_box.center(), self.last_box.center());
-        (lx - fx).abs() > self.first_box.width() || (ly - fy).abs() > self.first_box.height()
+        moved_from(&self.first_box, &self.last_box)
     }
+}
+
+/// The centre moved from `from` to `to` by more than `from`'s own size.
+fn moved_from(from: &BBox, to: &BBox) -> bool {
+    let ((fx, fy), (lx, ly)) = (from.center(), to.center());
+    (lx - fx).abs() > from.width() || (ly - fy).abs() > from.height()
 }
 
 /// Every `vehicle.*` label is one group: the detector flips car and truck.
@@ -737,6 +746,12 @@ impl RuleEvaluator {
             entry
                 .static_alerts
                 .retain(|track_id, _| objects.iter().any(|(o, _)| o.track_id == *track_id));
+            // A join lasts while an entry holds its id, so a new id for the
+            // same track (an id switch) can take it over.
+            let alerted = &entry.alerted;
+            entry
+                .absorbed
+                .retain(|(id, ..)| alerted.iter().any(|e| e.track_ids.contains(id)));
             // The ordinary streak counts frames: one step per frame with an
             // eligible match, a reset on a frame with none. Object order must
             // not matter, so the reset waits until every object is judged.
@@ -857,19 +872,59 @@ impl RuleEvaluator {
                         &live,
                     ) {
                         let e = &mut entry.alerted[i];
-                        e.last_box = detection_bbox;
-                        e.last_seen = captured_mono;
-                        if !e.track_ids.contains(&o.track_id) {
-                            if e.track_ids.len() == ALERTED_TRACK_IDS_CAP {
-                                e.track_ids.remove(0);
+                        // A track that joined through the static window may be a
+                        // new object on a still one's box: the entry keeps its
+                        // place, and the track is new once it moves away, unless
+                        // it already alerted as the still object.
+                        // The newest join wins: older ones may be another
+                        // object's under a reused id, or a stale sighting.
+                        let joined = entry
+                            .absorbed
+                            .iter()
+                            .rev()
+                            .find(|(id, ..)| *id == o.track_id && e.track_ids.contains(id));
+                        if let Some(&(_, _, seen)) = joined.filter(|(_, at, seen)| {
+                            e.last_alerted <= *seen && moved_from(at, &detection_bbox)
+                        }) {
+                            // It was not a sighting of the still object.
+                            e.last_seen = seen;
+                            e.track_ids.retain(|&id| id != o.track_id);
+                            entry.absorbed.retain(|(id, ..)| *id != o.track_id);
+                        } else {
+                            if joined.is_none() {
+                                let gap = captured_mono.saturating_duration_since(e.last_seen);
+                                let held = entry
+                                    .absorbed
+                                    .iter()
+                                    .rev()
+                                    .find(|(id, ..)| e.track_ids.contains(id))
+                                    .map(|&(_, at, seen)| (at, seen));
+                                // One join per id: a reused id drops its old one.
+                                entry.absorbed.retain(|(id, ..)| *id != o.track_id);
+                                if gap > MOVED_MATCH_WINDOW {
+                                    entry
+                                        .absorbed
+                                        .push((o.track_id, detection_bbox, e.last_seen));
+                                } else if let Some((at, seen)) = held {
+                                    // An id switch on an absorbed track.
+                                    entry.absorbed.push((o.track_id, at, seen));
+                                } else {
+                                    e.last_box = detection_bbox;
+                                }
                             }
-                            e.track_ids.push(o.track_id);
+                            e.last_seen = captured_mono;
+                            if !e.track_ids.contains(&o.track_id) {
+                                if e.track_ids.len() == ALERTED_TRACK_IDS_CAP {
+                                    e.track_ids.remove(0);
+                                }
+                                e.track_ids.push(o.track_id);
+                            }
+                            let since = captured_mono.saturating_duration_since(e.last_alerted);
+                            if realert_ms == 0 || since < Duration::from_millis(realert_ms) {
+                                continue;
+                            }
+                            remembered = Some(i);
                         }
-                        let since = captured_mono.saturating_duration_since(e.last_alerted);
-                        if realert_ms == 0 || since < Duration::from_millis(realert_ms) {
-                            continue;
-                        }
-                        remembered = Some(i);
                     }
                 }
                 let cooldown = Duration::from_millis(cfg.debounce.cooldown_ms);
@@ -2968,5 +3023,249 @@ mod tests {
             1,
             "a new episode alerts again"
         );
+    }
+
+    /// A still person alerts at 100..200 x 100..300 under track 1, then is
+    /// lost; a minute later track 2 first appears on that box. Returns the
+    /// evaluator and the stamp of track 2's first frame.
+    fn still_then_new_track_on_its_box() -> (RuleEvaluator, Instant, u64) {
+        let ev = object_scope(600_000, 0);
+        let base = Instant::now();
+        let still: usize = (0..5)
+            .map(|s| {
+                let p = thing(1, "person", 100.0, 100.0, 200.0, 300.0);
+                alerts_at(&ev, base, s * 1000, &[p])
+            })
+            .sum();
+        assert_eq!(still, 1);
+        let t0 = 60_000;
+        assert_eq!(
+            alerts_at(
+                &ev,
+                base,
+                t0,
+                &[thing(2, "person", 100.0, 100.0, 200.0, 300.0)]
+            ),
+            0,
+            "absorbed on the still box"
+        );
+        (ev, base, t0)
+    }
+
+    /// Track 2 walks 20 px right per second from the still box (100 px wide).
+    fn walk(ev: &RuleEvaluator, base: Instant, t0: u64, steps: u64) -> Vec<u64> {
+        (1..=steps)
+            .filter(|&k| {
+                let x = 100.0 + 20.0 * k as f32;
+                let p = thing(2, "person", x, 100.0, x + 100.0, 300.0);
+                alerts_at(ev, base, t0 + k * 1000, &[p]) == 1
+            })
+            .collect()
+    }
+
+    #[test]
+    fn object_scope_a_track_absorbed_as_still_alerts_once_when_it_moves_away() {
+        let (ev, base, t0) = still_then_new_track_on_its_box();
+        assert_eq!(
+            walk(&ev, base, t0, 10),
+            vec![6],
+            "alerts at the first step past its box width (120 px), only once"
+        );
+    }
+
+    #[test]
+    fn object_scope_the_still_object_stays_remembered_after_a_walker_leaves() {
+        let (ev, base, t0) = still_then_new_track_on_its_box();
+        walk(&ev, base, t0, 10);
+        assert_eq!(
+            alerts_at(
+                &ev,
+                base,
+                t0 + 60_000,
+                &[thing(3, "person", 102.0, 100.0, 202.0, 300.0)]
+            ),
+            0,
+            "the still object, re-detected at its place inside its interval"
+        );
+    }
+
+    /// A walker that left was not a sighting of the still object: a second
+    /// walker over the box seconds later is judged against the still
+    /// object's own last sighting, and alerts too when it moves away.
+    #[test]
+    fn object_scope_a_second_walker_over_the_still_box_alerts_too() {
+        let (ev, base, t0) = still_then_new_track_on_its_box();
+        assert_eq!(walk(&ev, base, t0, 6), vec![6]);
+        let t1 = t0 + 12_000;
+        let second: Vec<u64> = (0..=8u64)
+            .filter(|&k| {
+                let x = 100.0 + 20.0 * k as f32;
+                let p = thing(3, "person", x, 100.0, x + 100.0, 300.0);
+                alerts_at(&ev, base, t1 + k * 1000, &[p]) == 1
+            })
+            .collect();
+        assert_eq!(second, vec![6]);
+    }
+
+    /// A track that joins a still object when its interval is up alerts as
+    /// that object; moving away later is not a second alert for the track,
+    /// and the still object keeps its place.
+    #[test]
+    fn object_scope_a_track_that_alerted_on_joining_does_not_alert_again_on_leaving() {
+        let ev = object_scope(60_000, 0);
+        let base = Instant::now();
+        let at = |id: u64, x: f32| thing(id, "person", x, 100.0, x + 100.0, 300.0);
+        let still: usize = (0..50)
+            .map(|s| alerts_at(&ev, base, s * 1000, &[at(1, 100.0)]))
+            .sum();
+        assert_eq!(still, 1);
+        assert_eq!(
+            alerts_at(&ev, base, 70_000, &[at(2, 100.0)]),
+            1,
+            "interval up"
+        );
+        let walked: usize = (1..=10u64)
+            .map(|k| {
+                alerts_at(
+                    &ev,
+                    base,
+                    70_000 + k * 1000,
+                    &[at(2, 100.0 + 20.0 * k as f32)],
+                )
+            })
+            .sum();
+        assert_eq!(walked, 0);
+        assert_eq!(
+            alerts_at(&ev, base, 100_000, &[at(3, 100.0)]),
+            0,
+            "the still object, at its place inside its interval"
+        );
+    }
+
+    /// A tracker id switch while an absorbed track still stands on the box
+    /// hands the new id the same join: it alerts once when it walks away,
+    /// and the still object keeps its place.
+    #[test]
+    fn object_scope_an_id_switch_on_an_absorbed_track_keeps_its_join() {
+        let (ev, base, t0) = still_then_new_track_on_its_box();
+        let at = |id: u64, x: f32| thing(id, "person", x, 100.0, x + 100.0, 300.0);
+        assert_eq!(alerts_at(&ev, base, t0 + 1000, &[at(2, 100.0)]), 0);
+        let walked: Vec<u64> = (0..=8u64)
+            .filter(|&k| {
+                let p = at(4, 100.0 + 20.0 * k as f32);
+                alerts_at(&ev, base, t0 + 4000 + k * 1000, &[p]) == 1
+            })
+            .collect();
+        assert_eq!(
+            walked,
+            vec![6],
+            "the new id alerts once, past its box width"
+        );
+        assert_eq!(
+            alerts_at(&ev, base, t0 + 60_000, &[at(5, 102.0)]),
+            0,
+            "the still object, at its place inside its interval"
+        );
+    }
+
+    /// A still object re-detected under several new ids holds several joins;
+    /// a walker that inherits one takes the newest, so when it leaves the
+    /// still object's last sighting does not go back past its re-detections.
+    #[test]
+    fn object_scope_a_walker_inherits_the_newest_join() {
+        let ev = object_scope(0, 0);
+        let base = Instant::now();
+        let at = |id: u64, x: f32| thing(id, "person", x, 100.0, x + 100.0, 300.0);
+        let still: usize = (0..5)
+            .map(|s| alerts_at(&ev, base, s * 1000, &[at(1, 100.0)]))
+            .sum();
+        assert_eq!(still, 1);
+        for (id, t) in [
+            (10, 60_000),
+            (11, 600_000),
+            (12, 1_200_000),
+            (13, 1_700_000),
+        ] {
+            assert_eq!(
+                alerts_at(&ev, base, t, &[at(id, 100.0)]),
+                0,
+                "re-detected at {t}"
+            );
+        }
+        let walked: Vec<u64> = (0..=8u64)
+            .filter(|&k| {
+                let p = at(20, 100.0 + 20.0 * k as f32);
+                alerts_at(&ev, base, 1_705_000 + k * 1000, &[p]) == 1
+            })
+            .collect();
+        assert_eq!(walked, vec![6]);
+        assert_eq!(
+            alerts_at(&ev, base, 1_900_000, &[at(21, 100.0)]),
+            0,
+            "seen at 1700 s, inside its 30 min window"
+        );
+    }
+
+    /// After a camera restart a reused track id names another still object;
+    /// the join it held on the first object does not split the second.
+    #[test]
+    fn object_scope_a_reused_id_does_not_take_a_join_from_another_entry() {
+        let ev = object_scope(600_000, 0);
+        let base = Instant::now();
+        let at = |id: u64, x: f32| thing(id, "person", x, 100.0, x + 100.0, 300.0);
+        let b: usize = (0..5)
+            .map(|s| alerts_at(&ev, base, s * 1000, &[at(1, 800.0)]))
+            .sum();
+        let a: usize = (10..15)
+            .map(|s| alerts_at(&ev, base, s * 1000, &[at(3, 100.0)]))
+            .sum();
+        assert_eq!((a, b), (1, 1));
+        assert_eq!(alerts_at(&ev, base, 60_000, &[at(2, 100.0)]), 0);
+        assert_eq!(alerts_at(&ev, base, 61_000, &[at(2, 100.0)]), 0);
+        let reused: usize = (120..130)
+            .map(|s| alerts_at(&ev, base, s * 1000, &[at(2, 800.0)]))
+            .sum();
+        assert_eq!(reused, 0, "the still person at B, under a reused id");
+    }
+
+    /// The parked car again: an absorbed track that stays put, its box
+    /// jittering by less than its own size, never alerts.
+    #[test]
+    fn object_scope_an_absorbed_track_that_stays_put_stays_quiet() {
+        let (ev, base, t0) = still_then_new_track_on_its_box();
+        let fired: usize = (1..=60u64)
+            .map(|k| {
+                let dx = [0.0, 40.0, 90.0, -60.0, -95.0][(k % 5) as usize];
+                let dy = [0.0, 150.0, -190.0][(k % 3) as usize];
+                let p = thing(2, "person", 100.0 + dx, 100.0 + dy, 200.0 + dx, 300.0 + dy);
+                alerts_at(&ev, base, t0 + k * 1000, &[p])
+            })
+            .sum();
+        assert_eq!(fired, 0);
+    }
+
+    /// A tracker id switch on a moving object (a new id on the last box
+    /// within 15 s) keeps today's behaviour: the object never alerts again.
+    #[test]
+    fn object_scope_an_id_switch_on_a_moving_object_does_not_alert_again() {
+        let ev = object_scope(600_000, 0);
+        let base = Instant::now();
+        let at = |id: u64, x: f32| thing(id, "person", x, 100.0, x + 100.0, 300.0);
+        let first: usize = (0..5u64)
+            .map(|k| alerts_at(&ev, base, k * 1000, &[at(1, 20.0 * k as f32)]))
+            .sum();
+        assert_eq!(first, 1);
+        // Lost at 80 px; 10 s later a new id there walks 400 px on.
+        let fired: usize = (0..20u64)
+            .map(|k| {
+                alerts_at(
+                    &ev,
+                    base,
+                    14_000 + k * 1000,
+                    &[at(2, 80.0 + 20.0 * k as f32)],
+                )
+            })
+            .sum();
+        assert_eq!(fired, 0);
     }
 }

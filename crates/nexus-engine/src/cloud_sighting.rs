@@ -446,7 +446,7 @@ async fn run_worker(
         }
         // B4 min-crop gate: drop bboxes too small to embed
         // reliably BEFORE the ORT call. Filter is a no-op when
-        // both floors are 0 (default).
+        // both floors are 0.
         let drained = snapshots.len();
         let kept: Vec<QueuedSighting> = if min_crop_w_px == 0 && min_crop_h_px == 0 {
             snapshots
