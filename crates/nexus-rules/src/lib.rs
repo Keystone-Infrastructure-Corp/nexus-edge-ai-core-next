@@ -317,7 +317,8 @@ pub struct UnresolvedZone {
 }
 
 /// SPEC-223: the zone ids `rule` names that each camera its camera filter
-/// admits does not define, in camera then rule order.
+/// admits does not define, in camera then rule order. Disabled rules and
+/// cameras are included: this is the configured scope, not only what runs.
 pub fn unresolved_zones(rule: &RuleConfig, cameras: &[CameraConfig]) -> Vec<UnresolvedZone> {
     let ids = rule.gates.zones.as_deref().unwrap_or_default();
     cameras
@@ -330,8 +331,9 @@ pub fn unresolved_zones(rule: &RuleConfig, cameras: &[CameraConfig]) -> Vec<Unre
         })
         .flat_map(|c| {
             ids.iter()
-                .filter(|id| !c.zones.iter().any(|z| &z.id == *id))
-                .map(|id| UnresolvedZone {
+                .enumerate()
+                .filter(|&(i, id)| !ids[..i].contains(id) && !c.zones.iter().any(|z| &z.id == id))
+                .map(|(_, id)| UnresolvedZone {
                     camera_id: c.id,
                     zone_id: id.clone(),
                 })
@@ -413,6 +415,9 @@ impl RuleEvaluator {
     /// lacks differ from the last set warned for that pair.
     fn warn_unresolved_zones(&self, rule: &str, camera: CameraId, missing: &[&String]) {
         let mut warned = self.zone_warnings.lock();
+        if missing.is_empty() && warned.is_empty() {
+            return;
+        }
         let key = (rule.to_owned(), camera);
         let unchanged = warned.get(&key).map_or(missing.is_empty(), |prev| {
             prev.iter().eq(missing.iter().copied())
@@ -600,7 +605,7 @@ impl RuleEvaluator {
                     for id in ids {
                         if let Some(z) = camera_zones.iter().find(|z| &z.id == id) {
                             resolved.push(z);
-                        } else {
+                        } else if !missing.contains(&id) {
                             missing.push(id);
                         }
                     }
@@ -1272,7 +1277,12 @@ mod tests {
     /// is one (camera, zone) entry; adding the zone clears it.
     #[test]
     fn a_zone_a_camera_lacks_is_reported_until_the_camera_has_it() {
-        let rule = rule_with_zones(Some(vec!["z_topleft".into(), "z_ghost".into()]));
+        // A repeated id is one entry.
+        let rule = rule_with_zones(Some(vec![
+            "z_topleft".into(),
+            "z_ghost".into(),
+            "z_ghost".into(),
+        ]));
         let cameras = [
             camera_with_zones(1, &["z_topleft"]),
             camera_with_zones(2, &[]),
@@ -1311,7 +1321,11 @@ mod tests {
     /// nothing on that camera.
     #[test]
     fn an_unresolved_zone_warns_once_per_change_not_per_frame() {
-        let rule = rule_with_zones(Some(vec!["z_topleft".into(), "z_ghost".into()]));
+        let rule = rule_with_zones(Some(vec![
+            "z_topleft".into(),
+            "z_ghost".into(),
+            "z_ghost".into(),
+        ]));
         let ev = RuleEvaluator::new(&unit_rules_cfg(), std::slice::from_ref(&rule)).unwrap();
         let log = LogBuf::default();
         let sub = tracing_subscriber::fmt()
@@ -1352,6 +1366,11 @@ mod tests {
                 assert!(frame(1, f, &none).is_empty(), "missing zones match nothing");
             }
             assert_eq!(warnings(), 2, "one per (rule, camera, zone), not per frame");
+            let text = String::from_utf8(log.0.lock().clone()).unwrap();
+            assert!(
+                text.contains("rule=\"zone_gated\" camera=1 zone=z_ghost"),
+                "{text}"
+            );
             assert!(frame(2, 1, &none).is_empty());
             assert_eq!(warnings(), 4, "another camera warns for itself");
             assert_eq!(frame(1, 6, &both).len(), 1, "the added zone resolves");
