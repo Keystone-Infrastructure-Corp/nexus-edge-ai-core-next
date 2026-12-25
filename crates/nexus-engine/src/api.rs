@@ -18836,6 +18836,67 @@ mod tests {
         );
     }
 
+    /// SPEC-249 — a clip from before the enrollment floor never uploads, so
+    /// the storage view does not count it as held.
+    #[tokio::test]
+    async fn the_storage_view_counts_held_clips_from_the_enrollment_floor() {
+        let (app, store, _dir) = cold_selection_app().await;
+        metered(&app).await;
+        store
+            .upsert_camera(&fleet_test_camera(1, "front"))
+            .await
+            .unwrap();
+        let at =
+            |h| chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 12, 1, h, 0, 0).unwrap();
+        for h in [9, 10] {
+            let id = store
+                .open_clip(&nexus_store::NewClip {
+                    camera_id: 1,
+                    started_at: at(h),
+                    hot_path: format!("cam1/{h}.mp4"),
+                    codec: "h264".into(),
+                    container: "mp4".into(),
+                    hot_handle: "local".into(),
+                    frame_width: 960,
+                    frame_height: 540,
+                })
+                .await
+                .unwrap();
+            let close = nexus_store::ClipClose {
+                ended_at: at(h) + chrono::Duration::minutes(1),
+                duration_ms: 60_000,
+                size_bytes: 1_000,
+                hot_path: None,
+                sha256: Some("a".repeat(64)),
+            };
+            store.close_clip(id, &close).await.unwrap();
+        }
+        // The store stamps `enrolled_at` itself; a keep-history cutoff sets an
+        // earlier floor, between the two held clips.
+        store
+            .set_cloud_enrollment(&nexus_store::cloud::CloudEnrollment {
+                core_id: "11111111-2222-3333-4444-555555555555".into(),
+                gateway_url: "wss://gateway.test/v1/tunnel".into(),
+                cert_pem: "cert".into(),
+                private_key_pem: "key".into(),
+                ca_chain_pem: "ca".into(),
+                entitlement_jwt: "eyJ.fake.jwt".into(),
+                signing_key_pem: None,
+                signing_kid: None,
+                enrolled_at: chrono::Utc::now(),
+                attach_replay_after: Some(at(9) + chrono::Duration::minutes(30)),
+                server_cert_pem: None,
+                server_private_key_pem: None,
+                ssh_ca_public_key: None,
+            })
+            .await
+            .unwrap();
+
+        let (status, body) = cold_call(&app, Method::GET, "/api/v1/storage", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["cold"]["held_count"], 1, "{body}");
+    }
+
     #[tokio::test]
     async fn put_cold_without_upload_selection_keeps_it() {
         let (app, store, _dir) = cold_selection_app().await;

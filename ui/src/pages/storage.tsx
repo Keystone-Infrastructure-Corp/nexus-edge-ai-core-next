@@ -281,13 +281,14 @@ function ColdReplicaCard({ data }: { data: StorageResponse }) {
     (b) => b.handle === cold?.handle && b.kind === "azure_blob",
   );
   const metered = cold?.upload_selection === "rule_matches";
-  const meteredHelp = !isAdmin
-    ? "Only an admin can change this."
-    : !cloudActive
-      ? "Available when the cloud is the active backend"
-      : metered
-        ? "Only clips with a rule match, and the clip before and after each, upload. Other clips stay on this core and can be fetched on request."
-        : null;
+  const switchHelp = !cloudActive
+    ? "Available when the cloud is the active backend"
+    : metered
+      ? "Only clips with a rule match, and the clip before and after each, upload. Other clips stay on this core and can be fetched on request."
+      : null;
+  const meteredHelp = isAdmin
+    ? switchHelp
+    : [switchHelp, "Only an admin can change this."].filter(Boolean).join(" ");
   const meteredMutation = useMutation({
     // `handle` is required: a body without it disables cold replication.
     mutationFn: (on: boolean) =>
@@ -366,7 +367,9 @@ function ColdReplicaCard({ data }: { data: StorageResponse }) {
                 if (
                   metered &&
                   !confirm(
-                    "Changing the backend turns Metered connection off. Every new clip will be copied to the new backend. Continue?",
+                    v === ""
+                      ? "Turning the backend off also turns Metered connection off. Continue?"
+                      : "Changing the backend turns Metered connection off. Every new clip will be copied to the new backend. Continue?",
                   )
                 ) {
                   return;
@@ -589,8 +592,8 @@ function BackendRow({
         {backend.updated_at.replace("T", " ").slice(0, 19)}
       </td>
       <td className="px-2 py-2 text-right">
-        {/* The cloud tunnel owns its row: the API refuses edits and deletes. */}
-        {isAdmin && backend.kind !== "azure_blob" ? (
+        {/* The cloud tunnel owns its row, and the API refuses edits and deletes to the `cloud` handle of any kind. */}
+        {isAdmin && backend.kind !== "azure_blob" && backend.handle !== "cloud" ? (
           <div className="flex justify-end gap-1">
             <Button size="sm" variant="ghost" onClick={onEdit}>
               <Pencil className="h-4 w-4" />

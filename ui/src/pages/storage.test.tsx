@@ -189,6 +189,23 @@ describe("Metered connection switch", () => {
     expect(select).toHaveValue("cloud");
   });
 
+  it("choosing disabled while metered asks with its own wording, and cancelling changes nothing", async () => {
+    stub(storage("cloud", "rule_matches"));
+    const confirm = vi.fn(() => false);
+    vi.stubGlobal("confirm", confirm);
+    renderPage();
+    await screen.findByRole("switch", { name: "Metered connection" });
+    const select = screen.getByDisplayValue("cloud (azure_blob)");
+
+    fireEvent.change(select, { target: { value: "" } });
+    expect(confirm).toHaveBeenCalledWith(
+      "Turning the backend off also turns Metered connection off. Continue?",
+    );
+    await new Promise((r) => setTimeout(r, 0));
+    expect(puts).toHaveLength(0);
+    expect(select).toHaveValue("cloud");
+  });
+
   it("accepting sends the change", async () => {
     stub(storage("cloud", "rule_matches"));
     vi.stubGlobal("confirm", vi.fn(() => true));
@@ -216,15 +233,30 @@ describe("Metered connection switch", () => {
     expect(confirm).not.toHaveBeenCalled();
   });
 
-  it("a viewer is told only an admin can change this", async () => {
+  function signInAsViewer() {
     const session = JSON.parse(localStorage.getItem("nexus_session")!);
     session.user.role = "viewer";
     localStorage.setItem("nexus_session", JSON.stringify(session));
-    stub(storage("cloud", "rule_matches"));
+  }
+
+  it("a viewer is told only an admin can change this", async () => {
+    signInAsViewer();
+    stub(storage("cloud", "all"));
     renderPage();
     const sw = await screen.findByRole("switch", { name: "Metered connection" });
     expect(sw).toBeDisabled();
     expect(sw).toHaveAccessibleDescription("Only an admin can change this.");
+  });
+
+  it("a viewer on a metered core still reads what the switch does", async () => {
+    signInAsViewer();
+    stub(storage("cloud", "rule_matches"));
+    renderPage();
+    const sw = await screen.findByRole("switch", { name: "Metered connection" });
+    expect(sw).toBeDisabled();
+    expect(sw).toHaveAccessibleDescription(
+      "Only clips with a rule match, and the clip before and after each, upload. Other clips stay on this core and can be fetched on request. Only an admin can change this.",
+    );
   });
 
   it("is disabled for any backend other than the cloud one", async () => {
@@ -245,6 +277,15 @@ describe("Reserved cloud backend", () => {
     const vaultRow = screen.getByText("vault", { selector: "td" }).closest("tr")!;
     expect(within(cloudRow).queryAllByRole("button")).toHaveLength(0);
     expect(within(vaultRow).getAllByRole("button")).toHaveLength(2);
+  });
+
+  it("a row named cloud of another kind has no edit or delete button", async () => {
+    const view = storage("vault", "all");
+    view.backends = [backend("cloud", "lan"), backend("vault", "lan")];
+    stub(view);
+    renderPage();
+    const cloudRow = (await screen.findByText("cloud", { selector: "td" })).closest("tr")!;
+    expect(within(cloudRow).queryAllByRole("button")).toHaveLength(0);
   });
 
   it("a new backend cannot be named cloud", async () => {
