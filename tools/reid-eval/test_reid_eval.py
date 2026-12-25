@@ -198,6 +198,31 @@ def test_labelled_report_without_a_labelled_crop_reports_too_few_pairs():
     assert out.count("too few pairs") == 4, out
 
 
+class FakeDetector:
+    def __init__(self, rows):
+        self.rows = np.array(rows, np.float32)
+
+    def run(self, _outputs, _inputs):
+        return [self.rows[None]]
+
+
+def test_detector_layouts_keep_people_only():
+    frame = np.zeros((576, 1024, 3), np.uint8)
+    # end-to-end layout: x1, y1, x2, y2, score, class id; class 0 is person, 2 is car
+    six = FakeDetector([[10, 10, 60, 160, 0.9, 0], [300, 300, 500, 400, 0.9, 2]])
+    assert R.detect(six, frame).round().tolist() == [[10, 10, 60, 160]]
+    # pre-selection layout: four box values then 80 class scores; the first score is person
+    person, car = [10, 10, 60, 160] + [0.0] * 80, [300, 300, 500, 400] + [0.0] * 80
+    person[4], car[6] = 0.9, 0.9
+    assert R.detect(FakeDetector([person, car]), frame).round().tolist() == [[10, 10, 60, 160]]
+    try:
+        R.detect(FakeDetector([[0.0] * 7]), frame)
+    except SystemExit as e:
+        assert "7" in str(e)
+    else:
+        raise AssertionError("no SystemExit")
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_"):

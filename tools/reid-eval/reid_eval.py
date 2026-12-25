@@ -138,7 +138,11 @@ def detect(det, frame):
     rgb = cv2.cvtColor(cv2.resize(frame, (1024, 576)), cv2.COLOR_BGR2RGB)
     x = rgb.astype(np.float32).transpose(2, 0, 1)[None] / 255
     out = det.run(None, {"images": x})[0][0]
-    out = out[out[:, 4] >= 0.45]  # column 4 is the person class score
+    if out.shape[1] == 6:  # end-to-end export: x1, y1, x2, y2, score, class id (0 is person)
+        out = out[out[:, 5] == 0]
+    elif out.shape[1] != 84:  # 84: box then 80 class scores, so column 4 is the person score
+        raise SystemExit(f"detector output has {out.shape[1]} columns; expected 6 or 84")
+    out = out[out[:, 4] >= 0.45]
     if not len(out):
         return np.zeros((0, 4), np.float32)
     boxes = out[:, :4] * np.array([w / 1024, h / 576, w / 1024, h / 576], np.float32)
