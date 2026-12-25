@@ -137,6 +137,7 @@ fn vehicle_rule(id: &str, min_track_age_ms: u64) -> RuleConfig {
             min_track_age_ms,
             consecutive_frames: 1,
             cooldown_ms: 0,
+            ..Default::default()
         },
         enabled: true,
         sinks: Vec::new(),

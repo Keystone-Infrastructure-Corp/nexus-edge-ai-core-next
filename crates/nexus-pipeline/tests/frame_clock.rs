@@ -244,6 +244,7 @@ fn person_rule(min_track_age_ms: u64, cooldown_ms: u64) -> RuleConfig {
             min_track_age_ms,
             consecutive_frames: 1,
             cooldown_ms,
+            ..Default::default()
         },
         enabled: true,
         sinks: Vec::new(),
