@@ -115,23 +115,26 @@ ORT_DYLIB_PATH=/path/to/libonnxruntime.so \
 ```
 
 `<dataset>/annotations.json` is COCO: `images` (`id`, `file_name` relative to
-the dataset; JPEG or PNG), `categories` (`id`, `name`) and `annotations`
+the dataset; JPEG or PNG; optional `width` and `height`, which must match the
+decoded frame), `categories` (`id`, `name`) and `annotations`
 (`image_id`, `category_id`, `bbox` as `[x, y, width, height]` in the frame's
 pixels). Category names are the engine's domain labels (`person`,
 `vehicle.car`, `vehicle.truck`, ...); any other name gets a row with no
-matches.
+matches. Frames must be 16:9, as the supervisor frames the detector sees in
+the engine are; another shape is refused rather than squashed.
 
 - A detection matches the unmatched label of the same group with the highest
   intersection over union, at least 0.5, highest score first. Every
-  `vehicle.*` label is one group. A second detection on a matched label is a
-  false box.
-- Figures are given at the detector's own threshold and at `--rule-threshold`,
-  and again for boxes under 32 pixels high: small recall over small labels,
+  `vehicle.*` label is one group for matching, and figures stay per label: a
+  `vehicle.car` detection on a `vehicle.truck` label is a hit in both rows. A
+  second detection on a matched label is a false box.
+- Figures are given at the detector's own threshold and at `--rule-threshold`
+  (between the detector threshold and 1), and again for boxes under 32 pixels high: small recall over small labels,
   small precision over small detections.
 - The same figures go to `--report` (default
   `<dataset>/detector-eval-<W>x<H>.json`).
 
-The command rebuilds xtask with its `ort` feature, which stays off by default
+The command rebuilds xtask in release mode with its `ort` feature, which stays off by default
 so workspace builds never pull in ONNX Runtime. Tests run the matching and the
 arithmetic over the synthetic fixture in `tests/fixtures/detector-eval/`
 (hand-written boxes and detections, no frames).

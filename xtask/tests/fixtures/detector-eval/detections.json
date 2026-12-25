@@ -7,5 +7,8 @@
   "2": [
     { "label": "vehicle.car", "confidence": 0.8, "bbox": { "x1": 52, "y1": 50, "x2": 150, "y2": 112 } },
     { "label": "person", "confidence": 0.7, "bbox": { "x1": 300, "y1": 200, "x2": 320, "y2": 225 } }
+  ],
+  "3": [
+    { "label": "person", "confidence": 0.65, "bbox": { "x1": 100, "y1": 100, "x2": 140, "y2": 200 } }
   ]
 }

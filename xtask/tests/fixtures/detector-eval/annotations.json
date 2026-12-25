@@ -1,7 +1,8 @@
 {
   "images": [
     { "id": 1, "file_name": "frame-1.png", "width": 512, "height": 288 },
-    { "id": 2, "file_name": "frame-2.png", "width": 512, "height": 288 }
+    { "id": 2, "file_name": "frame-2.png", "width": 512, "height": 288 },
+    { "id": 3, "file_name": "frame-3.png", "width": 512, "height": 288 }
   ],
   "categories": [
     { "id": 1, "name": "person" },

@@ -61,10 +61,15 @@ pub(crate) struct Coco {
 struct CocoImage {
     id: u64,
     #[cfg_attr(
-        not(feature = "ort"),
+        not(any(feature = "ort", test)),
         expect(dead_code, reason = "read by the ort path")
     )]
     file_name: String,
+    /// Optional COCO size; when given it must match the decoded frame.
+    #[serde(default)]
+    width: Option<u32>,
+    #[serde(default)]
+    height: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -80,7 +85,7 @@ struct CocoAnnotation {
     bbox: [f32; 4],
 }
 
-/// Precision and recall for one label group at one confidence cut.
+/// Precision and recall for one label at one confidence cut.
 /// `None` when the denominator is zero.
 #[derive(Debug, Default, PartialEq, Serialize)]
 pub(crate) struct Figures {
@@ -118,7 +123,7 @@ fn is_small(b: &BBox) -> bool {
     b.height() < SMALL_PX
 }
 
-/// Matched and total counts for one group at one confidence cut.
+/// Matched and total counts for one label at one confidence cut.
 #[derive(Debug, Default, Clone, Copy)]
 struct Tally {
     labels_hit: u32,
@@ -133,7 +138,9 @@ fn ratio(hit: u32, of: u32) -> Option<f64> {
     (of > 0).then(|| f64::from(hit) / f64::from(of))
 }
 
-/// Score every label group. `detections` is keyed by COCO image id.
+/// Score every label. Matching uses [`group`]; figures stay per label, so a
+/// car detection on a truck label is a hit for both rows. `detections` is
+/// keyed by COCO image id.
 pub(crate) fn evaluate(
     coco: &Coco,
     detections: &HashMap<u64, Vec<Detection>>,
@@ -144,8 +151,12 @@ pub(crate) fn evaluate(
         .iter()
         .map(|c| (c.id, c.name.as_str()))
         .collect();
-    let mut labels: HashMap<u64, Vec<(&str, BBox)>> =
-        coco.images.iter().map(|i| (i.id, Vec::new())).collect();
+    let mut labels: HashMap<u64, Vec<(&str, BBox)>> = HashMap::new();
+    for i in &coco.images {
+        if labels.insert(i.id, Vec::new()).is_some() {
+            bail!("image id {} appears twice", i.id);
+        }
+    }
     for a in &coco.annotations {
         let Some(name) = names.get(&a.category_id) else {
             bail!("annotation names unknown category {}", a.category_id);
@@ -155,7 +166,7 @@ pub(crate) fn evaluate(
         }
         let [x, y, w, h] = a.bbox;
         labels.entry(a.image_id).or_default().push((
-            group(name),
+            name,
             BBox {
                 x1: x,
                 y1: y,
@@ -165,10 +176,10 @@ pub(crate) fn evaluate(
         ));
     }
 
-    // (boxes, small boxes) per group, then one tally per cut.
+    // (boxes, small boxes) per label, then one tally per cut.
     let mut boxes: BTreeMap<&str, (u32, u32)> = BTreeMap::new();
-    for (g, b) in labels.values().flatten() {
-        let e = boxes.entry(g).or_default();
+    for (name, b) in labels.values().flatten() {
+        let e = boxes.entry(name).or_default();
         e.0 += 1;
         e.1 += u32::from(is_small(b));
     }
@@ -183,30 +194,32 @@ pub(crate) fn evaluate(
                 let best = frame_labels
                     .iter()
                     .enumerate()
-                    .filter(|(i, (lg, _))| !taken[*i] && *lg == g)
+                    .filter(|(i, (name, _))| !taken[*i] && group(name) == g)
                     .map(|(i, (_, b))| (i, b.iou(&d.bbox)))
                     .filter(|(_, iou)| *iou >= MIN_IOU)
                     .max_by(|a, b| a.1.total_cmp(&b.1));
-                let t = cut.entry(g).or_default();
                 let small = is_small(&d.bbox);
+                let t = cut.entry(d.label.as_str()).or_default();
                 t.dets += 1;
                 t.small_dets += u32::from(small);
                 if let Some((i, _)) = best {
                     taken[i] = true;
                     t.dets_hit += 1;
                     t.small_dets_hit += u32::from(small);
-                    t.labels_hit += 1;
-                    t.small_labels_hit += u32::from(is_small(&frame_labels[i].1));
+                    let (name, b) = frame_labels[i];
+                    let l = cut.entry(name).or_default();
+                    l.labels_hit += 1;
+                    l.small_labels_hit += u32::from(is_small(&b));
                 }
             }
         }
     }
 
-    let mut groups: Vec<&str> = boxes.keys().copied().collect();
-    groups.extend(cuts.iter().flat_map(|c| c.keys().copied()));
-    groups.sort_unstable();
-    groups.dedup();
-    Ok(groups
+    let mut names: Vec<&str> = boxes.keys().copied().collect();
+    names.extend(cuts.iter().flat_map(|c| c.keys().copied()));
+    names.sort_unstable();
+    names.dedup();
+    Ok(names
         .into_iter()
         .map(|g| {
             let (n, small_n) = boxes.get(g).copied().unwrap_or_default();
@@ -240,6 +253,8 @@ struct Report<'a> {
 }
 
 pub(crate) fn run(args: Args) -> Result<()> {
+    // The range is checked here; the detector's own cut once it is known.
+    check_rule_threshold(args.rule_threshold, 0.0)?;
     let coco = load(&args.dataset)?;
     let (detector_threshold, detections) = detect(&args, &coco)?;
     let rows = evaluate(&coco, &detections, args.rule_threshold)?;
@@ -290,6 +305,40 @@ fn render(r: &Report<'_>) -> String {
     out
 }
 
+/// The rule cut is a confidence in 0..=1 no lower than the detector's own, or
+/// its column would repeat the detector figures under another number.
+fn check_rule_threshold(rule: f32, detector: f32) -> Result<()> {
+    anyhow::ensure!(
+        (detector..=1.0).contains(&rule),
+        "--rule-threshold {rule} must be between the detector threshold {detector} and 1"
+    );
+    Ok(())
+}
+
+/// The engine letterboxes a camera into a 16:9 supervisor frame before the
+/// detector, which then resizes without a letterbox; a frame of another
+/// shape would be squashed here, so it is refused.
+#[cfg_attr(
+    not(any(feature = "ort", test)),
+    expect(dead_code, reason = "called by the ort path")
+)]
+fn check_frame(image: &CocoImage, w: u32, h: u32) -> Result<()> {
+    if image.width.is_some_and(|cw| cw != w) || image.height.is_some_and(|ch| ch != h) {
+        bail!(
+            "{} decodes as {w}x{h}, not the size its labels give",
+            image.file_name
+        );
+    }
+    // Within one pixel of height, so 854x480 passes.
+    if (i64::from(w) * 9 - i64::from(h) * 16).abs() > 16 {
+        bail!(
+            "{} is {w}x{h}, not 16:9 like a supervisor frame",
+            image.file_name
+        );
+    }
+    Ok(())
+}
+
 /// Runs the engine's ORT detector session over every frame.
 #[cfg(feature = "ort")]
 fn detect(args: &Args, coco: &Coco) -> Result<(f32, HashMap<u64, Vec<Detection>>)> {
@@ -298,6 +347,7 @@ fn detect(args: &Args, coco: &Coco) -> Result<(f32, HashMap<u64, Vec<Detection>>
     let mut cfg = nexus_config::InferenceConfig::default();
     cfg.model.pack_path = Some(args.models.clone());
     (cfg.model.input_width, cfg.model.input_height) = args.shape;
+    check_rule_threshold(args.rule_threshold, cfg.model.score_threshold)?;
     let detector = nexus_inference::yolo::YoloOrtDetector::from_config(&cfg)
         .map_err(|e| anyhow::anyhow!("open detector: {e}"))?;
     // The ORT detector uses block_in_place, which needs a multi-thread runtime.
@@ -310,6 +360,7 @@ fn detect(args: &Args, coco: &Coco) -> Result<(f32, HashMap<u64, Vec<Detection>>
         let rgb = image::open(&path)
             .with_context(|| format!("decode {}", path.display()))?
             .into_rgb8();
+        check_frame(image, rgb.width(), rgb.height())?;
         let frame = nexus_types::Frame {
             camera_id: 0,
             frame_id: image.id,
@@ -335,7 +386,8 @@ fn detect(args: &Args, coco: &Coco) -> Result<(f32, HashMap<u64, Vec<Detection>>
 fn detect(_: &Args, _: &Coco) -> Result<(f32, HashMap<u64, Vec<Detection>>)> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let status = std::process::Command::new(cargo)
-        .args(["run", "--quiet", "--package", "xtask", "--bin", "xtask"])
+        .args(["run", "--quiet", "--release", "--locked"])
+        .args(["--package", "xtask", "--bin", "xtask"])
         .args(["--features", "ort", "--"])
         .args(std::env::args_os().skip(1))
         .status()
@@ -374,42 +426,104 @@ mod tests {
     }
 
     #[test]
-    fn person_counts_the_duplicate_the_false_box_and_the_missed_small_box() {
+    fn person_counts_the_duplicate_the_false_boxes_and_the_missed_small_box() {
         let rows = fixture_rows();
         let person = row(&rows, "person");
         assert_eq!((person.boxes, person.small_boxes), (2, 1));
-        // 0.9 matches, the 0.5 duplicate and the small 0.7 false box do not;
-        // the small labelled person is missed.
+        // 0.9 matches; the 0.5 duplicate, the small 0.7 false box and the 0.65
+        // box on the frame with no labels do not; the small person is missed.
         assert_eq!(
             person.at_detector_threshold,
-            f(Some(1.0 / 3.0), Some(0.5), Some(0.0), Some(0.0))
+            f(Some(0.25), Some(0.5), Some(0.0), Some(0.0))
         );
         // At 0.6 the duplicate is gone.
         assert_eq!(
             person.at_rule_threshold,
-            f(Some(0.5), Some(0.5), Some(0.0), Some(0.0))
+            f(Some(1.0 / 3.0), Some(0.5), Some(0.0), Some(0.0))
         );
     }
 
     #[test]
-    fn vehicle_labels_are_one_group_and_the_rule_threshold_drops_a_weak_match() {
+    fn vehicle_labels_match_as_one_group_but_report_per_label() {
         let rows = fixture_rows();
         assert_eq!(
             rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
-            ["person", "vehicle"]
+            ["person", "vehicle.car", "vehicle.truck"]
         );
-        let vehicle = row(&rows, "vehicle");
-        assert_eq!((vehicle.boxes, vehicle.small_boxes), (2, 0));
-        // A car detection on a labelled truck is a match.
+        // Both car detections hit: one on the car, one on the truck.
+        let car = row(&rows, "vehicle.car");
+        assert_eq!((car.boxes, car.small_boxes), (1, 0));
         assert_eq!(
-            vehicle.at_detector_threshold,
+            car.at_detector_threshold,
             f(Some(1.0), Some(1.0), None, None)
         );
-        // The 0.4 car falls under 0.6, so its truck is missed.
+        assert_eq!(car.at_rule_threshold, f(Some(1.0), Some(1.0), None, None));
+        // The truck is found by the 0.4 car, which falls under 0.6.
+        let truck = row(&rows, "vehicle.truck");
+        assert_eq!((truck.boxes, truck.small_boxes), (1, 0));
+        assert_eq!(truck.at_detector_threshold, f(None, Some(1.0), None, None));
+        assert_eq!(truck.at_rule_threshold, f(None, Some(0.0), None, None));
+    }
+
+    #[test]
+    fn a_detection_of_another_group_does_not_match() {
+        let coco: Coco = serde_json::from_str(
+            r#"{"images":[{"id":1,"file_name":"a.png"}],
+                "categories":[{"id":1,"name":"person"}],
+                "annotations":[{"image_id":1,"category_id":1,"bbox":[0,0,100,100]}]}"#,
+        )
+        .expect("coco");
+        let car = Detection {
+            label: "vehicle.car".into(),
+            confidence: 0.9,
+            bbox: BBox {
+                x1: 0.0,
+                y1: 0.0,
+                x2: 100.0,
+                y2: 100.0,
+            },
+            attributes: Default::default(),
+        };
+        let rows = evaluate(&coco, &HashMap::from([(1, vec![car])]), 0.6).expect("evaluate");
+        assert_eq!(row(&rows, "person").at_detector_threshold.recall, Some(0.0));
         assert_eq!(
-            vehicle.at_rule_threshold,
-            f(Some(1.0), Some(0.5), None, None)
+            row(&rows, "vehicle.car").at_detector_threshold.precision,
+            Some(0.0)
         );
+    }
+
+    #[test]
+    fn a_duplicate_image_id_is_refused() {
+        let coco: Coco = serde_json::from_str(
+            r#"{"images":[{"id":1,"file_name":"a.png"},{"id":1,"file_name":"b.png"}],
+                "categories":[],"annotations":[]}"#,
+        )
+        .expect("coco");
+        assert!(evaluate(&coco, &HashMap::new(), 0.6).is_err());
+    }
+
+    #[test]
+    fn the_rule_threshold_is_a_confidence_no_lower_than_the_detectors() {
+        assert!(check_rule_threshold(0.6, 0.3).is_ok());
+        assert!(check_rule_threshold(0.3, 0.3).is_ok());
+        assert!(check_rule_threshold(0.2, 0.3).is_err());
+        assert!(check_rule_threshold(1.5, 0.3).is_err());
+        assert!(check_rule_threshold(f32::NAN, 0.0).is_err());
+    }
+
+    #[test]
+    fn a_frame_must_be_16_by_9_and_the_size_its_labels_give() {
+        let image = |width, height| CocoImage {
+            id: 1,
+            file_name: "a.png".into(),
+            width,
+            height,
+        };
+        assert!(check_frame(&image(None, None), 512, 288).is_ok());
+        assert!(check_frame(&image(None, None), 854, 480).is_ok());
+        assert!(check_frame(&image(Some(512), Some(288)), 512, 288).is_ok());
+        assert!(check_frame(&image(None, None), 640, 480).is_err());
+        assert!(check_frame(&image(Some(1024), Some(576)), 512, 288).is_err());
     }
 
     #[test]
