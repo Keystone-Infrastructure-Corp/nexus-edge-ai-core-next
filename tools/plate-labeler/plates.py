@@ -16,7 +16,7 @@ from collections import defaultdict
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent.parent
-FOLD = str.maketrans("OQDILBSZG", "000118526")  # docs/features-next/ALPR.md section 7
+FOLD = str.maketrans("OQDILBSZG", "000118526")  # the SPEC-251 confusable sets; README.md "Plate strings"
 
 
 def normalize(text):
