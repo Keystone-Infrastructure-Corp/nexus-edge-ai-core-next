@@ -1,0 +1,619 @@
+//! SPEC-263 never-moved filter.
+//!
+//! Marks a track static ([`STATIC_ATTRIBUTE_KEY`], with
+//! [`STATIC_REASON_ATTRIBUTE_KEY`] = [`NEVER_MOVED_REASON`]) once its
+//! detection box has overlapped its first detection box for the whole
+//! allowance. A track whose box ever drops under `min_iou` of its first box
+//! has moved, and is never marked again. Runs on every camera, after the
+//! parking-lot [`crate::StaticObjectFilter`], and only ever writes `true`, so
+//! it cannot undo that filter's verdict.
+//!
+//! The first box of a marked track that ends is remembered in memory, so a
+//! fixture whose track breaks and is born again on nearly the same box is
+//! marked at birth instead of being given a fresh allowance.
+
+use std::collections::hash_map::Entry;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use nexus_config::UnmovedObjectConfig;
+use nexus_types::{BBox, Frame, TrackId, TrackedObject};
+use serde_json::Value;
+use tracing::info;
+
+use crate::static_object::{is_object_static, DEFAULT_STALE_TRACK_FRAMES, STATIC_ATTRIBUTE_KEY};
+
+pub const STATIC_REASON_ATTRIBUTE_KEY: &str = "tracker.static_reason";
+pub const NEVER_MOVED_REASON: &str = "never_moved";
+
+/// Remembered boxes per camera; the least recently seen is dropped first.
+const MEMORY_CAP: usize = 32;
+
+/// Tracks marked on this frame, and those marked for the first time.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct UnmovedVerdicts {
+    pub marked: u32,
+    pub newly_marked: u32,
+}
+
+struct TrackState {
+    label: String,
+    first_box: BBox,
+    first_age_ms: u64,
+    last_age_ms: u64,
+    moved: bool,
+    marked: bool,
+    /// Classified-frame count and capture stamp of the last frame that
+    /// emitted this track.
+    last_frame: u64,
+    last_mono: Instant,
+}
+
+struct Remembered {
+    label: String,
+    bbox: BBox,
+    last_seen: Instant,
+}
+
+pub struct UnmovedObjectFilter {
+    cfg: UnmovedObjectConfig,
+    tracks: HashMap<TrackId, TrackState>,
+    memory: Vec<Remembered>,
+    frames: u64,
+}
+
+impl UnmovedObjectFilter {
+    pub fn new(cfg: UnmovedObjectConfig) -> Self {
+        Self {
+            cfg,
+            tracks: HashMap::new(),
+            memory: Vec::new(),
+            frames: 0,
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        "unmoved_object"
+    }
+
+    pub fn classify(&mut self, frame: &Frame, objects: &mut [TrackedObject]) -> UnmovedVerdicts {
+        let mut verdicts = UnmovedVerdicts::default();
+        if !self.cfg.enabled {
+            return verdicts;
+        }
+        self.frames += 1;
+        let now = frame.captured_mono;
+        let min_iou = self.cfg.min_iou;
+        let ttl = Duration::from_secs(u64::from(self.cfg.memory_ttl_secs));
+        let after_ms = f64::from(self.cfg.after_secs) * 1000.0;
+
+        for o in objects.iter_mut() {
+            // A younger track under a known id is a new object: end the old one.
+            if self
+                .tracks
+                .get(&o.track_id)
+                .is_some_and(|s| o.age_ms < s.last_age_ms)
+            {
+                if let Some(old) = self.tracks.remove(&o.track_id) {
+                    if old.marked {
+                        self.remember(old.label, old.first_box, old.last_mono);
+                    }
+                }
+            }
+            let mut inherited = false;
+            let state = match self.tracks.entry(o.track_id) {
+                Entry::Occupied(e) => {
+                    let s = e.into_mut();
+                    s.last_frame = self.frames;
+                    s.last_mono = now;
+                    s.last_age_ms = o.age_ms;
+                    // A skipped frame (predicted box only) changes nothing.
+                    if let Some(b) = o.detection_bbox {
+                        if !s.moved && s.first_box.iou(&b) < min_iou {
+                            s.moved = true;
+                            if s.marked {
+                                s.marked = false;
+                                let (label, first) = (&s.label, s.first_box);
+                                self.memory.retain(|m| {
+                                    !(m.label == *label && m.bbox.iou(&first) >= min_iou)
+                                });
+                            }
+                        }
+                    }
+                    s
+                }
+                Entry::Vacant(e) => {
+                    let Some(b) = o.detection_bbox else {
+                        continue;
+                    };
+                    let label = o.label.to_lowercase();
+                    inherited = self.memory.iter().any(|m| {
+                        m.label == label
+                            && m.bbox.iou(&b) >= min_iou
+                            && now.saturating_duration_since(m.last_seen) <= ttl
+                    });
+                    e.insert(TrackState {
+                        label,
+                        first_box: b,
+                        first_age_ms: o.age_ms,
+                        last_age_ms: o.age_ms,
+                        moved: false,
+                        marked: inherited,
+                        last_frame: self.frames,
+                        last_mono: now,
+                    })
+                }
+            };
+            let mut newly = inherited;
+            if !state.moved
+                && !state.marked
+                && o.detection_bbox.is_some()
+                && (o.age_ms.saturating_sub(state.first_age_ms)) as f64 >= after_ms
+            {
+                state.marked = true;
+                newly = true;
+            }
+            if !state.marked {
+                continue;
+            }
+            verdicts.marked += 1;
+            if newly {
+                verdicts.newly_marked += 1;
+                let b = state.first_box;
+                info!(
+                    camera_id = frame.camera_id,
+                    label = %o.label,
+                    x1 = b.x1.round(),
+                    y1 = b.y1.round(),
+                    x2 = b.x2.round(),
+                    y2 = b.y2.round(),
+                    inherited,
+                    "track marked static: never moved"
+                );
+            }
+            // Leave a parking-lot mark as it is, without our reason.
+            if !is_object_static(o) {
+                o.attributes
+                    .insert(STATIC_ATTRIBUTE_KEY.into(), Value::Bool(true));
+                o.attributes.insert(
+                    STATIC_REASON_ATTRIBUTE_KEY.into(),
+                    Value::String(NEVER_MOVED_REASON.into()),
+                );
+            }
+        }
+
+        // A marked track no longer emitted has ended: remember its first box,
+        // once, on the first frame it is missing. Its state is kept for the
+        // stale margin so a recycled id is still recognised by its age.
+        let frames = self.frames;
+        let mut ended = Vec::new();
+        self.tracks.retain(|_, s| {
+            if s.last_frame == frames {
+                return true;
+            }
+            if s.marked && s.last_frame + 1 == frames {
+                ended.push((s.label.clone(), s.first_box, s.last_mono));
+            }
+            frames - s.last_frame <= DEFAULT_STALE_TRACK_FRAMES
+        });
+        for (label, first, at) in ended {
+            self.remember(label, first, at);
+        }
+        verdicts
+    }
+
+    fn remember(&mut self, label: String, bbox: BBox, at: Instant) {
+        if self.cfg.memory_ttl_secs == 0 {
+            return;
+        }
+        let min_iou = self.cfg.min_iou;
+        if let Some(m) = self
+            .memory
+            .iter_mut()
+            .find(|m| m.label == label && m.bbox.iou(&bbox) >= min_iou)
+        {
+            m.last_seen = m.last_seen.max(at);
+            return;
+        }
+        self.memory.push(Remembered {
+            label,
+            bbox,
+            last_seen: at,
+        });
+        if self.memory.len() > MEMORY_CAP {
+            if let Some(oldest) = self
+                .memory
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, m)| m.last_seen)
+                .map(|(i, _)| i)
+            {
+                self.memory.swap_remove(oldest);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::static_object::{is_object_static, STATIC_ATTRIBUTE_KEY};
+    use chrono::Utc;
+    use nexus_types::{BBox, PixelFormat, TrackId};
+    use serde_json::Value;
+    use std::sync::{Arc, LazyLock};
+    use std::time::{Duration, Instant};
+
+    const FULL: BBox = BBox {
+        x1: 0.0,
+        y1: 0.0,
+        x2: 512.0,
+        y2: 288.0,
+    };
+
+    fn bx(x1: f32, y1: f32, x2: f32, y2: f32) -> BBox {
+        BBox { x1, y1, x2, y2 }
+    }
+
+    /// A 512 by 288 analysis frame captured `sec` seconds after a fixed start.
+    fn frame(sec: u64) -> Frame {
+        static T0: LazyLock<Instant> = LazyLock::new(Instant::now);
+        Frame {
+            camera_id: 7,
+            frame_id: sec,
+            captured_at: Utc::now(),
+            captured_mono: *T0 + Duration::from_secs(sec),
+            width: 512,
+            height: 288,
+            format: PixelFormat::Rgb24,
+            data: Arc::new(vec![]),
+            trace_id: String::new(),
+        }
+    }
+
+    /// A track of `age_secs`, detected on this frame at `b`.
+    fn seen(id: TrackId, label: &str, b: BBox, age_secs: u64) -> TrackedObject {
+        TrackedObject {
+            track_id: id,
+            label: label.into(),
+            confidence: 0.6,
+            bbox: b,
+            detection_bbox: Some(b),
+            age_frames: age_secs as u32 + 1,
+            age_ms: age_secs * 1000,
+            attributes: Default::default(),
+        }
+    }
+
+    /// The same track on a frame the detector skipped: a predicted box only.
+    fn predicted(id: TrackId, label: &str, b: BBox, age_secs: u64) -> TrackedObject {
+        TrackedObject {
+            detection_bbox: None,
+            ..seen(id, label, b, age_secs)
+        }
+    }
+
+    /// The full frame, shrunk by up to 4 px a side as `sec` advances.
+    fn jittered_full(sec: u64) -> BBox {
+        let j = (sec % 5) as f32;
+        bx(j, 4.0 - j, 512.0 - j, 288.0 - (4.0 - j))
+    }
+
+    fn filter() -> UnmovedObjectFilter {
+        UnmovedObjectFilter::new(UnmovedObjectConfig::default())
+    }
+
+    fn run(f: &mut UnmovedObjectFilter, sec: u64, objs: Vec<TrackedObject>) -> Vec<TrackedObject> {
+        let mut objs = objs;
+        f.classify(&frame(sec), &mut objs);
+        objs
+    }
+
+    fn one(f: &mut UnmovedObjectFilter, sec: u64, o: TrackedObject) -> TrackedObject {
+        run(f, sec, vec![o]).remove(0)
+    }
+
+    fn is_never_moved(o: &TrackedObject) -> bool {
+        is_object_static(o)
+            && o.attributes.get(STATIC_REASON_ATTRIBUTE_KEY)
+                == Some(&Value::String("never_moved".into()))
+    }
+
+    /// Runs track `id` on a jittering full-frame box, one frame a second,
+    /// from `start` for `secs` seconds of its age. Returns the last output.
+    fn fixture(
+        f: &mut UnmovedObjectFilter,
+        id: TrackId,
+        start: u64,
+        secs: u64,
+    ) -> Option<TrackedObject> {
+        let mut last = None;
+        for age in 0..=secs {
+            last = Some(one(
+                f,
+                start + age,
+                seen(id, "vehicle.car", jittered_full(age), age),
+            ));
+        }
+        last
+    }
+
+    #[test]
+    fn a_box_that_never_moves_is_marked_after_the_allowance() {
+        let mut f = filter();
+        for age in 0..=119 {
+            let mut objs = vec![seen(1, "vehicle.car", jittered_full(age), age)];
+            let v = f.classify(&frame(age), &mut objs);
+            assert!(!is_object_static(&objs[0]), "marked early at {age} s");
+            assert_eq!(v, UnmovedVerdicts::default());
+        }
+        let mut objs = vec![seen(1, "vehicle.car", jittered_full(120), 120)];
+        let v = f.classify(&frame(120), &mut objs);
+        assert!(is_never_moved(&objs[0]), "not marked at 120 s");
+        assert_eq!(
+            v,
+            UnmovedVerdicts {
+                marked: 1,
+                newly_marked: 1
+            }
+        );
+        let mut objs = vec![seen(1, "vehicle.car", jittered_full(121), 121)];
+        let v = f.classify(&frame(121), &mut objs);
+        assert!(is_never_moved(&objs[0]), "a mark holds on the next frame");
+        assert_eq!(
+            v,
+            UnmovedVerdicts {
+                marked: 1,
+                newly_marked: 0
+            }
+        );
+    }
+
+    #[test]
+    fn a_track_that_arrives_and_stops_is_never_marked() {
+        let mut f = filter();
+        // Born at the left edge, crosses to the middle in 30 s, then stays.
+        for age in 0..=1800u64 {
+            let x = (age.min(30) as f32) * 7.5;
+            let o = one(
+                &mut f,
+                age,
+                seen(1, "vehicle.car", bx(x, 100.0, x + 60.0, 160.0), age),
+            );
+            assert!(!is_object_static(&o), "an arrival was marked at {age} s");
+        }
+    }
+
+    #[test]
+    fn a_marked_track_that_moves_is_unmarked_for_good() {
+        let mut f = filter();
+        let o = fixture(&mut f, 1, 0, 130).unwrap();
+        assert!(is_never_moved(&o));
+        // Leaves: the box now covers the left half only (IoU 0.5).
+        let o = one(
+            &mut f,
+            131,
+            seen(1, "vehicle.car", bx(0.0, 0.0, 256.0, 288.0), 131),
+        );
+        assert!(!is_object_static(&o), "a track that moved stays marked");
+        // Back on its first box for ten minutes: never marked again.
+        for age in 132..=732 {
+            let o = one(&mut f, age, seen(1, "vehicle.car", FULL, age));
+            assert!(!is_object_static(&o), "re-marked at {age} s");
+        }
+    }
+
+    #[test]
+    fn a_recycled_track_id_starts_from_nothing() {
+        let mut f = filter();
+        assert!(is_never_moved(&fixture(&mut f, 1, 0, 130).unwrap()));
+        // The id comes back younger, on a normal-sized box elsewhere.
+        let elsewhere = bx(200.0, 100.0, 260.0, 160.0);
+        let o = one(&mut f, 131, seen(1, "vehicle.car", elsewhere, 0));
+        assert!(!is_object_static(&o), "a recycled id inherited the mark");
+        for age in 1..=119 {
+            let o = one(&mut f, 131 + age, seen(1, "vehicle.car", elsewhere, age));
+            assert!(!is_object_static(&o), "marked early at {age} s");
+        }
+        // Its own first box and its own allowance: not "moved" off the old one.
+        let o = one(&mut f, 251, seen(1, "vehicle.car", elsewhere, 120));
+        assert!(
+            is_never_moved(&o),
+            "the new object was not given its own allowance"
+        );
+    }
+
+    #[test]
+    fn a_skipped_frame_neither_moves_the_track_nor_sets_its_first_box() {
+        let mut f = filter();
+        // First sighting is a skipped frame whose predicted box is elsewhere.
+        let o = one(
+            &mut f,
+            0,
+            predicted(1, "vehicle.car", bx(0.0, 0.0, 60.0, 60.0), 0),
+        );
+        assert!(!is_object_static(&o));
+        for age in 1..=121 {
+            // Every third frame is skipped with a wildly predicted box.
+            let o = if age % 3 == 0 {
+                predicted(1, "vehicle.car", bx(300.0, 0.0, 360.0, 60.0), age)
+            } else {
+                seen(1, "vehicle.car", jittered_full(age), age)
+            };
+            let o = one(&mut f, age, o);
+            // First box and age are from age 1, so the mark lands at 121 s.
+            assert_eq!(is_object_static(&o), age == 121, "at {age} s");
+        }
+        // A skipped frame on a marked track keeps the mark.
+        let o = one(
+            &mut f,
+            122,
+            predicted(1, "vehicle.car", bx(300.0, 0.0, 360.0, 60.0), 122),
+        );
+        assert!(is_never_moved(&o), "a skipped frame unmarked the track");
+    }
+
+    #[test]
+    fn a_track_born_where_a_fixture_was_is_marked_at_birth() {
+        let mut f = filter();
+        assert!(is_never_moved(&fixture(&mut f, 1, 0, 130).unwrap()));
+        run(&mut f, 131, vec![]); // the fixture's track has ended
+        let mut objs = vec![
+            seen(2, "Vehicle.Car", jittered_full(3), 0),
+            seen(3, "person", FULL, 0),
+        ];
+        let v = f.classify(&frame(140), &mut objs);
+        assert!(
+            is_never_moved(&objs[0]),
+            "same label, same box: not marked at birth"
+        );
+        assert!(
+            !is_object_static(&objs[1]),
+            "another label was marked at birth"
+        );
+        assert_eq!(
+            v,
+            UnmovedVerdicts {
+                marked: 1,
+                newly_marked: 1
+            }
+        );
+    }
+
+    #[test]
+    fn a_remembered_frame_sized_box_does_not_hide_a_normal_sized_track() {
+        let mut f = filter();
+        assert!(is_never_moved(&fixture(&mut f, 1, 0, 130).unwrap()));
+        run(&mut f, 131, vec![]);
+        let o = one(
+            &mut f,
+            140,
+            seen(2, "vehicle.car", bx(200.0, 100.0, 300.0, 180.0), 0),
+        );
+        assert!(
+            !is_object_static(&o),
+            "a normal-sized car was hidden by memory"
+        );
+    }
+
+    #[test]
+    fn a_remembered_box_expires() {
+        let mut f = filter();
+        assert!(is_never_moved(&fixture(&mut f, 1, 0, 130).unwrap()));
+        run(&mut f, 131, vec![]);
+        // Last seen at 130 s; the memory lasts 86400 s.
+        let o = one(&mut f, 130 + 86_401, seen(2, "vehicle.car", FULL, 0));
+        assert!(
+            !is_object_static(&o),
+            "an expired box still marked at birth"
+        );
+
+        let mut f = filter();
+        assert!(is_never_moved(&fixture(&mut f, 1, 0, 130).unwrap()));
+        run(&mut f, 131, vec![]);
+        let o = one(&mut f, 130 + 86_400, seen(2, "vehicle.car", FULL, 0));
+        assert!(
+            is_never_moved(&o),
+            "a box still within its memory was not matched"
+        );
+    }
+
+    #[test]
+    fn a_zero_memory_ttl_remembers_nothing() {
+        let mut f = UnmovedObjectFilter::new(UnmovedObjectConfig {
+            memory_ttl_secs: 0,
+            ..UnmovedObjectConfig::default()
+        });
+        assert!(is_never_moved(&fixture(&mut f, 1, 0, 130).unwrap()));
+        run(&mut f, 131, vec![]);
+        let o = one(&mut f, 132, seen(2, "vehicle.car", FULL, 0));
+        assert!(!is_object_static(&o));
+    }
+
+    #[test]
+    fn a_fixture_that_moves_is_forgotten() {
+        let mut f = filter();
+        assert!(is_never_moved(&fixture(&mut f, 1, 0, 130).unwrap()));
+        run(&mut f, 131, vec![]);
+        let o = one(&mut f, 140, seen(2, "vehicle.car", FULL, 0));
+        assert!(is_never_moved(&o));
+        let o = one(
+            &mut f,
+            141,
+            seen(2, "vehicle.car", bx(0.0, 0.0, 256.0, 288.0), 1),
+        );
+        assert!(
+            !is_object_static(&o),
+            "an inherited track that moved stays marked"
+        );
+        run(&mut f, 142, vec![]);
+        let o = one(&mut f, 150, seen(3, "vehicle.car", FULL, 0));
+        assert!(
+            !is_object_static(&o),
+            "a box whose track moved is still remembered"
+        );
+    }
+
+    #[test]
+    fn the_memory_keeps_the_32_most_recently_seen_boxes() {
+        let mut f = filter();
+        let cell = |k: u64| {
+            let (col, row) = ((k % 17) as f32, (k / 17) as f32);
+            bx(col * 30.0, row * 30.0, col * 30.0 + 20.0, row * 30.0 + 20.0)
+        };
+        run(
+            &mut f,
+            0,
+            (0..33).map(|k| seen(k + 1, "person", cell(k), 0)).collect(),
+        );
+        // Track k is last seen at 120 + k s, so track 0 is the oldest.
+        for k in 0..33u64 {
+            let objs = run(
+                &mut f,
+                120 + k,
+                (k..33)
+                    .map(|j| seen(j + 1, "person", cell(j), 120 + k))
+                    .collect(),
+            );
+            assert!(objs.iter().all(is_never_moved));
+        }
+        run(&mut f, 200, vec![]);
+        let objs = run(
+            &mut f,
+            201,
+            vec![
+                seen(100, "person", cell(0), 0),
+                seen(101, "person", cell(1), 0),
+            ],
+        );
+        assert!(
+            !is_object_static(&objs[0]),
+            "the oldest box was kept past the cap"
+        );
+        assert!(is_never_moved(&objs[1]), "a box within the cap was dropped");
+    }
+
+    #[test]
+    fn a_parking_lot_mark_is_left_without_a_reason() {
+        let mut f = filter();
+        for age in 0..=120 {
+            let mut o = seen(1, "vehicle.car", FULL, age);
+            o.attributes
+                .insert(STATIC_ATTRIBUTE_KEY.into(), Value::Bool(true));
+            let o = one(&mut f, age, o);
+            assert!(is_object_static(&o));
+            assert!(!o.attributes.contains_key(STATIC_REASON_ATTRIBUTE_KEY));
+        }
+    }
+
+    #[test]
+    fn disabled_marks_nothing() {
+        let mut f = UnmovedObjectFilter::new(UnmovedObjectConfig {
+            enabled: false,
+            ..UnmovedObjectConfig::default()
+        });
+        let o = fixture(&mut f, 1, 0, 600).unwrap();
+        assert!(!is_object_static(&o));
+        assert!(o.attributes.is_empty());
+    }
+}

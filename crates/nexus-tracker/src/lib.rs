@@ -28,6 +28,7 @@ pub mod motion;
 pub mod parking_stillness;
 mod rate;
 pub mod static_object;
+pub mod unmoved_object;
 pub mod zone_filter;
 pub use annotator::TrackAnnotator;
 pub use bytetrack::ByteTrackTracker;
@@ -35,6 +36,9 @@ pub use motion::{MotionDecision, MotionEventEmitter, MotionKind};
 pub use static_object::{
     is_object_static, StaticObjectFilter, ALERT_EPOCH_ATTRIBUTE_KEY, EMA_ATTRIBUTE_KEY,
     MOVING_FRAMES_ATTRIBUTE_KEY, STATIC_ATTRIBUTE_KEY, STATIC_FRAMES_ATTRIBUTE_KEY,
+};
+pub use unmoved_object::{
+    UnmovedObjectFilter, UnmovedVerdicts, NEVER_MOVED_REASON, STATIC_REASON_ATTRIBUTE_KEY,
 };
 pub use zone_filter::{filter_excluded_zones, filter_zone_min_area};
 
