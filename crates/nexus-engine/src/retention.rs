@@ -190,6 +190,7 @@ pub async fn sweep_once(
                     "retention: remove_file failed; deleting metadata anyway"
                 ),
             }
+            remove_stills(&abs).await;
         }
         store.cascade_delete_clip_metadata(clip.id).await?;
         out.evicted += 1;
@@ -212,6 +213,12 @@ pub async fn sweep_once(
     // to `ready` — but it is not yet expected, so it must not be
     // reported missing while the encoder is still working.
     let mut expected: HashSet<PathBuf> = known.clone();
+    // SPEC-211 — a motion clip's stills are spared with it, never expected.
+    let stills: Vec<PathBuf> = known
+        .iter()
+        .map(|p| nexus_pipeline::stills::stills_path(p))
+        .collect();
+    known.extend(stills);
     // `ready` alert clips by path, so a fileless one can be evicted below.
     let mut ready_alert: HashMap<PathBuf, i64> = HashMap::new();
     for (id, rel, state) in store.known_alert_clip_paths().await? {
@@ -329,6 +336,19 @@ async fn is_younger_than(path: &Path, cutoff: SystemTime) -> bool {
     match tokio::fs::metadata(path).await.and_then(|m| m.modified()) {
         Ok(mtime) => mtime > cutoff,
         Err(_) => true,
+    }
+}
+
+/// SPEC-211 — best-effort unlink of the preview stills beside a deleted
+/// clip; a clip without stills is the common case.
+pub(crate) async fn remove_stills(clip: &Path) {
+    let stills = nexus_pipeline::stills::stills_path(clip);
+    match tokio::fs::remove_file(&stills).await {
+        Ok(()) => debug!(path = %stills.display(), "clip stills removed"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            warn!(path = %stills.display(), error = %e, "clip stills unlink failed; orphan scan will reap")
+        }
     }
 }
 
@@ -887,6 +907,82 @@ pub(crate) mod tests {
              (orphans={}); the known set did not include alert_clips",
             res.orphans
         );
+    }
+
+    /// SPEC-211 — a clip's preview stills, written beside it.
+    async fn seed_stills(clip: &Path) -> PathBuf {
+        let stills = nexus_pipeline::stills::stills_path(clip);
+        tokio::fs::write(&stills, b"\0\0\0\x01j").await.unwrap();
+        stills
+    }
+
+    #[tokio::test]
+    async fn the_orphan_scan_keeps_a_stills_file_beside_a_known_clip() {
+        let (store, _dir, clips_dir) = fixture().await;
+        let now = Utc::now();
+        let (_id, clip) = seed_clip(&store, &clips_dir, 1, now, "cam1/17.partial.mp4").await;
+        let stills = seed_stills(&clip).await;
+
+        let res = sweep_once(
+            &store,
+            &clips_dir,
+            now - chrono::Duration::days(30),
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        assert_eq!((res.orphans, res.missing), (0, 0));
+        assert!(stills.exists(), "the stills of a known clip are kept");
+    }
+
+    #[tokio::test]
+    async fn deleting_a_clip_deletes_its_stills_file() {
+        let (store, _dir, clips_dir) = fixture().await;
+        let now = Utc::now();
+        let (old_id, old) = seed_clip(
+            &store,
+            &clips_dir,
+            1,
+            now - chrono::Duration::days(60),
+            "cam1/old.mp4",
+        )
+        .await;
+        let old_stills = seed_stills(&old).await;
+
+        let res = sweep_once(
+            &store,
+            &clips_dir,
+            now - chrono::Duration::days(30),
+            ORPHAN_MIN_AGE,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.evicted, 1);
+        assert!(store.get_clip(old_id).await.unwrap().is_none());
+        assert!(!old.exists());
+        // Inside the orphan grace window: only the eviction removes it.
+        assert!(!old_stills.exists(), "the clip's stills go with it");
+    }
+
+    #[tokio::test]
+    async fn a_stills_file_with_no_clip_is_an_orphan() {
+        let (store, _dir, clips_dir) = fixture().await;
+        let now = Utc::now();
+        let (_id, clip) = seed_clip(&store, &clips_dir, 1, now, "cam1/legit.mp4").await;
+        let kept = seed_stills(&clip).await;
+        let orphan = seed_stills(&clips_dir.join("cam1").join("gone.mp4")).await;
+
+        let res = sweep_once(
+            &store,
+            &clips_dir,
+            now - chrono::Duration::days(30),
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.orphans, 1);
+        assert!(!orphan.exists(), "stills with no clip are reclaimed");
+        assert!(kept.exists());
     }
 
     #[tokio::test]
