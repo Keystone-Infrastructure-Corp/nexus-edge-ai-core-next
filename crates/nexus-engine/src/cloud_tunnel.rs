@@ -1298,6 +1298,9 @@ async fn pump_rpc_dispatch<H: TunnelHandle>(
 /// camera's `parking_policy_v2`, restarts the camera when that policy changes,
 /// and reports the tuple it runs as `parking_runtime` in the camera's stats and
 /// `parking_revision` in its config snapshot (SPEC-077); every build does.
+/// `rule_local_time_v1` says rules read `now.local_hour` and
+/// `now.local_day_of_week` in the delivery settings' timezone (SPEC-221);
+/// every build does.
 /// `rule_alert_scope_v1` says this engine evaluates a rule's `alert_scope` and
 /// `realert_after_ms` (SPEC-218); every build does.
 pub(crate) fn heartbeat_caps(
@@ -1314,6 +1317,7 @@ pub(crate) fn heartbeat_caps(
         "recording_activity_v1".to_string(),
         "recording_policy_write_v1".to_string(),
         "parking_policy_v2".to_string(),
+        "rule_local_time_v1".to_string(),
         "rule_alert_scope_v1".to_string(),
     ];
     caps.extend(hd_transport.map(|t| t.cap_tag().to_string()));
@@ -2847,6 +2851,7 @@ mod health_tests {
                 "recording_activity_v1",
                 "recording_policy_write_v1",
                 "parking_policy_v2",
+                "rule_local_time_v1",
                 "rule_alert_scope_v1"
             ]
         );
@@ -2862,6 +2867,7 @@ mod health_tests {
                     "recording_activity_v1",
                     "recording_policy_write_v1",
                     "parking_policy_v2",
+                    "rule_local_time_v1",
                     "rule_alert_scope_v1",
                     t.cap_tag()
                 ]
@@ -2893,6 +2899,7 @@ mod health_tests {
                 "recording_activity_v1",
                 "recording_policy_write_v1",
                 "parking_policy_v2",
+                "rule_local_time_v1",
                 "rule_alert_scope_v1",
                 "talkdown_tts"
             ]
@@ -4763,6 +4770,7 @@ mod heartbeat_ack_tests {
                     "recording_activity_v1",
                     "recording_policy_write_v1",
                     "parking_policy_v2",
+                    "rule_local_time_v1",
                     "rule_alert_scope_v1"
                 ],
                 "{t}"
@@ -4789,6 +4797,7 @@ mod heartbeat_ack_tests {
                 "recording_activity_v1",
                 "recording_policy_write_v1",
                 "parking_policy_v2",
+                "rule_local_time_v1",
                 "rule_alert_scope_v1",
                 "hd_sfu"
             ]
@@ -4814,6 +4823,7 @@ mod heartbeat_ack_tests {
                 "recording_activity_v1",
                 "recording_policy_write_v1",
                 "parking_policy_v2",
+                "rule_local_time_v1",
                 "rule_alert_scope_v1",
                 "hd_moq",
             ]
@@ -4827,6 +4837,7 @@ mod heartbeat_ack_tests {
                 "recording_activity_v1",
                 "recording_policy_write_v1",
                 "parking_policy_v2",
+                "rule_local_time_v1",
                 "rule_alert_scope_v1",
             ]
         };

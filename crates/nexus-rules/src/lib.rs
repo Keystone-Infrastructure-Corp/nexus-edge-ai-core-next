@@ -17,7 +17,8 @@ use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use cel_interpreter::objects::{Key, Map as CelMap};
 use cel_interpreter::{Context, Program, Value as CelValue};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Timelike, Utc};
+use chrono_tz::Tz;
 use nexus_config::{AlertScope, RuleConfig, RulesBackendKind, RulesConfig, ZoneConfig};
 use nexus_types::{
     AlertEvent, Artifacts, BBox, CameraId, FrameId, Severity, TraceId, TrackedObject,
@@ -101,7 +102,7 @@ impl RuleEngine for CelEngine {
         object: &TrackedObject,
         camera_id: CameraId,
     ) -> Result<bool, RulesError> {
-        let mut ctx = cel_context(camera_id);
+        let mut ctx = cel_context(camera_id, Tz::UTC);
         ctx.add_variable_from_value("object", object_to_cel(object));
         run_program(compiled, &ctx)
     }
@@ -112,10 +113,10 @@ impl RuleEngine for CelEngine {
 }
 
 /// A CEL scope with `camera` and `now` bound; the caller binds `object`.
-fn cel_context(camera_id: CameraId) -> Context<'static> {
+fn cel_context(camera_id: CameraId, tz: Tz) -> Context<'static> {
     let mut ctx = Context::default();
     ctx.add_variable_from_value("camera", camera_to_cel(camera_id));
-    ctx.add_variable_from_value("now", now_to_cel());
+    ctx.add_variable_from_value("now", now_to_cel(Utc::now(), tz));
     ctx
 }
 
@@ -240,12 +241,16 @@ fn camera_to_cel(id: CameraId) -> CelValue {
     json_to_cel(&serde_json::json!({ "id": id }))
 }
 
-fn now_to_cel() -> CelValue {
-    let now = Utc::now();
+/// `hour` and `day_of_week` (1 Monday to 7 Sunday) are UTC; the `local_`
+/// pair is the same instant in `tz` (SPEC-221).
+fn now_to_cel(now: DateTime<Utc>, tz: Tz) -> CelValue {
+    let local = now.with_timezone(&tz);
     json_to_cel(&serde_json::json!({
         "unix_ms": now.timestamp_millis(),
         "hour": now.format("%H").to_string().parse::<i64>().unwrap_or(0),
         "day_of_week": now.format("%u").to_string().parse::<i64>().unwrap_or(0),
+        "local_hour": local.hour(),
+        "local_day_of_week": local.weekday().number_from_monday(),
     }))
 }
 
@@ -407,6 +412,9 @@ pub struct RuleEvaluator {
     /// (a new id for the same real object after an occlusion /
     /// re-entry) bypass the cooldown and flood alerts.
     track_state: Mutex<HashMap<(String, CameraId, u64), TrackState>>,
+    /// The delivery settings' IANA name and the zone it resolved to (UTC
+    /// when unknown); `now.local_*` is computed in it.
+    timezone: ArcSwap<(String, Tz)>,
 }
 
 impl RuleEvaluator {
@@ -419,7 +427,36 @@ impl RuleEvaluator {
             engine,
             rules: ArcSwap::from_pointee(compiled),
             track_state: Mutex::new(HashMap::new()),
+            timezone: ArcSwap::from_pointee(("UTC".to_owned(), Tz::UTC)),
         })
+    }
+
+    /// Set the delivery settings' timezone that rules read as `now.local_hour`
+    /// and `now.local_day_of_week`. An unknown or empty name falls back to UTC
+    /// and warns once: only a changed name is parsed again.
+    pub fn set_timezone(&self, name: &str) {
+        if self.timezone.load().0 == name {
+            return;
+        }
+        let tz = name.parse::<Tz>().unwrap_or_else(|e| {
+            warn!(timezone = name, error = %e, "rules: unknown timezone, now.local_* falls back to UTC");
+            Tz::UTC
+        });
+        self.timezone.store(Arc::new((name.to_owned(), tz)));
+    }
+
+    /// [`RuleEngine::matches`] with `now.local_*` in this evaluator's
+    /// timezone, so the rule preview agrees with live evaluation. No gates,
+    /// no debounce.
+    pub fn matches_in_timezone(
+        &self,
+        compiled: &CompiledRule,
+        object: &TrackedObject,
+        camera_id: CameraId,
+    ) -> Result<bool, RulesError> {
+        let mut ctx = cel_context(camera_id, self.timezone.load().1);
+        ctx.add_variable_from_value("object", object_to_cel(object));
+        run_program(compiled, &ctx)
     }
 
     /// Atomic hot-reload. Atomic from readers' POV; per-track state is preserved.
@@ -532,6 +569,7 @@ impl RuleEvaluator {
         objects: impl IntoIterator<Item = &'a TrackedObject, IntoIter: Clone>,
     ) -> Vec<AlertEvent> {
         let rules = self.rules.load();
+        let tz = self.timezone.load().1;
         let mut out = Vec::new();
         let mut state = self.track_state.lock();
 
@@ -688,7 +726,7 @@ impl RuleEvaluator {
                 }
 
                 let object = binding.get_or_insert_with(|| object_to_cel(o));
-                let ctx = cel.get_or_insert_with(|| cel_context(camera_id));
+                let ctx = cel.get_or_insert_with(|| cel_context(camera_id, tz));
                 ctx.add_variable_from_value("object", object.clone());
                 let matched = match run_program(rule, ctx) {
                     Ok(b) => b,
@@ -956,6 +994,168 @@ mod tests {
             .matches(&compiled, &obj("person", 0.9, 1000), 1)
             .unwrap());
         assert!(!eng.matches(&compiled, &obj("dog", 0.9, 1000), 1).unwrap());
+    }
+
+    /// SPEC-221 — `now.<field>` as a rule reads it, at a fixed instant.
+    fn now_field(at: &str, tz: &str, field: &str) -> i64 {
+        let at = DateTime::parse_from_rfc3339(at)
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut ctx = Context::default();
+        ctx.add_variable_from_value("now", now_to_cel(at, tz.parse().unwrap()));
+        match Program::compile(&format!("now.{field}"))
+            .unwrap()
+            .execute(&ctx)
+        {
+            Ok(CelValue::Int(i)) => i,
+            other => panic!("now.{field}: {other:?}"),
+        }
+    }
+
+    /// The UTC fields keep their values; the local ones are a day behind in a
+    /// zone west of UTC just after midnight UTC.
+    #[test]
+    fn local_time_west_of_utc_across_midnight_utc() {
+        // Thursday 2026-01-15 03:30 UTC is Wednesday 19:30 in Los Angeles (PST).
+        let at = "2026-01-15T03:30:00Z";
+        let tz = "America/Los_Angeles";
+        assert_eq!(now_field(at, tz, "unix_ms"), 1_768_447_800_000);
+        assert_eq!(now_field(at, tz, "hour"), 3);
+        assert_eq!(now_field(at, tz, "day_of_week"), 4);
+        assert_eq!(now_field(at, tz, "local_hour"), 19);
+        assert_eq!(now_field(at, tz, "local_day_of_week"), 3);
+        // Sunday 2026-01-18 07:00 UTC is Saturday 23:00 local; Sunday is 7.
+        assert_eq!(now_field("2026-01-18T07:00:00Z", tz, "day_of_week"), 7);
+        assert_eq!(
+            now_field("2026-01-18T07:00:00Z", tz, "local_day_of_week"),
+            6
+        );
+        assert_eq!(
+            now_field("2026-01-18T08:00:00Z", tz, "local_day_of_week"),
+            7
+        );
+        assert_eq!(now_field("2026-01-18T08:00:00Z", tz, "local_hour"), 0);
+    }
+
+    /// US daylight saving starts 2026-03-08 at 02:00 local (10:00 UTC): the
+    /// local hour jumps from 1 to 3 while the UTC hour steps by one.
+    #[test]
+    fn local_time_follows_a_daylight_saving_change() {
+        let tz = "America/Los_Angeles";
+        assert_eq!(now_field("2026-03-08T09:30:00Z", tz, "hour"), 9);
+        assert_eq!(now_field("2026-03-08T09:30:00Z", tz, "local_hour"), 1);
+        assert_eq!(now_field("2026-03-08T10:30:00Z", tz, "hour"), 10);
+        assert_eq!(now_field("2026-03-08T10:30:00Z", tz, "local_hour"), 3);
+        assert_eq!(
+            now_field("2026-03-08T10:30:00Z", tz, "local_day_of_week"),
+            7
+        );
+    }
+
+    /// A rule with `when`, firing on any person.
+    fn rule_when(when: &str) -> RuleConfig {
+        let mut r = rule_with_zones(None);
+        r.predicate.when = when.into();
+        r
+    }
+
+    fn fires(ev: &RuleEvaluator, frame: u64) -> bool {
+        !ev.evaluate(
+            1,
+            frame,
+            Utc::now(),
+            Instant::now(),
+            &"trace-tz".into(),
+            100,
+            100,
+            &[],
+            &[obj("person", 0.9, 1000)],
+        )
+        .is_empty()
+    }
+
+    /// Every rule sees the local fields, in UTC until a zone is set, and a
+    /// new zone applies to the next frame without rebuilding the evaluator.
+    #[test]
+    fn a_timezone_change_applies_to_the_next_frame() {
+        let ev = RuleEvaluator::new(
+            &unit_rules_cfg(),
+            &[rule_when(
+                "now.local_hour == now.hour && now.local_day_of_week == now.day_of_week",
+            )],
+        )
+        .unwrap();
+        assert!(fires(&ev, 1), "UTC by default: local equals UTC");
+        // A fixed offset with no daylight saving: always five hours behind.
+        ev.set_timezone("Etc/GMT+5");
+        assert!(!fires(&ev, 2), "local time now differs from UTC");
+        ev.set_timezone("UTC");
+        assert!(fires(&ev, 3));
+    }
+
+    /// The rule preview reads local time in the same zone as live rules.
+    #[test]
+    fn a_preview_match_reads_local_time_in_the_evaluator_timezone() {
+        let ev = RuleEvaluator::new(&unit_rules_cfg(), &[]).unwrap();
+        let compiled = CelEngine::new()
+            .compile(&rule_when("now.local_hour != now.hour"))
+            .unwrap();
+        let person = obj("person", 0.9, 1000);
+        assert!(!ev.matches_in_timezone(&compiled, &person, 1).unwrap());
+        ev.set_timezone("Etc/GMT+5");
+        assert!(ev.matches_in_timezone(&compiled, &person, 1).unwrap());
+    }
+
+    /// A captured log, for counting warnings.
+    #[derive(Clone, Default)]
+    struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// An unknown or empty zone falls back to UTC and warns once per change,
+    /// however many frames or repeated settings reloads follow.
+    #[test]
+    fn an_unknown_timezone_falls_back_to_utc_and_warns_once_per_change() {
+        let ev = RuleEvaluator::new(
+            &unit_rules_cfg(),
+            &[rule_when("now.local_hour == now.hour")],
+        )
+        .unwrap();
+        let log = LogBuf::default();
+        let sub = tracing_subscriber::fmt()
+            .with_writer({
+                let log = log.clone();
+                move || log.clone()
+            })
+            .with_ansi(false)
+            .finish();
+        let warnings = || {
+            String::from_utf8(log.0.lock().clone())
+                .unwrap()
+                .matches("WARN")
+                .count()
+        };
+        tracing::subscriber::with_default(sub, || {
+            ev.set_timezone("Etc/GMT+5");
+            assert!(!fires(&ev, 1));
+            ev.set_timezone("Not/A_Zone");
+            ev.set_timezone("Not/A_Zone");
+            assert!(fires(&ev, 2), "unknown zone reads as UTC");
+            assert!(fires(&ev, 3));
+            assert_eq!(warnings(), 1);
+            ev.set_timezone("");
+            ev.set_timezone("");
+            assert!(fires(&ev, 4), "empty zone reads as UTC");
+            assert_eq!(warnings(), 2);
+        });
     }
 
     fn obj_at_pixels(x1: f32, y1: f32, x2: f32, y2: f32) -> TrackedObject {

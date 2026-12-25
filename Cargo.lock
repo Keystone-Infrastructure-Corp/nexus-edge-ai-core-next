@@ -2721,6 +2721,7 @@ dependencies = [
  "async-trait",
  "cel-interpreter",
  "chrono",
+ "chrono-tz",
  "nexus-config",
  "nexus-store",
  "nexus-types",
@@ -2729,6 +2730,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.18",
  "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
@@ -5882,9 +5884,15 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
+ "image",
+ "nexus-config",
+ "nexus-inference",
+ "nexus-types",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

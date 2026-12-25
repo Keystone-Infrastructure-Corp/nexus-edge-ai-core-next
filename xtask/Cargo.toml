@@ -15,9 +15,27 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = { workspace = true }
+nexus-types = { workspace = true }
 clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# `detector-eval`'s ONNX path, behind the `ort` feature below.
+nexus-inference = { workspace = true, optional = true }
+nexus-config = { workspace = true, optional = true }
+image = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+chrono = { workspace = true, optional = true }
+
+[features]
+# Off by default so workspace builds never pull in ONNX Runtime; `detector-eval`
+# rebuilds xtask with it.
+ort = [
+    "nexus-inference/ep-cpu",
+    "dep:nexus-config",
+    "dep:image",
+    "dep:tokio",
+    "dep:chrono",
+]
 
 [lints]
 workspace = true

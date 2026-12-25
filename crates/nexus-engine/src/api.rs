@@ -2968,7 +2968,10 @@ async fn preview_rule(
             }
         }
 
-        match engine.matches(&compiled, &synthetic, row.camera_id) {
+        match s
+            .evaluator
+            .matches_in_timezone(&compiled, &synthetic, row.camera_id)
+        {
             Ok(true) => {
                 *matched_by_label.entry(row.label.clone()).or_insert(0) += 1;
                 matches.push(PreviewMatch {
