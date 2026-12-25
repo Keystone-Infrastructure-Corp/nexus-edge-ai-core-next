@@ -264,7 +264,7 @@ describe("Metered connection switch", () => {
     renderPage();
     const sw = await screen.findByRole("switch", { name: "Metered connection" });
     expect(sw).toBeDisabled();
-    expect(sw).toHaveAccessibleDescription("Available when the cloud is the active backend");
+    expect(sw).toHaveAccessibleDescription("Available when the cloud is the active backend.");
   });
 });
 

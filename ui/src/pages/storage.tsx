@@ -282,7 +282,7 @@ function ColdReplicaCard({ data }: { data: StorageResponse }) {
   );
   const metered = cold?.upload_selection === "rule_matches";
   const switchHelp = !cloudActive
-    ? "Available when the cloud is the active backend"
+    ? "Available when the cloud is the active backend."
     : metered
       ? "Only clips with a rule match, and the clip before and after each, upload. Other clips stay on this core and can be fetched on request."
       : null;
