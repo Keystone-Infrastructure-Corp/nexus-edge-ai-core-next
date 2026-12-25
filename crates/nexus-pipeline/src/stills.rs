@@ -63,15 +63,31 @@ impl StillsWriter {
             .ok()
             .filter(|&len| len > 0)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "still size"))?;
-        // One write per record, so a failure never leaves half a header.
         let mut record = Vec::with_capacity(4 + jpeg.len());
         record.extend_from_slice(&len.to_be_bytes());
         record.extend_from_slice(jpeg);
-        io::Write::write_all(&mut self.file, &record)?;
+        // `write_all` may write part of the record before it fails.
+        append_whole(&mut self.file, |f| io::Write::write_all(f, &record))?;
         self.last_ms = Some(at_ms);
         self.count += 1;
         Ok(true)
     }
+}
+
+/// Run `write` at the end of `file`; if it fails, cut the file back to
+/// where it was, so a partial record never follows the good ones.
+fn append_whole(
+    file: &mut std::fs::File,
+    write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    use std::io::Seek as _;
+    let at = file.stream_position()?;
+    write(file).inspect_err(|_| {
+        // Best effort: the error returned is the write's.
+        let _ = file
+            .set_len(at)
+            .and_then(|()| file.seek(io::SeekFrom::Start(at)));
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -208,7 +224,7 @@ impl ClipStills {
     /// Encode and append `frame` when a still is due. The encode and the
     /// append run on the blocking pool, once per interval at most.
     async fn offer(&mut self, frame: &Frame, camera_id: CameraId) {
-        let Some(clip_path) = self.clip_path.clone() else {
+        let Some(clip_path) = self.clip_path.as_ref() else {
             return;
         };
         if self.failed {
@@ -224,14 +240,16 @@ impl ClipStills {
         if self.writer.as_ref().is_some_and(|w| !w.due(at_ms)) {
             return;
         }
+        let clip_path = clip_path.clone();
         let writer = self.writer.take();
         let frame = frame.clone();
         let done = tokio::task::spawn_blocking(move || -> Result<StillsWriter, String> {
+            // Encoded first, so an encode error leaves no empty file.
+            let jpeg = still_jpeg(&frame)?;
             let mut writer = match writer {
                 Some(w) => w,
                 None => StillsWriter::open(&clip_path).map_err(|e| format!("open: {e}"))?,
             };
-            let jpeg = still_jpeg(&frame)?;
             writer
                 .offer(&jpeg, at_ms)
                 .map_err(|e| format!("write: {e}"))?;
@@ -405,6 +423,53 @@ mod tests {
         assert!(
             !dir.path().join("missing-dir/a.mp4.stills").exists(),
             "a failed clip is not retried"
+        );
+    }
+
+    /// A frame that cannot be encoded opens no file: no empty stills file
+    /// is left beside the clip.
+    #[tokio::test]
+    async fn a_still_that_cannot_be_encoded_leaves_no_stills_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("a.mp4");
+        let mut stills = ClipStills {
+            clip_id: 7,
+            clip_path: Some(clip.clone()),
+            opened: Instant::now(),
+            writer: None,
+            failed: false,
+        };
+        let mut nv12 = frame(64, 36);
+        nv12.format = nexus_types::PixelFormat::Nv12;
+        stills.offer(&nv12, 1).await;
+        assert!(stills.failed);
+        assert!(
+            !stills_path(&clip).exists(),
+            "an empty stills file was left"
+        );
+    }
+
+    /// A write that fails part-way through a record is cut back, so the
+    /// stills before it stay readable and the next record follows them.
+    #[test]
+    fn a_failed_append_leaves_no_partial_record() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.mp4.stills");
+        let mut file = std::fs::File::create(&path).unwrap();
+        append_whole(&mut file, |f| f.write_all(&record(b"good"))).unwrap();
+        let err = append_whole(&mut file, |f| {
+            f.write_all(&[0, 0, 0, 9, b'h'])?;
+            Err(io::Error::other("disk full"))
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "disk full");
+        append_whole(&mut file, |f| f.write_all(&record(b"next"))).unwrap();
+        drop(file);
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(
+            read_stills(&bytes).unwrap(),
+            vec![&b"good"[..], &b"next"[..]]
         );
     }
 

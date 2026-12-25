@@ -102,9 +102,6 @@ const AZURE_API_VERSION: &str = "2023-11-03";
 /// (before this fix) still round-trips cleanly.
 const AZURE_SHA256_META: &str = "nexus_sha256";
 
-/// SPEC-211 — whole-request deadline for a preview-stills PUT.
-const STILLS_PUT_TIMEOUT: Duration = Duration::from_secs(30);
-
 // ---------------------------------------------------------------------------
 // SasIssuer trait + concrete impls
 // ---------------------------------------------------------------------------
@@ -311,15 +308,21 @@ impl AzureBlobBackend {
         bytes: Vec<u8>,
     ) -> Result<String, BackendError> {
         let sas = self.issuer.issue_stills_put(edge_clip_id).await?;
+        // An older gateway ignores the blob class and issues a clip URL.
+        if !reqwest::Url::parse(&sas.url).is_ok_and(|u| u.path().ends_with(".stills")) {
+            return Err(BackendError::Other(
+                "stills SAS does not name a stills blob".into(),
+            ));
+        }
         let resp = self
             .http
             .put(&sas.url)
             .header("x-ms-blob-type", "BlockBlob")
             .header("x-ms-version", AZURE_API_VERSION)
             .header("x-ms-blob-content-type", "application/octet-stream")
-            // A stills file is small; a stalled PUT must not hold up the
-            // announcements waiting behind it.
-            .timeout(STILLS_PUT_TIMEOUT)
+            // Scaled to the body, so a large file on a slow link can finish;
+            // still bounded, so a stalled PUT cannot hold the pass forever.
+            .timeout(put_timeout_for(bytes.len()))
             .body(bytes)
             .send()
             .await
@@ -1425,6 +1428,35 @@ mod tests {
                     "SAS signature in the error: {text}"
                 );
             }
+        }
+
+        /// An older gateway ignores the blob class and issues a clip URL:
+        /// nothing is PUT there, and the error names no URL.
+        #[tokio::test]
+        async fn a_write_url_that_is_not_a_stills_blob_is_refused() {
+            let mock = MockServer::start().await;
+            Mock::given(method("PUT"))
+                .respond_with(ResponseTemplate::new(201))
+                .expect(0)
+                .mount(&mock)
+                .await;
+            let issuer = Arc::new(MockIssuer::new());
+            let mut sas = stills_sas(&mock.uri());
+            sas.url = format!(
+                "{}/clips/42.mp4?sv=fake&sig=SUPERSECRETSIGNATURE",
+                mock.uri()
+            );
+            sas.blob_url_unsigned = format!("{}/clips/42.mp4", mock.uri());
+            *issuer.stills_response.lock().unwrap() = Some(sas);
+            let err = build_backend(issuer)
+                .put_stills("42", b"stills".to_vec())
+                .await
+                .expect_err("a clip URL is refused");
+            let text = format!("{err} {err:?}");
+            assert!(
+                !text.contains("42.mp4") && !text.contains("sig="),
+                "URL in the error: {text}"
+            );
         }
 
         #[tokio::test]

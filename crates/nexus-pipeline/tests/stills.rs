@@ -54,6 +54,13 @@ struct Camera {
 }
 
 async fn camera(selection: UploadSelection) -> Camera {
+    camera_with(selection, false).await
+}
+
+/// With `stills_unwritable`, the supervisor looks for clips under a path
+/// that is a file, so every stills file fails to open; the recorder still
+/// records under the real clips directory.
+async fn camera_with(selection: UploadSelection, stills_unwritable: bool) -> Camera {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(
         Store::open(&StoreConfig {
@@ -124,8 +131,15 @@ async fn camera(selection: UploadSelection) -> Camera {
     let clips_dir = dir.path().join("clips");
     let recorder: Arc<dyn ClipRecorder> =
         Arc::new(StubClipRecorder::new(store.clone(), clips_dir.clone()));
+    let stills_root = if stills_unwritable {
+        let file = dir.path().join("not-a-directory");
+        std::fs::write(&file, b"").unwrap();
+        file
+    } else {
+        clips_dir.clone()
+    };
     let clips_cfg = ClipsConfig {
-        clips_dir: clips_dir.clone(),
+        clips_dir: stills_root,
         ..ClipsConfig::default()
     };
     let tracker_cfg = TrackerConfig::default();
@@ -191,9 +205,15 @@ async fn stop(handle: CameraHandle) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_open_clip_gets_a_stills_file_beside_it_in_rule_matches() {
     let cam = camera(UploadSelection::RuleMatches).await;
+    // The file holds a whole still, not only exists.
     assert!(
         wait_for_files(&cam.clips_dir, Duration::from_secs(10), |f| {
-            f.iter().any(|p| ends_with(p, ".partial.mp4.stills"))
+            f.iter().any(|p| {
+                ends_with(p, ".partial.mp4.stills")
+                    && std::fs::read(p)
+                        .ok()
+                        .is_some_and(|b| read_stills(&b).is_ok_and(|s| !s.is_empty()))
+            })
         })
         .await,
         "no stills file beside the open clip: {:?}",
@@ -279,4 +299,29 @@ async fn a_closed_clip_keeps_its_stills_beside_its_final_file() {
     );
     let row = cam.store.get_clip(1).await.unwrap().expect("the clip row");
     assert_eq!(cam.clips_dir.join(row.hot_path.unwrap()), *clips[0]);
+}
+
+/// A stills error never stops recording: with every stills file failing
+/// to open, the clip still closes under its final name and its row is
+/// stamped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clip_closes_and_is_stamped_when_its_stills_cannot_be_written() {
+    let cam = camera_with(UploadSelection::RuleMatches, true).await;
+    assert!(
+        wait_for_files(&cam.clips_dir, Duration::from_secs(10), |f| {
+            f.iter().any(|p| ends_with(p, ".partial.mp4"))
+        })
+        .await,
+        "no clip opened"
+    );
+    tokio::time::sleep(Duration::from_millis(3_500)).await;
+    stop(cam.handle).await;
+    let all = files(&cam.clips_dir);
+    let clips: Vec<&PathBuf> = all.iter().filter(|p| ends_with(p, ".mp4")).collect();
+    assert_eq!(clips.len(), 1, "{all:?}");
+    assert!(!ends_with(clips[0], ".partial.mp4"), "{all:?}");
+    assert!(all.iter().all(|p| !ends_with(p, ".stills")), "{all:?}");
+    let row = cam.store.get_clip(1).await.unwrap().expect("the clip row");
+    assert_eq!(cam.clips_dir.join(row.hot_path.unwrap()), *clips[0]);
+    assert!(row.ended_at.is_some(), "the row is stamped closed");
 }
