@@ -1251,8 +1251,12 @@ impl Store {
     /// [`ColdReplicaStats`] for field semantics. Single SUM/COUNT
     /// pass with conditional-aggregate filters so it stays O(n) over
     /// the table (no per-bucket subqueries).
-    pub async fn cold_replica_stats(&self) -> Result<ColdReplicaStats, StoreError> {
-        // `pending_count` and `held_*` are the same unselected-or-selected split.
+    pub async fn cold_replica_stats(
+        &self,
+        floor: Option<DateTime<Utc>>,
+    ) -> Result<ColdReplicaStats, StoreError> {
+        // `pending_count` and `held_*` are the same unselected-or-selected
+        // split; SPEC-249: only `held_*` take the floor, as the held report does.
         let row = sqlx::query(&format!(
             "WITH c AS (
                 SELECT *,
@@ -1262,16 +1266,17 @@ impl Store {
                         AND hot_handle IS NOT NULL
                         AND hot_path IS NOT NULL
                         AND cold_quarantined = 0) AS queued,
+                       ({HELD_WHERE}) AS held_queued,
                        {SELECTED_GATE} AS selected
                   FROM motion_clips
              )
              SELECT
-                COUNT(*) FILTER (WHERE queued AND selected)       AS pending_count,
-                COUNT(*) FILTER (WHERE queued AND NOT selected)   AS held_count,
+                COUNT(*) FILTER (WHERE queued AND selected)            AS pending_count,
+                COUNT(*) FILTER (WHERE held_queued AND NOT selected)   AS held_count,
                 COALESCE(
-                    SUM(size_bytes) FILTER (WHERE queued AND NOT selected),
+                    SUM(size_bytes) FILTER (WHERE held_queued AND NOT selected),
                     0
-                )                                                 AS held_bytes,
+                )                                                      AS held_bytes,
                 COUNT(*) FILTER (WHERE cold_handle IS NOT NULL)   AS replicated_count,
                 COUNT(*) FILTER (
                     WHERE cold_handle IS NOT NULL
@@ -1283,6 +1288,7 @@ impl Store {
                 )                                                 AS lifetime_uploaded_bytes
               FROM c"
         ))
+        .bind(floor.map(|f| f.to_rfc3339()))
         .fetch_one(&self.pool)
         .await?;
         Ok(ColdReplicaStats {

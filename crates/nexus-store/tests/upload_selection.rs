@@ -383,7 +383,7 @@ async fn pending_count_excludes_held_and_held_totals_report_them() {
     clip(&store, 2, at(12, 0, 0), Some(at(12, 5, 0))).await;
     event(&store, 1, Some(a), true).await;
 
-    let stats = store.cold_replica_stats().await.unwrap();
+    let stats = store.cold_replica_stats(None).await.unwrap();
     assert_eq!(stats.pending_count, 1);
     assert_eq!(stats.held_count, 2);
     assert_eq!(stats.held_bytes, 2 * SIZE);
@@ -901,6 +901,31 @@ async fn held_state_reports_oldest_local_and_oldest_held_per_camera() {
         store.held_clips_state(None).await.unwrap(),
         vec![camera_1(at(9, 55, 0)), camera_2]
     );
+}
+
+// SPEC-249 — the storage view's held figures take the same floor as the
+// held report to the cloud; `pending_count` does not.
+#[tokio::test]
+async fn the_storage_view_and_the_held_report_count_the_same_clips_after_a_re_enrollment() {
+    let (store, _dir) = open_store().await;
+    rule_matches(&store).await;
+    let matched = clip(&store, 1, at(8, 0, 0), Some(at(8, 1, 0))).await;
+    event(&store, 1, Some(matched), true).await;
+    clip(&store, 1, at(9, 0, 0), Some(at(9, 1, 0))).await;
+    clip(&store, 1, at(10, 0, 0), Some(at(10, 1, 0))).await;
+    let floor = Some(at(9, 30, 0));
+
+    let stats = store.cold_replica_stats(floor).await.unwrap();
+    let reported: i64 = store
+        .held_clips_state(floor)
+        .await
+        .unwrap()
+        .iter()
+        .map(|c| c.held_count)
+        .sum();
+    assert_eq!((stats.held_count, stats.held_bytes), (1, SIZE));
+    assert_eq!(reported, 1);
+    assert_eq!(stats.pending_count, 1, "the floor does not change pending");
 }
 
 // A clip from before the enrollment floor never uploads, so it must not count

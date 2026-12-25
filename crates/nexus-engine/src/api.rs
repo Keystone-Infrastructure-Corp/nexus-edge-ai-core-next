@@ -4376,8 +4376,18 @@ async fn get_storage(State(s): State<ApiState>) -> Result<Json<StorageResponse>,
         per_camera,
     };
 
+    // The floor decides the before-enrollment partition, so an unreadable
+    // enrollment yields no recording_delivery snapshot rather than a
+    // misclassified one. SPEC-249: the held figures take the same floor.
+    let enrollment = s.store.get_cloud_enrollment().await.inspect_err(|e| {
+        tracing::warn!(error = %e, "storage: get_cloud_enrollment failed; no recording_delivery");
+    });
+    let floor = enrollment
+        .as_ref()
+        .ok()
+        .and_then(|e| crate::cold_replicator::upload_floor(e.as_ref()));
     let policy = s.store.read_cold_replica().await?;
-    let stats = s.store.cold_replica_stats().await?;
+    let stats = s.store.cold_replica_stats(floor).await?;
     let cold = match policy.backend_handle.as_deref() {
         None => None,
         Some(handle) => {
@@ -4463,22 +4473,14 @@ async fn get_storage(State(s): State<ApiState>) -> Result<Json<StorageResponse>,
         preferred_active,
     };
 
-    // The floor decides the before-enrollment partition, so an unreadable
-    // enrollment yields no snapshot rather than a misclassified one.
-    let recording_delivery = match s.store.get_cloud_enrollment().await {
-        Ok(enrollment) => s
+    let recording_delivery = match enrollment {
+        Ok(_) => s
             .store
-            .recording_delivery_stats(
-                chrono::Utc::now,
-                crate::cold_replicator::upload_floor(enrollment.as_ref()),
-            )
+            .recording_delivery_stats(chrono::Utc::now, floor)
             .await
             .inspect_err(|e| tracing::warn!(error = %e, "storage: recording_delivery_stats failed"))
             .ok(),
-        Err(e) => {
-            tracing::warn!(error = %e, "storage: get_cloud_enrollment failed; no recording_delivery");
-            None
-        }
+        Err(_) => None,
     };
 
     Ok(Json(StorageResponse {

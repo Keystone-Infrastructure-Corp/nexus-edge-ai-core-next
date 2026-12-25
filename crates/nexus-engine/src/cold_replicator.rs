@@ -3703,7 +3703,7 @@ mod tests {
             "retry stays on the capped backoff"
         );
         assert_eq!(
-            store.cold_replica_stats().await.unwrap().pending_count,
+            store.cold_replica_stats(None).await.unwrap().pending_count,
             1,
             "still counted as pending backlog"
         );
@@ -3719,7 +3719,10 @@ mod tests {
             row.cold_handle.is_some(),
             "uploaded after the backend recovered"
         );
-        assert_eq!(store.cold_replica_stats().await.unwrap().pending_count, 0);
+        assert_eq!(
+            store.cold_replica_stats(None).await.unwrap().pending_count,
+            0
+        );
     }
 
     /// BUG-395 — retry exhaustion must not put a clip on the corrupt-media
