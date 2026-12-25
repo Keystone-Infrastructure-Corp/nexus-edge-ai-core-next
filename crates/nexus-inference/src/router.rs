@@ -1381,8 +1381,8 @@ mod tests {
         }
     }
 
-    /// `size` means a closed-vocabulary size; on another kind, or on an
-    /// ensemble member, it is checked the same way.
+    /// `size` means a closed-vocabulary size: it is refused on another kind,
+    /// and always refused on an ensemble member, nested ones included.
     #[test]
     fn small_size_is_refused_on_other_kinds_and_ensemble_members() {
         let pack = tempfile::tempdir().unwrap();
@@ -1415,6 +1415,16 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(router.refuse_unrunnable_size(&default_members), Ok(()));
+        let nested = ModelConfig {
+            kind: "ensemble".into(),
+            members: vec![ModelConfig::default(), ensemble],
+            ..Default::default()
+        };
+        let why = router.refuse_unrunnable_size(&nested).unwrap_err();
+        assert!(
+            why.contains("ensemble member sizes are not supported"),
+            "{why}"
+        );
     }
 
     /// The same shape at two sizes is two layers.

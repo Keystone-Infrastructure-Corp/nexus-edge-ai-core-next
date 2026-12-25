@@ -617,8 +617,9 @@ mod tests {
         );
     }
 
-    /// An ensemble whose members leave `size` at the default, or spell it
-    /// `"n"`, carries no `size` key and hashes as it did before SPEC-227.
+    /// FROZEN: an ensemble whose members leave `size` at the default, or
+    /// spell it `"n"`, canonicalizes with no `size` key — the form it had
+    /// before SPEC-227 (`ModelConfig` otherwise unchanged) — and hashes to it.
     #[test]
     fn detector_config_ensemble_default_member_size_is_left_out() {
         let ensemble = |member: serde_json::Value| {
@@ -627,13 +628,25 @@ mod tests {
                 "members": [member.clone(), member],
             }))
             .expect("model config");
-            let json = serde_json::to_string(&m).unwrap();
-            assert!(!json.contains("size"), "{json}");
-            hash_detector_config(&[camera(1, &[], Some(m))])
+            let value: serde_json::Value =
+                serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+            (
+                canonical_json(&value),
+                hash_detector_config(&[camera(1, &[], Some(m))]),
+            )
         };
+        let (canonical, hash) = ensemble(json!({"kind": "yolo"}));
         assert_eq!(
-            ensemble(json!({"kind": "yolo"})),
-            ensemble(json!({"kind": "yolo", "size": "n"}))
+            canonical,
+            r#"{"input_height":288,"input_width":512,"kind":"ensemble","members":[{"input_height":288,"input_width":512,"kind":"yolo","preset":"512x288","score_threshold":0.3},{"input_height":288,"input_width":512,"kind":"yolo","preset":"512x288","score_threshold":0.3}],"preset":"512x288","score_threshold":0.3}"#
+        );
+        assert_eq!(
+            hash.as_deref(),
+            Some("5b17dcd7a71ed4699d28a98d3938a59a9f0377abbfb538492dcbab95f23ba7e2")
+        );
+        assert_eq!(
+            ensemble(json!({"kind": "yolo", "size": "n"})),
+            (canonical, hash)
         );
     }
 
