@@ -314,6 +314,7 @@ struct TrackState {
     alerted: Vec<AlertedObject>,
     /// SPEC-218 — tracks that joined an entry through its static window, with
     /// the box each joined at and the entry's `last_seen` before it joined.
+    /// Bounded by the entries' track ids.
     absorbed: Vec<(u64, BBox, Instant)>,
 }
 
@@ -745,9 +746,12 @@ impl RuleEvaluator {
             entry
                 .static_alerts
                 .retain(|track_id, _| objects.iter().any(|(o, _)| o.track_id == *track_id));
+            // A join lasts while an entry holds its id, so a new id for the
+            // same track (an id switch) can take it over.
+            let alerted = &entry.alerted;
             entry
                 .absorbed
-                .retain(|(track_id, ..)| objects.iter().any(|(o, _)| o.track_id == *track_id));
+                .retain(|(id, ..)| alerted.iter().any(|e| e.track_ids.contains(id)));
             // The ordinary streak counts frames: one step per frame with an
             // eligible match, a reset on a frame with none. Object order must
             // not matter, so the reset waits until every object is judged.
@@ -872,7 +876,10 @@ impl RuleEvaluator {
                         // new object on a still one's box: the entry keeps its
                         // place, and the track is new once it moves away, unless
                         // it already alerted as the still object.
-                        let joined = entry.absorbed.iter().find(|(id, ..)| *id == o.track_id);
+                        let joined = entry
+                            .absorbed
+                            .iter()
+                            .find(|(id, ..)| *id == o.track_id && e.track_ids.contains(id));
                         if let Some(&(_, _, seen)) = joined.filter(|(_, at, seen)| {
                             e.last_alerted <= *seen && moved_from(at, &detection_bbox)
                         }) {
@@ -883,10 +890,18 @@ impl RuleEvaluator {
                         } else {
                             if joined.is_none() {
                                 let gap = captured_mono.saturating_duration_since(e.last_seen);
+                                let held = entry
+                                    .absorbed
+                                    .iter()
+                                    .find(|(id, ..)| e.track_ids.contains(id))
+                                    .map(|&(_, at, seen)| (at, seen));
                                 if gap > MOVED_MATCH_WINDOW {
                                     entry
                                         .absorbed
                                         .push((o.track_id, detection_bbox, e.last_seen));
+                                } else if let Some((at, seen)) = held {
+                                    // An id switch on an absorbed track.
+                                    entry.absorbed.push((o.track_id, at, seen));
                                 } else {
                                     e.last_box = detection_bbox;
                                 }
@@ -3116,6 +3131,32 @@ mod tests {
         assert_eq!(walked, 0);
         assert_eq!(
             alerts_at(&ev, base, 100_000, &[at(3, 100.0)]),
+            0,
+            "the still object, at its place inside its interval"
+        );
+    }
+
+    /// A tracker id switch while an absorbed track still stands on the box
+    /// hands the new id the same join: it alerts once when it walks away,
+    /// and the still object keeps its place.
+    #[test]
+    fn object_scope_an_id_switch_on_an_absorbed_track_keeps_its_join() {
+        let (ev, base, t0) = still_then_new_track_on_its_box();
+        let at = |id: u64, x: f32| thing(id, "person", x, 100.0, x + 100.0, 300.0);
+        assert_eq!(alerts_at(&ev, base, t0 + 1000, &[at(2, 100.0)]), 0);
+        let walked: Vec<u64> = (0..=8u64)
+            .filter(|&k| {
+                let p = at(4, 100.0 + 20.0 * k as f32);
+                alerts_at(&ev, base, t0 + 4000 + k * 1000, &[p]) == 1
+            })
+            .collect();
+        assert_eq!(
+            walked,
+            vec![6],
+            "the new id alerts once, past its box width"
+        );
+        assert_eq!(
+            alerts_at(&ev, base, t0 + 60_000, &[at(5, 102.0)]),
             0,
             "the still object, at its place inside its interval"
         );
