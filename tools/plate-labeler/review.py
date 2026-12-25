@@ -200,12 +200,12 @@ def propose_pass(data, body, proposer, proposals):
     crop = frame[max(0, round(cy - half_w / 2)):min(h, round(cy + half_w / 2)),
                  max(0, round(cx - half_w)):min(w, round(cx + half_w))]
     width = round(plates.analysis_width(x1, x2, w, h), 1)
-    proposals[pass_id] = {"key": key}
+    entry = proposals[pass_id] = {"key": key}  # a slower earlier request must not write onto a newer entry
     try:
         answer = proposer(jpeg(crop))
     except Exception as e:  # the person types the plate instead
         return {"error": f"proposal failed: {e}", "width": width}
-    proposals[pass_id].update(proposal=answer["plate"], proposal_confidence=f"{answer['confidence']:.3f}")
+    entry.update(proposal=answer["plate"], proposal_confidence=f"{answer['confidence']:.3f}")
     return dict(answer, width=width)
 
 

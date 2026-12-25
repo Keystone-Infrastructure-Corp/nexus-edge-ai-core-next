@@ -88,7 +88,10 @@ In the order a person uses them:
 5. `review.py crops --sample 300`: check a fixed sample of the auto labels, before any
    other review of them; then, if wanted, `review.py crops` for the rest.
 6. `plates.py split` again (same arguments) to place the new crops, `plates.py
-   check-split` and `plates.py stats`.
+   check-split` and `plates.py stats`. Run it after any relabelling of crops
+   (`propose.py`, the crop review or a hand edit) and before training: a crop keeps the
+   `part` it was given until `split` runs again, and the training scripts in
+   `tools/models` refuse to start while `check-split` reports a problem.
 
 Every review mode serves one page on `127.0.0.1` at a port the system picks, prints its
 address and opens no browser; Ctrl-C stops it. Only requests addressed to
@@ -149,8 +152,9 @@ Shows the full-resolution frame of each crop at its `t` with the harvested box a
 auto label. Accept, type a correction and accept, or mark the crop unreadable.
 
 - With `--sample N`: N crops drawn with a fixed seed from those with `source` = `auto`
-  and those already in `auto_sample.csv`, so the draw is the same on every run; answered
-  ones are skipped. Each answer appends `crop_id` and `correct` (`1` for accept, `0`
+  and those already in `auto_sample.csv`. The draw is the same on every run only while
+  that pool is unchanged, so do the sample check before any other review of the auto
+  labels; answered ones are skipped. Each answer appends `crop_id` and `correct` (`1` for accept, `0`
   otherwise) to `auto_sample.csv`. A correction or an unreadable mark also fixes the row
   in `crops.csv` as below; an accepted crop keeps `source` = `auto`.
 - Without it: every crop with `source` = `auto`. Accept sets `source` = `person`; a
@@ -180,6 +184,9 @@ python3 tools/plate-labeler/plates.py split --data <data> --test-only-site <site
   development share, else `test`, so one plate is never on both sides. An unreadable
   pass goes by a hash of its `pass_id`. A pass with no answer yet keeps an empty
   `part`; their count is printed.
+- Rerunning with the same arguments after more passes were answered can move a plate
+  from `dev` to `test`, when that plate has since been seen at the test-only site. Make
+  the split final before anything is tuned on `dev`.
 - Rerunning with a different `--test-only-site` or `--dev-share` than `split.json` holds exits without writing; deleting `split.json` splits afresh, which is safe only before anything was tuned or scored.
 - A training crop is `excluded` when its site is the test-only site or its folded plate
   is in `dev` or `test`; otherwise it is `train`.

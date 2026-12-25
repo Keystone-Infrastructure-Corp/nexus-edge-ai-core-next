@@ -171,6 +171,18 @@ class Passes(TempData):
         review.submit_pass(self.data, dict(self.clicks, x2=170, readable="1", plate="ABC1234", state=""), proposals)
         self.assertEqual(self.rows("passes.csv")["p1"]["proposal"], "")
 
+    def test_an_answer_lands_only_on_the_entry_made_for_its_own_clicks(self):
+        proposals = {}
+        inner_clicks = dict(self.clicks, x2=170)
+
+        def proposer(jpeg):
+            # The second request arrives while the first is still waiting for its answer.
+            review.propose_pass(self.data, inner_clicks, fake_proposer("INN1234", 0.5), proposals)
+            return {"plate": "OUT1234", "state": "CA", "confidence": 0.9, "unreadable": False}
+        review.propose_pass(self.data, self.clicks, proposer, proposals)
+        self.assertEqual(proposals["p1"]["key"], review._clicks(inner_clicks))
+        self.assertEqual((proposals["p1"]["proposal"], proposals["p1"]["proposal_confidence"]), ("INN1234", "0.500"))
+
     def test_failed_proposal_reports_an_error(self):
         def broken(jpeg):
             raise RuntimeError("service down")
