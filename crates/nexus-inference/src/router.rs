@@ -1305,6 +1305,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "ort"))]
     fn with_override(id: i64, model: ModelConfig) -> CameraConfig {
         let mut c = cam(id, None);
         c.detector.model_override = Some(model);
@@ -1368,6 +1369,8 @@ mod tests {
     }
 
     /// The same shape at two sizes is two layers.
+    // A `yolo` layer opens a real ONNX Runtime session under `ort`; without it, a mock.
+    #[cfg(not(feature = "ort"))]
     #[test]
     fn small_and_nano_at_one_shape_are_separate_layers() {
         let pack = tempfile::tempdir().unwrap();
@@ -1380,6 +1383,8 @@ mod tests {
     /// A saved small override whose file is gone by boot keeps the camera on
     /// the default model, and a small default falls back to nano, rather than
     /// building a detector that reports nothing.
+    // A `yolo` layer opens a real ONNX Runtime session under `ort`; without it, a mock.
+    #[cfg(not(feature = "ort"))]
     #[test]
     fn small_without_its_file_at_boot_runs_the_nano_model() {
         let pack = tempfile::tempdir().unwrap();

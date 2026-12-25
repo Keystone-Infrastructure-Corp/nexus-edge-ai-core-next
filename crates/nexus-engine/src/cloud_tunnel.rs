@@ -4786,7 +4786,8 @@ mod heartbeat_ack_tests {
                     "parking_policy_v2",
                     "rule_local_time_v1",
                     "rule_alert_scope_v1",
-                    "rule_zone_report_v1"
+                    "rule_zone_report_v1",
+                    "detector_size_v1"
                 ],
                 "{t}"
             );
@@ -4815,6 +4816,7 @@ mod heartbeat_ack_tests {
                 "rule_local_time_v1",
                 "rule_alert_scope_v1",
                 "rule_zone_report_v1",
+                "detector_size_v1",
                 "hd_sfu"
             ]
         );
@@ -4842,6 +4844,7 @@ mod heartbeat_ack_tests {
                 "rule_local_time_v1",
                 "rule_alert_scope_v1",
                 "rule_zone_report_v1",
+                "detector_size_v1",
                 "hd_moq",
             ]
         } else {
@@ -4857,6 +4860,7 @@ mod heartbeat_ack_tests {
                 "rule_local_time_v1",
                 "rule_alert_scope_v1",
                 "rule_zone_report_v1",
+                "detector_size_v1",
             ]
         };
         assert_eq!(
