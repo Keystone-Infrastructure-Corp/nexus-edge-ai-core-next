@@ -39,6 +39,7 @@ pub mod skip_policy;
 pub mod source;
 pub mod static_clear;
 pub mod stats;
+pub mod stills;
 pub mod supervisor;
 pub mod tile;
 pub mod tile_executor;

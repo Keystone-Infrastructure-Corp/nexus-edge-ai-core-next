@@ -691,6 +691,7 @@ async fn pressure_reclaim(
                     "pressure: quarantined clip unlink failed; orphan scan will reap"
                 ),
             }
+            crate::retention::remove_stills(&abs).await;
         }
         let payload = serde_json::json!({
             "clip_id": clip.id,
@@ -958,6 +959,7 @@ async fn evict_one(
                     return Ok(false);
                 }
             }
+            crate::retention::remove_stills(&abs).await;
 
             let n_cleared = store.clear_hot_pointer(clip.id).await?;
             if n_cleared == 0 {
@@ -1038,6 +1040,7 @@ async fn evict_one(
                         );
                     }
                 }
+                crate::retention::remove_stills(&abs).await;
             } else {
                 debug!(
                     camera_id = cam,
@@ -1991,6 +1994,31 @@ mod tests {
             .expect("subscriber stream returned None")
             .expect("subscriber stream returned an Err");
         assert_eq!(evt.get("camera_id").and_then(|v| v.as_i64()), Some(1));
+    }
+
+    /// SPEC-211 — a soft evict and a hard evict each take the clip's
+    /// preview stills with the clip file.
+    #[tokio::test]
+    async fn evict_one_deletes_the_clip_stills_file() {
+        let (store, _dir, clips_dir) = build_store_with_mixed_clips(1, 1, 1).await;
+        let bus: Arc<dyn Bus> = Arc::new(nexus_bus::BroadcastBus::new(64));
+        let stills: Vec<PathBuf> = ["1/clip_0000.mp4", "1/clip_0001.mp4"]
+            .iter()
+            .map(|rel| nexus_pipeline::stills::stills_path(&clips_dir.join(rel)))
+            .collect();
+        for path in &stills {
+            tokio::fs::write(path, b"\0\0\0\x01j").await.unwrap();
+        }
+        let mut cursor = 0usize;
+        evict_one(&store, &clips_dir, &bus, &mut cursor)
+            .await
+            .unwrap();
+        assert!(!stills[0].exists(), "soft evict removes the stills");
+        assert!(stills[1].exists());
+        evict_one(&store, &clips_dir, &bus, &mut cursor)
+            .await
+            .unwrap();
+        assert!(!stills[1].exists(), "hard evict removes the stills");
     }
 
     /// When NO cold-replicated clips remain for a camera, the
