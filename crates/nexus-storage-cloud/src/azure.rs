@@ -102,6 +102,9 @@ const AZURE_API_VERSION: &str = "2023-11-03";
 /// (before this fix) still round-trips cleanly.
 const AZURE_SHA256_META: &str = "nexus_sha256";
 
+/// SPEC-211 — whole-request deadline for a preview-stills PUT.
+const STILLS_PUT_TIMEOUT: Duration = Duration::from_secs(30);
+
 // ---------------------------------------------------------------------------
 // SasIssuer trait + concrete impls
 // ---------------------------------------------------------------------------
@@ -142,6 +145,10 @@ pub trait SasIssuer: Send + Sync + std::fmt::Debug {
     /// reads) and HEAD (exists check — HEAD against a GET SAS is
     /// the canonical Azure pattern).
     async fn issue_get(&self, edge_clip_id: &str) -> Result<IssuedSas, BackendError>;
+
+    /// SPEC-211 — issue a write SAS for the preview stills of the held
+    /// clip `edge_clip_id` (blob class `stills`).
+    async fn issue_stills_put(&self, edge_clip_id: &str) -> Result<IssuedSas, BackendError>;
 }
 
 /// Production `SasIssuer` that POSTs to the edge-gateway's
@@ -250,6 +257,10 @@ impl SasIssuer for GatewaySasIssuer {
     async fn issue_get(&self, edge_clip_id: &str) -> Result<IssuedSas, BackendError> {
         self.request(edge_clip_id, "get").await
     }
+
+    async fn issue_stills_put(&self, edge_clip_id: &str) -> Result<IssuedSas, BackendError> {
+        self.request_blob(edge_clip_id, "put", Some("stills")).await
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -285,6 +296,44 @@ impl AzureBlobBackend {
             issuer,
             http,
         }
+    }
+
+    /// SPEC-211 — upload a held clip's preview stills file and return its
+    /// blob URL without the SAS query. `edge_clip_id` is the id the
+    /// clip's `clip_held` carries: the cloud finds the file by it.
+    ///
+    /// # Errors
+    ///
+    /// SAS issuance or the PUT failed. No error carries the SAS URL.
+    pub async fn put_stills(
+        &self,
+        edge_clip_id: &str,
+        bytes: Vec<u8>,
+    ) -> Result<String, BackendError> {
+        let sas = self.issuer.issue_stills_put(edge_clip_id).await?;
+        let resp = self
+            .http
+            .put(&sas.url)
+            .header("x-ms-blob-type", "BlockBlob")
+            .header("x-ms-version", AZURE_API_VERSION)
+            .header("x-ms-blob-content-type", "application/octet-stream")
+            // A stills file is small; a stalled PUT must not hold up the
+            // announcements waiting behind it.
+            .timeout(STILLS_PUT_TIMEOUT)
+            .body(bytes)
+            .send()
+            .await
+            .map_err(|e| BackendError::Unreachable(format!("stills PUT: {}", e.without_url())))?;
+        let status = resp.status();
+        if !status.is_success() {
+            // The body is not quoted: Azure may echo the signed request.
+            return Err(BackendError::Other(format!("stills PUT returned {status}")));
+        }
+        let unsigned = sas.blob_url_unsigned;
+        Ok(unsigned
+            .split_once('?')
+            .map_or(unsigned.as_str(), |(base, _)| base)
+            .to_owned())
     }
 
     /// Single Put Blob upload for clips at or under [`CHUNK_THRESHOLD`].
@@ -967,6 +1016,8 @@ mod tests {
         get_response: Mutex<Option<IssuedSas>>,
         // Force an Auth error from issue_get.
         get_auth_err: Mutex<bool>,
+        // The stills write SAS.
+        stills_response: Mutex<Option<IssuedSas>>,
     }
 
     impl MockIssuer {
@@ -992,6 +1043,19 @@ mod tests {
                 container: "clips".into(),
                 blob_path: format!("org-x/core-y/{edge_clip_id}.mp4"),
             })
+        }
+
+        async fn issue_stills_put(&self, edge_clip_id: &str) -> Result<IssuedSas, BackendError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((edge_clip_id.to_string(), "stills"));
+            Ok(self
+                .stills_response
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("a stills SAS configured"))
         }
 
         async fn issue_get(&self, edge_clip_id: &str) -> Result<IssuedSas, BackendError> {
@@ -1302,6 +1366,91 @@ mod tests {
             }
         }
 
+        fn stills_sas(base: &str) -> IssuedSas {
+            IssuedSas {
+                url: format!("{base}/stills/42.stills?sv=fake&sig=SUPERSECRETSIGNATURE"),
+                blob_url_unsigned: format!("{base}/stills/42.stills"),
+                expires_at: Utc::now() + chrono::Duration::minutes(15),
+                container: "stills".into(),
+                blob_path: "org-x/core-y/42.stills".into(),
+            }
+        }
+
+        #[tokio::test]
+        async fn put_stills_uploads_to_the_stills_sas_and_returns_the_unsigned_url() {
+            let mock = MockServer::start().await;
+            Mock::given(method("PUT"))
+                .and(path("/stills/42.stills"))
+                .and(query_param("sig", "SUPERSECRETSIGNATURE"))
+                .and(header("x-ms-blob-type", "BlockBlob"))
+                .respond_with(ResponseTemplate::new(201))
+                .expect(1)
+                .mount(&mock)
+                .await;
+            let issuer = Arc::new(MockIssuer::new());
+            *issuer.stills_response.lock().unwrap() = Some(stills_sas(&mock.uri()));
+
+            let b = build_backend(issuer.clone());
+            let url = b.put_stills("42", b"stills".to_vec()).await.expect("PUT");
+            assert_eq!(url, format!("{}/stills/42.stills", mock.uri()));
+            assert_eq!(
+                *issuer.calls.lock().unwrap(),
+                vec![("42".to_string(), "stills")]
+            );
+            let body = &mock.received_requests().await.unwrap()[0].body;
+            assert_eq!(body, b"stills");
+        }
+
+        #[tokio::test]
+        async fn a_failed_stills_upload_carries_no_signature() {
+            // Azure refusing the PUT, with the request echoed in its body.
+            let mock = MockServer::start().await;
+            Mock::given(method("PUT"))
+                .respond_with(
+                    ResponseTemplate::new(403).set_body_string("sig=SUPERSECRETSIGNATURE"),
+                )
+                .mount(&mock)
+                .await;
+            // And a closed port, whose connect error would name the URL.
+            for base in [mock.uri(), "http://127.0.0.1:9".to_string()] {
+                let issuer = Arc::new(MockIssuer::new());
+                *issuer.stills_response.lock().unwrap() = Some(stills_sas(&base));
+                let err = build_backend(issuer)
+                    .put_stills("42", b"stills".to_vec())
+                    .await
+                    .expect_err("the PUT fails");
+                let text = format!("{err} {err:?}");
+                assert!(
+                    !text.contains("sig=") && !text.contains("SUPERSECRETSIGNATURE"),
+                    "SAS signature in the error: {text}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn the_gateway_issues_a_stills_sas_in_the_stills_class() {
+            let mock = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/edge/blob-sas"))
+                .and(wiremock::matchers::body_json(serde_json::json!({
+                    "edge_clip_id": "42",
+                    "kind": "put",
+                    "blob": "stills",
+                })))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "url": "https://example.test/stills/42.stills?sv=signed",
+                    "blob_url_unsigned": "https://example.test/stills/42.stills",
+                    "expires_at": "2030-01-01T00:00:00Z",
+                    "container": "stills",
+                    "blob_path": "org-x/core-y/42.stills",
+                })))
+                .mount(&mock)
+                .await;
+            let issuer = GatewaySasIssuer::new(reqwest::Client::new(), mock.uri());
+            let sas = issuer.issue_stills_put("42").await.expect("issue ok");
+            assert_eq!(sas.container, "stills");
+        }
+
         #[tokio::test]
         async fn gateway_issuer_round_trip() {
             let mock = MockServer::start().await;
@@ -1359,6 +1508,13 @@ mod tests {
 
             async fn issue_get(&self, _edge_clip_id: &str) -> Result<IssuedSas, BackendError> {
                 unreachable!("issue_get not exercised in the chunked-upload test")
+            }
+
+            async fn issue_stills_put(
+                &self,
+                _edge_clip_id: &str,
+            ) -> Result<IssuedSas, BackendError> {
+                unreachable!("issue_stills_put not exercised in the chunked-upload test")
             }
         }
 

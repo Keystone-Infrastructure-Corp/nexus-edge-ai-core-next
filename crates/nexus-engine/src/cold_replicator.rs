@@ -160,7 +160,30 @@ pub struct ColdReplicatorConfig {
     /// SPEC-203 — `runtime.clips.motion_clips_retention_days`, reported
     /// to the cloud in `held_clips_state`.
     pub motion_clips_retention_days: u32,
+    /// SPEC-211 — uploads a held clip's preview stills before its
+    /// `clip_held`. Empty until the core enrolls.
+    pub stills: StillsUploaderSlot,
 }
+
+/// SPEC-211 — uploads the preview stills of the held clip `edge_clip_id`
+/// and returns their blob URL without the SAS query. An error never
+/// carries the SAS URL.
+#[async_trait::async_trait]
+pub trait StillsUploader: Send + Sync {
+    async fn upload(&self, edge_clip_id: &str, bytes: Vec<u8>) -> Result<String, String>;
+}
+
+#[async_trait::async_trait]
+impl StillsUploader for nexus_storage_cloud::AzureBlobBackend {
+    async fn upload(&self, edge_clip_id: &str, bytes: Vec<u8>) -> Result<String, String> {
+        self.put_stills(edge_clip_id, bytes)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// SPEC-211 — late-bound [`StillsUploader`], filled at enrollment.
+pub type StillsUploaderSlot = Arc<parking_lot::RwLock<Option<Arc<dyn StillsUploader>>>>;
 
 /// Backoff schedule indexed by attempt number. The Nth consecutive
 /// failure delays the next attempt by `COLD_BACKOFF[min(N, len) - 1]`,
@@ -797,16 +820,23 @@ async fn reannounce(cfg: &ColdReplicatorConfig, store: &Store, now: chrono::Date
             warn!(error = %e, "cold replicator: held_clips_pending_cloud_announce failed");
             Vec::new()
         });
-    for (clip, attempts) in held {
+    for (clip, stills_url, attempts) in held {
+        let edge_clip_id = clip.id.to_string();
+        let stills_url = match stills_url {
+            Some(url) => Some(url),
+            None => upload_stills(cfg, store, &clip, &edge_clip_id).await,
+        };
         let env = build_clip_held_envelope(&ClipHeldProjection {
-            edge_clip_id: clip.id.to_string(),
+            edge_clip_id,
             camera_id: u64::try_from(clip.camera_id).unwrap_or(0),
             started_at: clip.started_at,
             duration_ms: u64::try_from(clip.duration_ms).unwrap_or(0),
             size_bytes: u64::try_from(clip.size_bytes).unwrap_or(0),
             sha256_hex: clip.sha256.clone().unwrap_or_default(),
-            stills_blob_url: None,
-            still_interval_ms: None,
+            still_interval_ms: stills_url
+                .as_ref()
+                .map(|_| nexus_pipeline::stills::STILL_INTERVAL_MS),
+            stills_blob_url: stills_url,
         });
         if let Err(e) = store.stamp_held_clip_announce(clip.id, &env.meta.id).await {
             warn!(clip_id = clip.id, error = %e, "cold replicator: stamp_held_clip_announce failed");
@@ -855,6 +885,64 @@ async fn reannounce(cfg: &ColdReplicatorConfig, store: &Store, now: chrono::Date
             warn!(alert_clip_id = clip.id, error = %e, "cold replicator: record_alert_clip_announce_sent failed");
         }
     }
+}
+
+/// SPEC-211 — a stills file larger than this is never uploaded.
+const STILLS_MAX_UPLOAD_BYTES: u64 = 20 * 1024 * 1024;
+
+/// SPEC-211 — upload the held clip's stills file, if it has a valid one,
+/// under `edge_clip_id` (the id its `clip_held` carries) and store the URL
+/// without its query. `None`, logged, when there is nothing to upload or
+/// the upload failed: the clip is announced without stills.
+///
+/// shortcut: a stills upload that fails before the first ack is not retried after it, retry if operators miss previews
+async fn upload_stills(
+    cfg: &ColdReplicatorConfig,
+    store: &Store,
+    clip: &ClipRow,
+    edge_clip_id: &str,
+) -> Option<String> {
+    let uploader = cfg.stills.read().clone()?;
+    let path = nexus_pipeline::stills::stills_path(&cfg.clips_dir.join(clip.hot_path.as_deref()?));
+    let size = tokio::fs::metadata(&path).await.ok()?.len();
+    if size > STILLS_MAX_UPLOAD_BYTES {
+        warn!(
+            clip_id = clip.id,
+            size, "cold replicator: stills file too large; announced without stills"
+        );
+        return None;
+    }
+    let bytes = match tokio::fs::read(&path).await {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            warn!(clip_id = clip.id, error = %e, "cold replicator: stills file unreadable");
+            return None;
+        }
+    };
+    match nexus_pipeline::stills::read_stills(&bytes) {
+        Ok(stills) if !stills.is_empty() => {}
+        Ok(_) => return None,
+        Err(e) => {
+            warn!(clip_id = clip.id, error = %e, "cold replicator: stills file invalid; announced without stills");
+            return None;
+        }
+    }
+    let url = match uploader.upload(edge_clip_id, bytes).await {
+        Ok(url) => url,
+        Err(e) => {
+            warn!(clip_id = clip.id, error = %e, "cold replicator: stills upload failed; announced without stills");
+            return None;
+        }
+    };
+    // The query is the SAS signature: it never reaches the store or the wire.
+    let url = url
+        .split_once('?')
+        .map_or(url.as_str(), |(base, _)| base)
+        .to_owned();
+    if let Err(e) = store.set_clip_stills_url(clip.id, &url).await {
+        warn!(clip_id = clip.id, error = %e, "cold replicator: set_clip_stills_url failed");
+    }
+    Some(url)
 }
 
 /// SPEC-203 — how often an unchanged `held_clips_state` is re-sent.
@@ -1682,6 +1770,7 @@ mod tests {
             outbox: None,
             max_cold_upload_bytes: 512 * 1024 * 1024,
             motion_clips_retention_days: 30,
+            stills: Default::default(),
         };
         let store_clone = store.clone();
         let bus_clone = bus.clone();
@@ -1745,6 +1834,7 @@ mod tests {
             outbox: None,
             max_cold_upload_bytes: 5,
             motion_clips_retention_days: 30,
+            stills: Default::default(),
         };
         let store_clone = store.clone();
         let bus_clone = bus.clone();
@@ -1817,6 +1907,7 @@ mod tests {
             outbox: None,
             max_cold_upload_bytes: 512 * 1024 * 1024,
             motion_clips_retention_days: 30,
+            stills: Default::default(),
         };
         let store_clone = store.clone();
         let bus_clone = bus.clone();
@@ -1896,6 +1987,7 @@ mod tests {
             outbox: None,
             max_cold_upload_bytes: 512 * 1024 * 1024,
             motion_clips_retention_days: 30,
+            stills: Default::default(),
         };
         let store_clone = store.clone();
         let bus_clone = bus.clone();
@@ -1963,6 +2055,7 @@ mod tests {
             outbox: None,
             max_cold_upload_bytes: 512 * 1024 * 1024,
             motion_clips_retention_days: 30,
+            stills: Default::default(),
         };
         let store_clone = store.clone();
         let bus_clone = bus.clone();
@@ -2041,6 +2134,7 @@ mod tests {
             outbox: None,
             max_cold_upload_bytes: 512 * 1024 * 1024,
             motion_clips_retention_days: 30,
+            stills: Default::default(),
         };
         let store_clone = store.clone();
         let bus_clone = bus.clone();
@@ -2092,6 +2186,7 @@ mod tests {
             outbox: Some(outbox),
             max_cold_upload_bytes: 512 * 1024 * 1024,
             motion_clips_retention_days: 30,
+            stills: Default::default(),
         }
     }
 
@@ -2540,6 +2635,7 @@ mod tests {
             outbox: None,
             max_cold_upload_bytes: 512 * 1024 * 1024,
             motion_clips_retention_days: 30,
+            stills: Default::default(),
         };
         let store_clone = store.clone();
         let bus_clone = bus.clone();
@@ -2617,6 +2713,7 @@ mod tests {
             outbox: None,
             max_cold_upload_bytes: 512 * 1024 * 1024,
             motion_clips_retention_days: 30,
+            stills: Default::default(),
         };
         let store_clone = store.clone();
         let bus_clone = bus.clone();
@@ -2840,6 +2937,7 @@ mod tests {
             outbox: None,
             max_cold_upload_bytes: 512 * 1024 * 1024,
             motion_clips_retention_days: 30,
+            stills: Default::default(),
         };
         let bus: Arc<dyn Bus> = Arc::new(BroadcastBus::new(8));
         let mut healthy = true;
@@ -3822,6 +3920,145 @@ mod tests {
         assert_eq!(states_sent(&tunnel).len(), 2, "re-sent hourly");
     }
 
+    // ── SPEC-211: preview stills with the held announcement ─────────
+
+    /// Records every stills upload; answers with a signed URL, or fails.
+    #[derive(Default)]
+    struct FakeStills {
+        calls: Mutex<Vec<(String, Vec<u8>)>>,
+        fail: bool,
+    }
+
+    #[async_trait]
+    impl StillsUploader for FakeStills {
+        async fn upload(&self, edge_clip_id: &str, bytes: Vec<u8>) -> Result<String, String> {
+            self.calls.lock().push((edge_clip_id.to_string(), bytes));
+            if self.fail {
+                return Err("injected stills failure".into());
+            }
+            Ok(format!(
+                "https://blob.test/stills/{edge_clip_id}.stills?sv=x&sig=SECRET"
+            ))
+        }
+    }
+
+    fn install_stills(cfg: &ColdReplicatorConfig, fail: bool) -> Arc<FakeStills> {
+        let fake = Arc::new(FakeStills {
+            fail,
+            ..Default::default()
+        });
+        *cfg.stills.write() = Some(fake.clone() as Arc<dyn StillsUploader>);
+        fake
+    }
+
+    /// Two stills beside the seeded clip's file; returns the file's bytes.
+    async fn write_stills(cfg: &ColdReplicatorConfig) -> Vec<u8> {
+        let bytes = b"\0\0\0\x02j1\0\0\0\x02j2".to_vec();
+        let path = nexus_pipeline::stills::stills_path(&cfg.clips_dir.join("1/clip_0001.mp4"));
+        tokio::fs::write(path, &bytes).await.unwrap();
+        bytes
+    }
+
+    #[tokio::test]
+    async fn a_held_clip_with_a_stills_file_uploads_it_once_and_announces_the_url() {
+        let (store, clip_id, cfg, tunnel, _dir) = seed_held_clip().await;
+        let fake = install_stills(&cfg, false);
+        let bytes = write_stills(&cfg).await;
+        let now = Utc::now();
+        let url = format!("https://blob.test/stills/{clip_id}.stills");
+
+        reannounce(&cfg, &store, now).await;
+        let sent = held_sent(&tunnel);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1.stills_blob_url.as_deref(), Some(url.as_str()));
+        assert_eq!(sent[0].1.still_interval_ms, Some(10_000));
+        assert_eq!(fake.calls.lock().len(), 1);
+        assert_eq!(fake.calls.lock()[0].1, bytes);
+
+        // Unacked, so re-sent: with the stored URL and no second upload.
+        reannounce(&cfg, &store, now + ChronoDuration::minutes(5)).await;
+        let sent = held_sent(&tunnel);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1].1.stills_blob_url.as_deref(), Some(url.as_str()));
+        assert_eq!(fake.calls.lock().len(), 1, "uploaded once");
+    }
+
+    /// The cloud finds the file by the id the core asked for it under,
+    /// so that id is the one the announcement carries.
+    #[tokio::test]
+    async fn the_stills_upload_uses_the_announced_edge_clip_id() {
+        let (store, _clip_id, cfg, tunnel, _dir) = seed_held_clip().await;
+        let fake = install_stills(&cfg, false);
+        write_stills(&cfg).await;
+        reannounce(&cfg, &store, Utc::now()).await;
+        let sent = held_sent(&tunnel);
+        assert_eq!(fake.calls.lock()[0].0, sent[0].1.edge_clip_id);
+    }
+
+    #[tokio::test]
+    async fn a_failed_stills_upload_still_announces_the_clip_without_a_url() {
+        let (store, _clip_id, cfg, tunnel, _dir) = seed_held_clip().await;
+        let fake = install_stills(&cfg, true);
+        write_stills(&cfg).await;
+        let now = Utc::now();
+        reannounce(&cfg, &store, now).await;
+        let sent = held_sent(&tunnel);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1.stills_blob_url, None);
+        assert_eq!(sent[0].1.still_interval_ms, None);
+        assert_eq!(fake.calls.lock().len(), 1);
+        let due = store
+            .held_clips_pending_cloud_announce(10, now + ChronoDuration::days(1), None)
+            .await
+            .unwrap();
+        assert_eq!(due[0].1, None, "no URL stored for a failed upload");
+    }
+
+    #[tokio::test]
+    async fn a_held_clip_without_a_stills_file_announces_without_a_url() {
+        let (store, _clip_id, cfg, tunnel, _dir) = seed_held_clip().await;
+        let fake = install_stills(&cfg, false);
+        reannounce(&cfg, &store, Utc::now()).await;
+        let sent = held_sent(&tunnel);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1.stills_blob_url, None);
+        assert_eq!(sent[0].1.still_interval_ms, None);
+        assert!(fake.calls.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stills_are_not_uploaded_for_a_selected_clip() {
+        let (store, clip_id, cfg, tunnel, _dir) = seed_held_clip().await;
+        // Expedited, so the selection uploads it in full.
+        assert!(store.bump_clip_priority(clip_id, 1).await.unwrap());
+        let fake = install_stills(&cfg, false);
+        write_stills(&cfg).await;
+        reannounce(&cfg, &store, Utc::now()).await;
+        assert!(held_sent(&tunnel).is_empty());
+        assert!(fake.calls.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stills_file_over_20_mb_is_not_uploaded() {
+        let (store, _clip_id, cfg, tunnel, _dir) = seed_held_clip().await;
+        let fake = install_stills(&cfg, false);
+        let path = nexus_pipeline::stills::stills_path(&cfg.clips_dir.join("1/clip_0001.mp4"));
+        // One well-formed record that makes the file a byte over 20 MB.
+        let size: u32 = 20 * 1024 * 1024 + 1;
+        std::fs::write(&path, (size - 4).to_be_bytes()).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(u64::from(size))
+            .unwrap();
+        reannounce(&cfg, &store, Utc::now()).await;
+        let sent = held_sent(&tunnel);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1.stills_blob_url, None);
+        assert!(fake.calls.lock().is_empty());
+    }
+
     #[tokio::test]
     async fn nothing_is_sent_while_the_tunnel_is_down() {
         let (store, clip_id, cfg, tunnel, _dir) = seed_held_clip().await;
@@ -3837,7 +4074,7 @@ mod tests {
                 .await
                 .unwrap()
                 .iter()
-                .map(|(c, attempts)| (c.id, *attempts))
+                .map(|(c, _, attempts)| (c.id, *attempts))
                 .collect::<Vec<_>>(),
             vec![(clip_id, 0)],
             "no attempt burned"

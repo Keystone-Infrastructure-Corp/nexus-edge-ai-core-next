@@ -684,7 +684,7 @@ async fn held_due(store: &Store, now: DateTime<Utc>) -> Vec<(i64, i64)> {
         .await
         .unwrap()
         .into_iter()
-        .map(|(c, attempts)| (c.id, attempts))
+        .map(|(c, _, attempts)| (c.id, attempts))
         .collect()
 }
 
@@ -929,7 +929,7 @@ async fn held_state_and_announce_ignore_clips_before_the_enrollment_floor() {
         .await
         .unwrap()
         .into_iter()
-        .map(|(clip, _)| clip.id)
+        .map(|(clip, _, _)| clip.id)
         .collect();
     assert_eq!(due, vec![after]);
 }

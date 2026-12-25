@@ -1503,18 +1503,19 @@ impl Store {
     }
 
     /// SPEC-203 — held clips whose `clip_held` the cloud has not acked and
-    /// whose backoff has elapsed at `now`, each with its sends so far. A
-    /// clip stamped under another enrollment's core id is never returned.
+    /// whose backoff has elapsed at `now`, each with its stills URL
+    /// (SPEC-211) and its sends so far. A clip stamped under another
+    /// enrollment's core id is never returned.
     /// Ordered like [`Self::clips_pending_cloud_announce`].
     pub async fn held_clips_pending_cloud_announce(
         &self,
         limit: i64,
         now: DateTime<Utc>,
         floor: Option<DateTime<Utc>>,
-    ) -> Result<Vec<(ClipRow, i64)>, StoreError> {
+    ) -> Result<Vec<(ClipRow, Option<String>, i64)>, StoreError> {
         let select = CLIP_SELECT_COLUMNS_BASE.replacen(
             "FROM motion_clips",
-            ", cloud_announce_attempts FROM motion_clips",
+            ", cloud_stills_url, cloud_announce_attempts FROM motion_clips",
             1,
         );
         let rows = sqlx::query(&format!(
@@ -1535,10 +1536,24 @@ impl Store {
         .await?;
         rows.into_iter()
             .map(|row| {
+                let stills = row.get::<Option<String>, _>("cloud_stills_url");
                 let attempts = row.get::<i64, _>("cloud_announce_attempts");
-                clip_row_from_row(row).map(|clip| (clip, attempts))
+                clip_row_from_row(row).map(|clip| (clip, stills, attempts))
             })
             .collect()
+    }
+
+    /// SPEC-211 — the unsigned blob URL of a held clip's uploaded stills.
+    pub async fn set_clip_stills_url(&self, clip_id: ClipId, url: &str) -> Result<(), StoreError> {
+        let res = sqlx::query("UPDATE motion_clips SET cloud_stills_url = ? WHERE id = ?")
+            .bind(url)
+            .bind(clip_id)
+            .execute(&self.pool)
+            .await?;
+        if res.rows_affected() == 0 {
+            return Err(StoreError::NotFound(format!("motion_clip id={clip_id}")));
+        }
+        Ok(())
     }
 
     /// SPEC-203 — record the `meta.id` of the `clip_held` about to announce
