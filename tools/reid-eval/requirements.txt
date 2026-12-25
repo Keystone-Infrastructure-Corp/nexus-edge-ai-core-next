@@ -1,0 +1,6 @@
+numpy
+opencv-python-headless
+onnxruntime
+# export only: needed by export_osnet.py, not by reid_eval.py
+torch
+onnx

@@ -1,0 +1,6 @@
+# Allowlist: recordings, crops and embeddings of people must never be committed, so nothing else is.
+*
+!.gitignore
+!*.py
+!README.md
+!requirements.txt
