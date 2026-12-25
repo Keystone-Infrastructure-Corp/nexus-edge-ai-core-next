@@ -132,7 +132,7 @@
     {
       "id": "yolo26s",
       "task": "detect",
-      "_comment": "SPEC-227 - YOLO26-small, the larger closed-vocabulary detector, on the same native 16:9 ladder as yolo26n. Selected per detector config with `size: \"s\"` (default `n`); ONNX Runtime only, no Hailo or NPU build. License per upstream ultralytics (AGPL-3.0, COCO-pretrained). Regenerate with `python tools/models/gen_yolo26n.py --size s --all-static`; output is the same pre-TopK cut as yolo26n.",
+      "_comment": "SPEC-227 - YOLO26-small, the larger closed-vocabulary detector, on the same native 16:9 ladder as yolo26n. Selected per detector config with `size: \"s\"` (default `n`); ONNX Runtime only, no Hailo or NPU build. License per upstream ultralytics (AGPL-3.0, COCO-pretrained). Regenerate with `python tools/models/gen_yolo26n.py --size s --all-static`; output is the same pre-TopK cut as yolo26n. Not yet in a pack release: the next pack cut bumps pack_version and uploads these three files.",
       "license": "AGPL-3.0",
       "weights_dataset_license": "COCO:CC-BY-4.0",
       "input": {

@@ -140,7 +140,7 @@ impl InferenceRouter {
         // SPEC-227 — a small default this core cannot run boots on nano.
         let mut host = default_cfg.clone();
         if let Err(why) = refuse_unrunnable_size(&host) {
-            error!("router: inference.model {why}; running the nano detector instead");
+            error!("router: inference.model {why}; ignoring size `s`, running size `n`");
             to_nano(&mut host.model);
         }
         let default_cfg = &host;
@@ -230,7 +230,7 @@ impl InferenceRouter {
             let Some(override_cfg) = cam.detector.model_override.as_ref() else {
                 continue;
             };
-            let key = LayerKey::from_model(override_cfg);
+            let mut key = LayerKey::from_model(override_cfg);
             if key == default_key || layers.contains_key(&key) {
                 continue;
             }
@@ -244,15 +244,19 @@ impl InferenceRouter {
                 })
                 .map(|c| c.id)
                 .collect();
-            let derived = with_floor(derive_inference_cfg(default_cfg, override_cfg), &key);
+            let mut derived = with_floor(derive_inference_cfg(default_cfg, override_cfg), &key);
             if let Err(why) = refuse_unrunnable_size(&derived) {
                 warn!(
                     key = %key.display(),
                     camera_ids = ?camera_ids,
-                    "router: per-camera model_override {why}; these cameras will fall back \
-                     to the default identity"
+                    "router: per-camera model_override {why}; ignoring size `s`, these \
+                     cameras run size `n` at the same shape"
                 );
-                continue;
+                to_nano(&mut derived.model);
+                key = LayerKey::from_model(&derived.model);
+                if layers.contains_key(&key) {
+                    continue;
+                }
             }
             match build_with_context(&derived, &ctx) {
                 Ok(layer) => {
@@ -377,13 +381,26 @@ impl InferenceRouter {
 
     /// The layer a camera's main detector really runs on: its override's
     /// when that was built, the default otherwise.
+    /// SPEC-227: a small override this core could not run, runs nano.
     fn main_key(&self, cam: &CameraConfig) -> LayerKey {
-        cam.detector
+        let Some(key) = cam
+            .detector
             .model_override
             .as_ref()
             .map(LayerKey::from_model)
-            .filter(|k| self.layers.contains_key(k))
-            .unwrap_or_else(|| self.default_key.clone())
+        else {
+            return self.default_key.clone();
+        };
+        [
+            key.clone(),
+            LayerKey {
+                size: DetectorSize::N,
+                ..key
+            },
+        ]
+        .into_iter()
+        .find(|k| self.layers.contains_key(k))
+        .unwrap_or_else(|| self.default_key.clone())
     }
 
     /// The `(kind, input width, input height)` of the layer
@@ -1380,19 +1397,24 @@ mod tests {
         assert_eq!(router.layer_keys(), ["yolo@512x288", "yolo:s@512x288"]);
     }
 
-    /// A saved small override whose file is gone by boot keeps the camera on
-    /// the default model, and a small default falls back to nano, rather than
-    /// building a detector that reports nothing.
+    /// A saved small override whose file is gone by boot runs nano at its own
+    /// shape, and a small default falls back to nano, rather than building a
+    /// detector that reports nothing.
     // A `yolo` layer opens a real ONNX Runtime session under `ort`; without it, a mock.
     #[cfg(not(feature = "ort"))]
     #[test]
     fn small_without_its_file_at_boot_runs_the_nano_model() {
         let pack = tempfile::tempdir().unwrap();
         let mut host = yolo_host(pack.path(), "cpu");
-        let cams = [with_override(1, small(512, 288))];
+        let cams = [
+            with_override(1, small(512, 288)),
+            with_override(2, small(1024, 576)),
+        ];
         let router = InferenceRouter::build(&host, &cams).unwrap();
-        assert_eq!(router.layer_keys(), ["yolo@512x288"]);
+        assert_eq!(router.layer_keys(), ["yolo@512x288", "yolo@1024x576"]);
         assert_eq!(router.main_model(&cams[0]), ("yolo".into(), 512, 288));
+        // Nano at the override's own shape, not the default's.
+        assert_eq!(router.main_model(&cams[1]), ("yolo".into(), 1024, 576));
 
         host.model.size = nexus_config::DetectorSize::S;
         let router = InferenceRouter::build(&host, &[]).unwrap();

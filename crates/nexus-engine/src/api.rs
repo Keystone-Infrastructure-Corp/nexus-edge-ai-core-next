@@ -1775,7 +1775,6 @@ async fn upsert_camera(
     cam.id = id;
     validate_analysis_url(&cam.ingest)?;
     cam.validate_finite()
-        .and_then(|()| refuse_unrunnable_size(&s, &cam))
         .map_err(|why| ApiError(StatusCode::BAD_REQUEST, why))?;
     // SPEC-088 — no other save commits, and no read requests, between this
     // commit and the request below, so the registry sees saves in order.
@@ -1823,6 +1822,15 @@ async fn upsert_camera(
         return Err(recording_policy_conflict());
     }
     let before = cameras.into_iter().find(|c| c.id == id);
+    // SPEC-227 — only a changed override is checked: one saved earlier whose
+    // file an update has since removed must not block an unrelated edit.
+    if before
+        .as_ref()
+        .and_then(|b| b.detector.model_override.as_ref())
+        != cam.detector.model_override.as_ref()
+    {
+        refuse_unrunnable_size(&s, &cam).map_err(|why| ApiError(StatusCode::BAD_REQUEST, why))?;
+    }
     compare_and_set_recording_policy(before.as_ref(), &mut cam, expected.as_deref())?;
     commit_camera_write(
         &s,
@@ -14466,6 +14474,26 @@ mod tests {
             .detector
             .model_override
             .is_none());
+    }
+
+    /// SPEC-227 — a small override saved while its file was there, and
+    /// lost since (an update restages the pack), does not block an
+    /// unrelated edit that resends it unchanged.
+    #[tokio::test]
+    async fn a_camera_save_keeping_its_saved_size_is_not_refused() {
+        let (app, store, _dir) = build_test_router(None).await;
+        store_default_camera(&store, true).await;
+        let mut saved = store.list_cameras().await.unwrap()[0].clone();
+        saved.detector.model_override = Some(nexus_config::ModelConfig {
+            size: nexus_config::DetectorSize::S,
+            ..Default::default()
+        });
+        store.upsert_camera(&saved).await.unwrap();
+        let mut edit = saved.clone();
+        edit.name = "renamed".into();
+        let (status, body) = put_camera_expecting(app, edit, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(store.list_cameras().await.unwrap()[0].name, "renamed");
     }
 
     /// `delivery_settings` upserts the singleton row.

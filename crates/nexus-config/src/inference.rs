@@ -123,7 +123,7 @@ pub enum PoolWorkerKind {
     Process,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelConfig {
     /// `"yolo"` (closed-vocab YOLOv26-nano, default) | `"open_vocab"` /

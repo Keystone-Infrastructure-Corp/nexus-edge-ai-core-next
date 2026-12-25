@@ -58,6 +58,9 @@ Both scripts:
 
 ## Detector size: nano and small (SPEC-227)
 
+The export script's helper tests are a manual check (no CI job runs them):
+`python3 -m unittest tools/models/test_gen_yolo26n.py`.
+
 `size = "s"` in a detector config loads `yolo26s_<W>x<H>.onnx` instead of
 `yolo26n_<W>x<H>.onnx`. A core refuses the config, naming the file, when its
 pack lacks the small file for the shape, and refuses it on the Hailo and NPU
