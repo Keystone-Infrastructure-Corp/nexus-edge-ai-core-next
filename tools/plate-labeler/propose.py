@@ -15,6 +15,7 @@ import plates
 
 ACCEPT = 0.9  # SPEC-251: an answer at or above this confidence becomes a training label with no person
 SAVE_EVERY = 50
+COMPLETE = ("end_turn", "stop_sequence")  # the other stop reasons mean refused, cut off or paused
 COLUMNS = ["proposal", "state", "proposal_confidence", "unreadable", "plate", "source"]
 PROMPT = ("This image is a crop of one vehicle licence plate. Read its characters exactly as printed. "
           "Give the issuing state as a two-letter code only if it is legible on the plate, otherwise leave it "
@@ -45,12 +46,23 @@ def propose(jpeg_bytes, model, client):
         ]}],
         output_config={"format": {"type": "json_schema", "schema": SCHEMA}},
     )
-    answer = json.loads(next(b.text for b in response.content if b.type == "text"))
-    plate = plates.normalize(answer["plate"])
-    state = plates.normalize(answer["state"])
-    unreadable = bool(answer["unreadable"]) or not plate
+    try:
+        if response.stop_reason not in COMPLETE:  # refused, cut off, or not an answer at all
+            raise ValueError(response.stop_reason)
+        answer = json.loads(next(b.text for b in response.content if b.type == "text"))
+        plate, state = answer["plate"], answer["state"]
+        confidence, unreadable = answer["confidence"], answer["unreadable"]
+        if not (isinstance(plate, str) and isinstance(state, str) and isinstance(unreadable, bool)
+                and isinstance(confidence, (int, float)) and not isinstance(confidence, bool)):
+            raise TypeError("field type")
+    except (ValueError, TypeError, KeyError, StopIteration):
+        # One undecodable reply must not stop the run: store it as unreadable (confidence 0.0, nothing else).
+        return {"plate": "", "state": "", "confidence": 0.0, "unreadable": True}
+    plate = plates.normalize(plate)
+    state = plates.normalize(state)
+    unreadable = unreadable or not plate
     return {"plate": "" if unreadable else plate, "state": state if len(state) == 2 else "",
-            "confidence": min(1.0, max(0.0, float(answer["confidence"]))), "unreadable": unreadable}
+            "confidence": min(1.0, max(0.0, float(confidence))), "unreadable": unreadable}
 
 
 def fill(data, model, client):
@@ -70,6 +82,8 @@ def fill(data, model, client):
                 print(f"crop {r['crop_id']}: {crop} is missing, skipped", file=sys.stderr)
                 continue
             a = propose(crop.read_bytes(), model, client)
+            if a["unreadable"] and a["confidence"] == 0.0:  # also an answer of "cannot read" at zero confidence
+                print(f"crop {r['crop_id']}: no usable answer, stored as unreadable", file=sys.stderr)
             ok = not a["unreadable"] and a["confidence"] >= ACCEPT
             r.update(proposal=a["plate"], state=a["state"], proposal_confidence=f"{a['confidence']:.3f}",
                      unreadable="1" if a["unreadable"] else "0",

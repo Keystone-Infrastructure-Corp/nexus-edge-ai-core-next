@@ -36,6 +36,8 @@ class FakeClient:
         answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
         if isinstance(answer, Exception):
             raise answer
+        if isinstance(answer, SimpleNamespace):  # a raw reply, for the shapes a model can return
+            return answer
         text = json.dumps(answer)
         return SimpleNamespace(content=[SimpleNamespace(type="text", text=text)], stop_reason="end_turn")
 
@@ -147,6 +149,32 @@ class ProposeTest(unittest.TestCase):
         self.assertEqual(len(again.calls), 2)
         got = data.rows()
         self.assertEqual([got[c]["plate"] for c in ("c1", "c2", "c3")], ["AAA1111", "BBB2222", "BBB2222"])
+
+    def test_unparseable_reply_is_stored_unreadable_and_run_continues(self):
+        def reply(content, stop="end_turn"):
+            return SimpleNamespace(content=content, stop_reason=stop)
+
+        def text(t):
+            return [SimpleNamespace(type="text", text=t)]
+
+        bad = {
+            "no text block": reply([SimpleNamespace(type="thinking", thinking="hm")]),
+            "not json": reply(text("I cannot read this")),
+            "refused": reply(text(json.dumps(answer())), stop="refusal"),
+            "cut off": reply(text('{"plate": "ABC1'), stop="max_tokens"),
+            "missing field": reply(text(json.dumps({"plate": "ABC1234", "state": "", "confidence": 0.99}))),
+            "wrong type": reply(text(json.dumps(answer(confidence="high")))),
+        }
+        for name, bad_reply in bad.items():
+            with self.subTest(name):
+                data = self.folder([crop_row("bad"), crop_row("next")])
+                out = data.fill(FakeClient(bad_reply, answer(plate="NEW1234")))
+                got = data.rows()
+                self.assertEqual((got["bad"]["unreadable"], got["bad"]["plate"], got["bad"]["source"],
+                                  got["bad"]["proposal"], got["bad"]["proposal_confidence"]),
+                                 ("1", "", "", "", "0.000"))
+                self.assertEqual(got["next"]["plate"], "NEW1234")
+                self.assertIn("bad", out)
 
     def test_saves_every_fifty_answers_and_at_the_end(self):
         data = self.folder([crop_row(f"c{i}") for i in range(120)])
