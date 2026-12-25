@@ -154,6 +154,7 @@ async fn camera_with(selection: UploadSelection, stills_unwritable: bool) -> Cam
         tracker,
         tracker_cfg.annotator.clone(),
         tracker_cfg.static_object.clone(),
+        tracker_cfg.unmoved_object.clone(),
         clips_cfg,
         dir.path().join("state"),
         evaluator,

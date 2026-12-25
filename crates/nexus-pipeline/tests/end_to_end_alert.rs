@@ -147,6 +147,7 @@ async fn cel_rule_emits_alert_for_virtual_person() {
         tracker,
         tracker_cfg.annotator.clone(),
         tracker_cfg.static_object.clone(),
+        tracker_cfg.unmoved_object.clone(),
         ClipsConfig::default(),
         std::env::temp_dir(),
         evaluator,

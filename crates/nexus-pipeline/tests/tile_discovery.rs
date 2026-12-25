@@ -193,6 +193,7 @@ async fn start_with(
         tracker,
         tracker_cfg.annotator.clone(),
         tracker_cfg.static_object.clone(),
+        tracker_cfg.unmoved_object.clone(),
         ClipsConfig::default(),
         std::env::temp_dir(),
         evaluator,

@@ -416,6 +416,7 @@ async fn run(s: Scenario) -> Outcome {
         Arc::from(build_tracker(&tracker_cfg)),
         tracker_cfg.annotator.clone(),
         tracker_cfg.static_object.clone(),
+        tracker_cfg.unmoved_object.clone(),
         s.clips,
         dir.path().to_path_buf(),
         Arc::new(RuleEvaluator::new(&RulesConfig::default(), &s.rules).expect("compile rules")),

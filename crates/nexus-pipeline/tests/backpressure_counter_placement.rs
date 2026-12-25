@@ -135,6 +135,7 @@ async fn a_slow_analysis_loop_is_counted_as_backpressure_not_reported_healthy() 
         tracker,
         tracker_cfg.annotator.clone(),
         tracker_cfg.static_object.clone(),
+        tracker_cfg.unmoved_object.clone(),
         ClipsConfig::default(),
         std::env::temp_dir(),
         evaluator,

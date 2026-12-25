@@ -243,6 +243,7 @@ async fn the_supervisor_ages_a_track_in_capture_time_when_inference_slows() {
         tracker,
         tracker_cfg.annotator.clone(),
         tracker_cfg.static_object.clone(),
+        tracker_cfg.unmoved_object.clone(),
         ClipsConfig::default(),
         std::env::temp_dir(),
         evaluator,

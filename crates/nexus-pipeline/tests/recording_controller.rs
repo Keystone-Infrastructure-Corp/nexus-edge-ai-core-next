@@ -354,6 +354,7 @@ async fn rig(setup: Setup) -> Rig {
         Arc::from(build_tracker(&tracker_cfg)),
         tracker_cfg.annotator.clone(),
         tracker_cfg.static_object.clone(),
+        tracker_cfg.unmoved_object.clone(),
         setup.clips,
         dir.path().to_path_buf(),
         Arc::new(RuleEvaluator::new(&rules, &[car_rule()]).unwrap()),
