@@ -755,6 +755,8 @@ async fn talk_down_and_speaker_routes_take_only_their_signed_permission() {
             Some(&volume),
             true,
         ),
+        // SPEC-223: the console reads rules and their unresolved zones.
+        ("GET", "/admin/rules", "settings.read", None, true),
         // The core's audio library is read by settings readers and talkers.
         ("GET", "/admin/talkdown/audio", "settings.read", None, true),
         ("GET", "/admin/talkdown/audio", "live.talkdown", None, true),

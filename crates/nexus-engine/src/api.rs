@@ -8,7 +8,7 @@
 //! * `DELETE /api/v1/cameras/:id`
 //! * `GET  /api/v1/cameras/:id/frames/latest`        — JPEG snapshot
 //! * `GET  /api/v1/cameras/:id/frames/latest.json`   — metadata for that snapshot
-//! * `GET  /api/v1/rules`
+//! * `GET  /api/v1/rules`                            — with `unresolved_zones` (SPEC-223)
 //! * `PUT  /api/v1/rules/:id`
 //! * `DELETE /api/v1/rules/:id`
 //! * `POST /api/v1/rules/validate`                  — compile-only CEL check
@@ -346,6 +346,9 @@ pub fn router(state: ApiState) -> Router {
         // proxies `/admin/*` paths) can render the Storage tab in
         // a single round-trip. Read-only.
         .route("/v1/admin/storage", get(get_storage))
+        // The public rules read, mirrored where the console reaches it, for
+        // each rule's unresolved zones (SPEC-223). Read-only.
+        .route("/v1/admin/rules", get(list_rules))
         .route("/v1/admin/storage/cold", put(put_storage_cold))
         .route(
             "/v1/admin/storage/backends/{handle}",
@@ -2175,8 +2178,26 @@ async fn delete_camera(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn list_rules(State(s): State<ApiState>) -> Result<Json<Vec<RuleConfig>>, ApiError> {
-    Ok(Json(s.store.list_rules().await?))
+/// A rule as `GET /v1/rules` and `GET /v1/admin/rules` list it: the rule and
+/// the zone ids it names that a camera in its scope does not have (SPEC-223).
+#[derive(serde::Serialize)]
+struct RuleWithZoneReport {
+    #[serde(flatten)]
+    rule: RuleConfig,
+    unresolved_zones: Vec<nexus_rules::UnresolvedZone>,
+}
+
+async fn list_rules(State(s): State<ApiState>) -> Result<Json<Vec<RuleWithZoneReport>>, ApiError> {
+    let (cameras, _) = s.store.list_readable_cameras().await?;
+    let rules = s.store.list_rules().await?.into_iter();
+    Ok(Json(
+        rules
+            .map(|rule| RuleWithZoneReport {
+                unresolved_zones: nexus_rules::unresolved_zones(&rule, &cameras),
+                rule,
+            })
+            .collect(),
+    ))
 }
 
 async fn upsert_rule(
@@ -14687,6 +14708,73 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let managed = v["managed"].as_array().expect("array");
         assert!(managed.iter().any(|m| m["category"] == "delivery_settings"));
+    }
+
+    /// SPEC-223: both rules reads, the console's `/admin/rules` among them,
+    /// list each rule's `unresolved_zones`; a saved zone clears its entry.
+    #[tokio::test]
+    async fn the_rules_read_reports_zones_a_camera_does_not_have() {
+        const SECRET: &[u8] = b"rules-zone-report-secret";
+        let (app, store, _dir) = build_test_router(Some(SECRET)).await;
+        let mut cam = fleet_test_camera(1, "front");
+        store.upsert_camera(&cam).await.unwrap();
+        for rule in [
+            serde_json::json!({ "id": "r1", "name": "gated", "when": "true",
+                "severity": "low", "zones": ["dock"] }),
+            serde_json::json!({ "id": "r2", "name": "open", "when": "true", "severity": "low" }),
+        ] {
+            let rule: nexus_config::RuleConfig = serde_json::from_value(rule).unwrap();
+            store.upsert_rule(&rule).await.unwrap();
+        }
+        let read = |uri: &'static str| {
+            let app = app.clone();
+            async move {
+                let mut req = Request::builder()
+                    .method(Method::GET)
+                    .uri(uri)
+                    .header(
+                        "authorization",
+                        format!("Bearer {}", sign_admin_jwt(SECRET)),
+                    )
+                    .body(Body::empty())
+                    .unwrap();
+                req.extensions_mut().insert(ConnectInfo(loopback_peer()));
+                let res = app.oneshot(req).await.unwrap();
+                assert_eq!(res.status(), StatusCode::OK, "{uri}");
+                let bytes = to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+                let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                v.as_array()
+                    .expect("array")
+                    .iter()
+                    .map(|r| (r["id"].clone(), r["unresolved_zones"].clone()))
+                    .collect::<Vec<_>>()
+            }
+        };
+        for uri in ["/api/v1/rules", "/api/v1/admin/rules"] {
+            assert_eq!(
+                read(uri).await,
+                [
+                    (
+                        "r1".into(),
+                        serde_json::json!([{ "camera_id": 1, "zone_id": "dock" }])
+                    ),
+                    ("r2".into(), serde_json::json!([])),
+                ],
+                "{uri}"
+            );
+        }
+        cam.zones = vec![nexus_config::ZoneConfig {
+            id: "dock".into(),
+            name: "dock".into(),
+            polygon: vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)],
+            kind: nexus_config::ZoneKind::Inclusion,
+            min_bbox_area_px_override: None,
+        }];
+        store.upsert_camera(&cam).await.unwrap();
+        assert_eq!(
+            read("/api/v1/admin/rules").await[0].1,
+            serde_json::json!([])
+        );
     }
 
     /// REPLACE semantics for `visual_prompts`: a prompt currently

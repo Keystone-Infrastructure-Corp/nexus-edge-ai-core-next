@@ -278,7 +278,7 @@ fn rpc_permissions(envelope: EnvelopeContext<'_>) -> &'static [&'static str] {
         (
             "GET",
             ["admin", "storage" | "delivery" | "sinks" | "remote_access" | "users" | "audit"
-            | "visual-prompts" | "cameras"],
+            | "visual-prompts" | "cameras" | "rules"],
         )
         | ("GET", ["admin", "cameras", "stats"])
         | ("GET", ["admin", "sinks", "health"])
