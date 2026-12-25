@@ -17,6 +17,10 @@
 //! * **Periodic re-emit** every `emit_interval` of capture time after
 //!   the first emit, while the track is still seen. `is_first = false`
 //!   on every subsequent emit.
+//! * **Overlap hold** (SPEC-232): a due track whose box overlaps another
+//!   same-class object seen on this frame by more than `max_overlap_iou`
+//!   waits for a clear frame, or one `emit_interval` at most; the cadence
+//!   stays on the grid of the original due time.
 //! * **Track GC**: once a track is absent for `track_gc_after` of
 //!   capture time (default = `2 * emit_interval`), its entry is dropped;
 //!   if the same `track_id` appears later, it gets a brand-new
@@ -171,6 +175,10 @@ pub struct SightingScheduler {
     /// [`Self::with_rng_seed`] (deterministic tests).
     rng: SmallRng,
     jitter_first_emit: bool,
+    /// SPEC-232 — a due track whose box overlaps another tracked object by
+    /// more than this IoU waits for a clear frame (see
+    /// [`Self::with_max_overlap_iou`]). `0.0` disables the check.
+    max_overlap_iou: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -184,6 +192,9 @@ struct TrackState {
     last_emit_at: Option<Instant>,
     /// `last_seen_at` is updated every frame the track is present.
     last_seen_at: Instant,
+    /// SPEC-232 — `captured_mono` of the first frame the track was due but
+    /// held back for overlap; cleared on emit.
+    due_since: Option<Instant>,
 }
 
 impl SightingScheduler {
@@ -241,6 +252,7 @@ impl SightingScheduler {
             persist,
             rng: SmallRng::seed_from_u64(0),
             jitter_first_emit: false,
+            max_overlap_iou: 0.0,
         }
     }
 
@@ -279,6 +291,18 @@ impl SightingScheduler {
         self
     }
 
+    /// SPEC-232 — hold back an emit while the track's box overlaps another
+    /// tracked object of the same class seen on this frame by more than
+    /// `limit` IoU, since such a
+    /// crop mixes two people into one embedding. The track stays due and emits
+    /// on the first clear frame, or after one regular `emit_interval` since it
+    /// became due. `0.0` (the default) disables the check.
+    #[must_use]
+    pub fn with_max_overlap_iou(mut self, limit: f32) -> Self {
+        self.max_overlap_iou = limit;
+        self
+    }
+
     /// Drive the scheduler with one frame's worth of tracked objects.
     /// Synchronously emits zero or more [`SightingSnapshot`]s via
     /// `hook.submit()` and returns the count of snapshots emitted
@@ -308,7 +332,7 @@ impl SightingScheduler {
         };
         // Update / insert per current frame.
         let mut emitted = 0usize;
-        for obj in tracked {
+        for obj in tracked.clone() {
             let due = {
                 let seed = self.seed.remove(&obj.track_id);
                 let entry = self.tracks.entry(obj.track_id).or_insert_with(|| {
@@ -318,6 +342,7 @@ impl SightingScheduler {
                             started_ts: s.started_ts,
                             last_emit_at: None,
                             last_seen_at: now_mono,
+                            due_since: None,
                         }
                     } else {
                         TrackState {
@@ -325,25 +350,72 @@ impl SightingScheduler {
                             started_ts: now,
                             last_emit_at: None,
                             last_seen_at: now_mono,
+                            due_since: None,
                         }
                     }
                 });
                 entry.last_seen_at = now_mono;
                 let stable = obj.age_frames >= self.min_track_age_frames;
-                match entry.last_emit_at {
+                let plan = match entry.last_emit_at {
                     None if stable => Some(EmitPlan {
                         entity_local_id: entry.entity_local_id.clone(),
                         started_ts: entry.started_ts,
                         is_first: true,
+                        stamp_base: now_mono,
                     }),
                     Some(prev) if now_mono.saturating_duration_since(prev) >= periodic_interval => {
                         Some(EmitPlan {
                             entity_local_id: entry.entity_local_id.clone(),
                             started_ts: entry.started_ts,
                             is_first: false,
+                            stamp_base: now_mono,
                         })
                     }
                     _ => None,
+                };
+                // SPEC-232 — a due track overlapped by another same-class
+                // object matched on this frame waits for a clear frame, but
+                // never past one regular interval. A track that is not due
+                // drops its hold clock so a stale value cannot shorten a
+                // later hold.
+                match plan {
+                    None => {
+                        entry.due_since = None;
+                        None
+                    }
+                    Some(mut plan) if self.max_overlap_iou > 0.0 => {
+                        let due_at = entry
+                            .last_emit_at
+                            .map_or(now_mono, |prev| prev + periodic_interval);
+                        // A due time a whole interval old (the track was
+                        // away, or the crowded cadence just ended) starts
+                        // the hold now instead of skipping it.
+                        let fresh = now_mono.saturating_duration_since(due_at) < self.emit_interval;
+                        let since =
+                            entry
+                                .due_since
+                                .unwrap_or(if fresh { due_at } else { now_mono });
+                        let overlapped = tracked.clone().any(|o| {
+                            o.track_id != obj.track_id
+                                && o.label == obj.label
+                                && o.detection_bbox.is_some()
+                                && obj.bbox.iou(&o.bbox) > self.max_overlap_iou
+                        });
+                        if overlapped
+                            && now_mono.saturating_duration_since(since) < self.emit_interval
+                        {
+                            entry.due_since = Some(since);
+                            None
+                        } else {
+                            // Stamp from the instant it became due when it
+                            // was held, so the cadence stays on its grid.
+                            if let Some(held_since) = entry.due_since.take() {
+                                plan.stamp_base = held_since;
+                            }
+                            Some(plan)
+                        }
+                    }
+                    plan => plan,
                 }
             };
             if let Some(plan) = due {
@@ -363,8 +435,8 @@ impl SightingScheduler {
                 // M_PERF_CROWD B3 — back-date the first-emit stamp
                 // by a random offset in [0, emit_interval) so this
                 // track's next periodic re-emit phase-shifts away
-                // from its siblings'. Periodic re-emits use `now`
-                // unchanged so the jitter doesn't compound. Jitter
+                // from its siblings'. Periodic re-emits use the due
+                // instant unchanged so the jitter doesn't compound. Jitter
                 // is opt-in via `with_first_emit_jitter` / seed.
                 let stamp = if plan.is_first && self.jitter_first_emit {
                     let interval_ms = self.emit_interval.as_millis().min(i64::MAX as u128) as i64;
@@ -372,14 +444,14 @@ impl SightingScheduler {
                         let jitter_ms = self.rng.gen_range(0..interval_ms);
                         // An Instant cannot always be moved back that far
                         // (near the platform clock's origin).
-                        now_mono
+                        plan.stamp_base
                             .checked_sub(Duration::from_millis(jitter_ms as u64))
-                            .unwrap_or(now_mono)
+                            .unwrap_or(plan.stamp_base)
                     } else {
-                        now_mono
+                        plan.stamp_base
                     }
                 } else {
-                    now_mono
+                    plan.stamp_base
                 };
                 // Re-borrow to stamp last_emit_at now that submit returned.
                 if let Some(entry) = self.tracks.get_mut(&obj.track_id) {
@@ -426,6 +498,8 @@ struct EmitPlan {
     entity_local_id: String,
     started_ts: DateTime<Utc>,
     is_first: bool,
+    /// Instant the track became due; the next cadence stamp starts here.
+    stamp_base: Instant,
 }
 
 fn new_local_id() -> String {
@@ -482,6 +556,27 @@ mod tests {
             ..Frame::clone(base)
         });
         sched.tick(&frame, objects, t, hook)
+    }
+
+    fn tracked_box(id: TrackId, bbox: BBox) -> TrackedObject {
+        TrackedObject {
+            bbox,
+            detection_bbox: Some(bbox),
+            ..tracked(id, 10)
+        }
+    }
+
+    fn bx(x1: f32) -> BBox {
+        BBox {
+            x1,
+            y1: 0.0,
+            x2: x1 + 100.0,
+            y2: 200.0,
+        }
+    }
+
+    fn secs(t0: DateTime<Utc>, s: i64) -> DateTime<Utc> {
+        t0 + chrono::Duration::seconds(s)
     }
 
     fn tracked(id: TrackId, age: u32) -> TrackedObject {
@@ -992,5 +1087,214 @@ mod tests {
         let t0 = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
         let frame = dummy_frame(7, t0);
         assert_eq!(sched.tick(&frame, &[tracked(1, 2)], t0, &hook), 1);
+    }
+
+    // SPEC-232: overlap gate. Track 1 at x=0 vs track 2 at x=10 has IoU
+    // 90/110 = 0.82; vs track 2 at x=90 it is 10/190 = 0.05; far away is 0.
+
+    #[test]
+    fn overlapped_due_track_does_not_emit() {
+        let hook = CaptureHook::default();
+        let mut sched =
+            SightingScheduler::new(7, 1, Duration::from_secs(5)).with_max_overlap_iou(0.1);
+        let t0 = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let frame = dummy_frame(7, t0);
+        let objs = [tracked_box(1, bx(0.0)), tracked_box(2, bx(10.0))];
+        assert_eq!(sched.tick(&frame, &objs, t0, &hook), 0);
+        assert!(hook.seen.lock().is_empty());
+    }
+
+    #[test]
+    fn overlapped_track_emits_on_first_clear_frame() {
+        let hook = CaptureHook::default();
+        let mut sched =
+            SightingScheduler::new(7, 1, Duration::from_secs(5)).with_max_overlap_iou(0.1);
+        let t0 = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let frame = dummy_frame(7, t0);
+        let crowded = [tracked_box(1, bx(0.0)), tracked_box(2, bx(10.0))];
+        assert_eq!(tick_at(&mut sched, &frame, &crowded, t0, &hook), 0);
+        let clear = [tracked_box(1, bx(0.0)), tracked_box(2, bx(1000.0))];
+        // Both are due and clear on this frame.
+        assert_eq!(tick_at(&mut sched, &frame, &clear, secs(t0, 1), &hook), 2);
+        assert!(hook.seen.lock().iter().all(|s| s.is_first));
+    }
+
+    #[test]
+    fn persistently_overlapped_track_emits_after_one_interval() {
+        let hook = CaptureHook::default();
+        let mut sched =
+            SightingScheduler::new(7, 1, Duration::from_secs(5)).with_max_overlap_iou(0.1);
+        let t0 = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let frame = dummy_frame(7, t0);
+        let crowded = [tracked_box(1, bx(0.0)), tracked_box(2, bx(10.0))];
+        let mut emits = Vec::new();
+        for s in [0, 4, 5, 6, 9, 10, 11, 14, 15] {
+            emits.push(tick_at(&mut sched, &frame, &crowded, secs(t0, s), &hook));
+        }
+        // Held at 0 and released at 5; the cadence stays on its grid, so
+        // the re-emits are due at 5 and 10 and released at 10 and 15.
+        assert_eq!(emits, [0, 0, 2, 0, 0, 2, 0, 0, 2]);
+    }
+
+    #[test]
+    fn held_periodic_reemit_keeps_its_cadence_after_release() {
+        let hook = CaptureHook::default();
+        let mut sched =
+            SightingScheduler::new(7, 1, Duration::from_secs(5)).with_max_overlap_iou(0.1);
+        let t0 = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let frame = dummy_frame(7, t0);
+        let clear = [tracked_box(1, bx(0.0)), tracked_box(2, bx(1000.0))];
+        let crowded = [tracked_box(1, bx(0.0)), tracked_box(2, bx(10.0))];
+        assert_eq!(tick_at(&mut sched, &frame, &clear, t0, &hook), 2);
+        // Re-emit due at 5 s, held; clear again at 7 s: emits then.
+        assert_eq!(tick_at(&mut sched, &frame, &crowded, secs(t0, 5), &hook), 0);
+        assert_eq!(tick_at(&mut sched, &frame, &clear, secs(t0, 7), &hook), 2);
+        // The next one is due one interval after the original due time
+        // (10 s), not after the release (12 s).
+        assert_eq!(tick_at(&mut sched, &frame, &clear, secs(t0, 9), &hook), 0);
+        assert_eq!(tick_at(&mut sched, &frame, &clear, secs(t0, 10), &hook), 2);
+    }
+
+    #[test]
+    fn overlapping_object_of_another_class_does_not_hold() {
+        let hook = CaptureHook::default();
+        let mut sched =
+            SightingScheduler::new(7, 1, Duration::from_secs(5)).with_max_overlap_iou(0.1);
+        let t0 = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let frame = dummy_frame(7, t0);
+        let other = TrackedObject {
+            label: "car".into(),
+            ..tracked_box(2, bx(10.0))
+        };
+        let objs = [tracked_box(1, bx(0.0)), other];
+        assert_eq!(sched.tick(&frame, &objs, t0, &hook), 2);
+    }
+
+    #[test]
+    fn overlapping_predicted_only_object_does_not_hold() {
+        let hook = CaptureHook::default();
+        let mut sched =
+            SightingScheduler::new(7, 1, Duration::from_secs(5)).with_max_overlap_iou(0.1);
+        let t0 = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let frame = dummy_frame(7, t0);
+        let predicted = TrackedObject {
+            detection_bbox: None,
+            ..tracked_box(2, bx(10.0))
+        };
+        let objs = [tracked_box(1, bx(0.0)), predicted];
+        // Track 1 is not held by the predicted-only track 2; track 2 is
+        // still held by the matched track 1.
+        assert_eq!(sched.tick(&frame, &objs, t0, &hook), 1);
+        assert_eq!(hook.seen.lock()[0].track_id, 1);
+    }
+
+    #[test]
+    fn stale_due_since_does_not_shorten_a_later_hold() {
+        let hook = CaptureHook::default();
+        let mut sched = SightingScheduler::new(7, 1, Duration::from_secs(5))
+            .with_crowded_cadence(2, Duration::from_secs(15))
+            .with_max_overlap_iou(0.1);
+        let t0 = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let frame = dummy_frame(7, t0);
+        let clear = [tracked_box(1, bx(0.0)), tracked_box(2, bx(1000.0))];
+        let crowded = [tracked_box(1, bx(0.0)), tracked_box(2, bx(10.0))];
+        // Three tracks: crowded cadence (15 s), track 3 far away.
+        let crowded3 = [
+            crowded[0].clone(),
+            crowded[1].clone(),
+            tracked_box(3, bx(3000.0)),
+        ];
+        assert_eq!(tick_at(&mut sched, &frame, &clear, t0, &hook), 2);
+        // Due at 5 s and held (regular cadence, 2 tracks).
+        assert_eq!(tick_at(&mut sched, &frame, &crowded, secs(t0, 5), &hook), 0);
+        // Crowded cadence: not due, so the hold clock must reset.
+        assert_eq!(
+            tick_at(&mut sched, &frame, &crowded3, secs(t0, 6), &hook),
+            1
+        );
+        // Due at 15 s, held until 20 s; a stale 5 s would release now.
+        assert_eq!(
+            tick_at(&mut sched, &frame, &crowded3, secs(t0, 16), &hook),
+            0
+        );
+        assert_eq!(
+            tick_at(&mut sched, &frame, &crowded3, secs(t0, 20), &hook),
+            2
+        );
+    }
+
+    #[test]
+    fn a_long_overdue_track_is_still_held_when_overlapped() {
+        let hook = CaptureHook::default();
+        let mut sched = SightingScheduler::new(7, 1, Duration::from_secs(5))
+            .with_crowded_cadence(2, Duration::from_secs(15))
+            .with_max_overlap_iou(0.1);
+        let t0 = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let frame = dummy_frame(7, t0);
+        let far3 = [
+            tracked_box(1, bx(0.0)),
+            tracked_box(2, bx(1000.0)),
+            tracked_box(3, bx(3000.0)),
+        ];
+        let crowded = [tracked_box(1, bx(0.0)), tracked_box(2, bx(10.0))];
+        assert_eq!(tick_at(&mut sched, &frame, &far3, t0, &hook), 3);
+        // Crowded cadence (15 s) until track 3 leaves; at 12 s the regular
+        // 5 s cadence makes tracks 1 and 2 seven seconds overdue.
+        assert_eq!(tick_at(&mut sched, &frame, &far3, secs(t0, 6), &hook), 0);
+        assert_eq!(
+            tick_at(&mut sched, &frame, &crowded, secs(t0, 12), &hook),
+            0
+        );
+        assert_eq!(
+            tick_at(&mut sched, &frame, &crowded, secs(t0, 17), &hook),
+            2
+        );
+    }
+
+    #[test]
+    fn nonzero_limit_without_overlap_keeps_the_zero_limit_cadence() {
+        let t0 = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let frame = dummy_frame(7, t0);
+        let objs = [tracked_box(1, bx(0.0)), tracked_box(2, bx(1000.0))];
+        let run = |limit: f32| {
+            let hook = CaptureHook::default();
+            let mut sched =
+                SightingScheduler::new(7, 1, Duration::from_secs(5)).with_max_overlap_iou(limit);
+            (0..=12)
+                .map(|s| tick_at(&mut sched, &frame, &objs, secs(t0, s), &hook))
+                .collect::<Vec<_>>()
+        };
+        let zero = run(0.0);
+        assert_eq!(zero[0], 2);
+        assert_eq!(run(0.1), zero);
+    }
+
+    #[test]
+    fn zero_limit_disables_the_overlap_check() {
+        let hook = CaptureHook::default();
+        let mut sched =
+            SightingScheduler::new(7, 1, Duration::from_secs(5)).with_max_overlap_iou(0.0);
+        let t0 = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let frame = dummy_frame(7, t0);
+        let objs = [tracked_box(1, bx(0.0)), tracked_box(2, bx(10.0))];
+        assert_eq!(sched.tick(&frame, &objs, t0, &hook), 2);
+    }
+
+    #[test]
+    fn overlap_at_or_below_the_limit_does_not_delay() {
+        let hook = CaptureHook::default();
+        let mut sched =
+            SightingScheduler::new(7, 1, Duration::from_secs(5)).with_max_overlap_iou(0.1);
+        let t0 = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let frame = dummy_frame(7, t0);
+        // IoU 10/190 = 0.05 < 0.1.
+        let objs = [tracked_box(1, bx(0.0)), tracked_box(2, bx(90.0))];
+        assert_eq!(sched.tick(&frame, &objs, t0, &hook), 2);
+        // An IoU equal to the limit does not hold the emit (only above it does).
+        let hook2 = CaptureHook::default();
+        let iou = bx(0.0).iou(&bx(90.0));
+        let mut sched =
+            SightingScheduler::new(7, 1, Duration::from_secs(5)).with_max_overlap_iou(iou);
+        assert_eq!(sched.tick(&frame, &objs, t0, &hook2), 2);
     }
 }
