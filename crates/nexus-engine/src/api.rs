@@ -4680,7 +4680,9 @@ async fn put_storage_backend(
     if !is_valid_handle(&handle) {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
-            format!("handle '{handle}' must match ^[a-z0-9][a-z0-9_-]*$ and not be 'local'"),
+            format!(
+                "handle '{handle}' must match ^[a-z0-9][a-z0-9_-]*$ and not be a reserved handle ('local' or 'cloud')"
+            ),
         ));
     }
     // For cloud kinds, the API accepts either:
@@ -4803,6 +4805,13 @@ async fn delete_storage_backend(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     crate::auth::require_role::AdminContext(session): crate::auth::require_role::AdminContext,
 ) -> Result<StatusCode, ApiError> {
+    // SPEC-249 — the cloud tunnel owns this row.
+    if handle == crate::cold_replicator::CLOUD_HANDLE {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("backend '{handle}' is reserved for the cloud tunnel and cannot be deleted"),
+        ));
+    }
     // M6 Phase 4 Step 4.1 (tx-merge) — the DELETE and its audit
     // commit together. The pre-checks (local-handle reject,
     // active-cold replica, in-use motion_clips) run inside the
@@ -6086,7 +6095,8 @@ async fn get_admin_reid_status(State(s): State<ApiState>) -> Json<ReidStatusResp
 /// path-param check and `start_oauth`'s body-field check. Mirrors
 /// the regex documented in the admin-storage UI.
 fn is_valid_handle(s: &str) -> bool {
-    if s == "local" || s.is_empty() {
+    // SPEC-249 — the cloud tunnel owns `cloud` as the engine owns `local`.
+    if s == "local" || s == crate::cold_replicator::CLOUD_HANDLE || s.is_empty() {
         return false;
     }
     let mut chars = s.chars();
@@ -18686,6 +18696,75 @@ mod tests {
             "handle": "cloud", "throttle_bps": 0, "upload_selection": "rule_matches"
         });
         assert_eq!(put_cold(app, body).await, StatusCode::OK);
+    }
+
+    // SPEC-249 — the tunnel owns the `cloud` row, as the engine owns `local`.
+
+    async fn backend_kind(store: &Store, handle: &str) -> Option<String> {
+        store
+            .list_storage_backends()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|r| r.handle == handle)
+            .map(|r| r.kind)
+    }
+
+    #[tokio::test]
+    async fn put_backend_refuses_the_reserved_cloud_handle() {
+        let (app, store, dir) = cold_selection_app().await;
+        let (status, body) = cold_call(
+            &app,
+            Method::PUT,
+            "/api/v1/admin/storage/backends/cloud",
+            Some(serde_json::json!({ "kind": "lan", "config": { "root": dir.path() } })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("reserved"),
+            "{body}"
+        );
+        assert_eq!(
+            backend_kind(&store, "cloud").await.as_deref(),
+            Some("azure_blob")
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_backend_refuses_the_reserved_cloud_handle() {
+        let (app, store, _dir) = cold_selection_app().await;
+        let (status, body) = cold_call(
+            &app,
+            Method::DELETE,
+            "/api/v1/admin/storage/backends/cloud",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("reserved"),
+            "{body}"
+        );
+        assert_eq!(
+            backend_kind(&store, "cloud").await.as_deref(),
+            Some("azure_blob")
+        );
+    }
+
+    #[tokio::test]
+    async fn put_backend_refuses_the_reserved_local_handle() {
+        let (app, store, dir) = cold_selection_app().await;
+        let before = backend_kind(&store, "local").await;
+        let (status, body) = cold_call(
+            &app,
+            Method::PUT,
+            "/api/v1/admin/storage/backends/local",
+            Some(serde_json::json!({ "kind": "lan", "config": { "root": dir.path() } })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(backend_kind(&store, "local").await, before);
     }
 
     #[tokio::test]

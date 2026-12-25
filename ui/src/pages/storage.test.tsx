@@ -4,7 +4,7 @@
 
 import "@testing-library/jest-dom/vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { StorageResponse } from "@/api/types";
@@ -176,5 +176,29 @@ describe("Metered connection switch", () => {
     const sw = await screen.findByRole("switch", { name: "Metered connection" });
     expect(sw).toBeDisabled();
     expect(sw).toHaveAccessibleDescription("Available when the cloud is the active backend");
+  });
+});
+
+// SPEC-249: the cloud tunnel owns the `cloud` backend row.
+describe("Reserved cloud backend", () => {
+  it("the cloud backend row has no edit or delete button", async () => {
+    stub(storage("cloud", "all"));
+    renderPage();
+    const cloudRow = (await screen.findByText("cloud", { selector: "td" })).closest("tr")!;
+    const vaultRow = screen.getByText("vault", { selector: "td" }).closest("tr")!;
+    expect(within(cloudRow).queryAllByRole("button")).toHaveLength(0);
+    expect(within(vaultRow).getAllByRole("button")).toHaveLength(2);
+  });
+
+  it("a new backend cannot be named cloud", async () => {
+    const view = storage("vault", "all");
+    view.backends = [backend("vault", "lan")];
+    stub(view);
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Add backend" }));
+    fireEvent.change(screen.getByLabelText("Handle"), { target: { value: "cloud" } });
+    fireEvent.change(screen.getByLabelText("Root path"), { target: { value: "/mnt/x" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByText('Handle "cloud" is reserved.')).toBeInTheDocument();
   });
 });

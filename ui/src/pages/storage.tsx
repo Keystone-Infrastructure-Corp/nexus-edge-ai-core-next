@@ -578,7 +578,8 @@ function BackendRow({
         {backend.updated_at.replace("T", " ").slice(0, 19)}
       </td>
       <td className="px-2 py-2 text-right">
-        {isAdmin ? (
+        {/* The cloud tunnel owns its row: the API refuses edits and deletes. */}
+        {isAdmin && backend.kind !== "azure_blob" ? (
           <div className="flex justify-end gap-1">
             <Button size="sm" variant="ghost" onClick={onEdit}>
               <Pencil className="h-4 w-4" />
@@ -831,8 +832,8 @@ function BackendSheet({
       );
       return;
     }
-    if (handle === "local") {
-      setError('Handle "local" is reserved.');
+    if (handle === "local" || handle === "cloud") {
+      setError(`Handle "${handle}" is reserved.`);
       return;
     }
     if (kind === "lan") {
