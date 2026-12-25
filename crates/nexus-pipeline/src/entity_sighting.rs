@@ -179,6 +179,9 @@ pub struct SightingScheduler {
     /// more than this IoU waits for a clear frame (see
     /// [`Self::with_max_overlap_iou`]). `0.0` disables the check.
     max_overlap_iou: f32,
+    /// Monotonic time of the previous tick, to tell a track that stayed in
+    /// view from one that came back.
+    prev_tick: Option<Instant>,
 }
 
 #[derive(Debug, Clone)]
@@ -253,6 +256,7 @@ impl SightingScheduler {
             rng: SmallRng::seed_from_u64(0),
             jitter_first_emit: false,
             max_overlap_iou: 0.0,
+            prev_tick: None,
         }
     }
 
@@ -332,6 +336,7 @@ impl SightingScheduler {
         };
         // Update / insert per current frame.
         let mut emitted = 0usize;
+        let prev_tick = self.prev_tick.replace(now_mono);
         for obj in tracked.clone() {
             let due = {
                 let seed = self.seed.remove(&obj.track_id);
@@ -354,6 +359,11 @@ impl SightingScheduler {
                         }
                     }
                 });
+                // SPEC-232 — a hold clock does not survive an absence: it
+                // is kept only for a track that was also on the previous tick.
+                if Some(entry.last_seen_at) != prev_tick {
+                    entry.due_since = None;
+                }
                 entry.last_seen_at = now_mono;
                 let stable = obj.age_frames >= self.min_track_age_frames;
                 let plan = match entry.last_emit_at {
@@ -407,10 +417,14 @@ impl SightingScheduler {
                             entry.due_since = Some(since);
                             None
                         } else {
-                            // Stamp from the instant it became due when it
-                            // was held, so the cadence stays on its grid.
+                            // A held re-emit is stamped from the instant it
+                            // became due, so the cadence stays on its grid. A
+                            // first emit has no grid: it keeps the release time
+                            // and its jitter.
                             if let Some(held_since) = entry.due_since.take() {
-                                plan.stamp_base = held_since;
+                                if !plan.is_first {
+                                    plan.stamp_base = held_since;
+                                }
                             }
                             Some(plan)
                         }
@@ -1128,12 +1142,55 @@ mod tests {
         let frame = dummy_frame(7, t0);
         let crowded = [tracked_box(1, bx(0.0)), tracked_box(2, bx(10.0))];
         let mut emits = Vec::new();
-        for s in [0, 4, 5, 6, 9, 10, 11, 14, 15] {
+        for s in [0, 4, 5, 6, 9, 10, 11, 14, 15, 16, 19, 20] {
             emits.push(tick_at(&mut sched, &frame, &crowded, secs(t0, s), &hook));
         }
-        // Held at 0 and released at 5; the cadence stays on its grid, so
-        // the re-emits are due at 5 and 10 and released at 10 and 15.
-        assert_eq!(emits, [0, 0, 2, 0, 0, 2, 0, 0, 2]);
+        // The first emit is held at 0 and released at 5. The re-emit due at
+        // 10 is released at 15; from there the cadence stays on its grid,
+        // so the one due at 15 is released at 20, not 25.
+        assert_eq!(emits, [0, 0, 2, 0, 0, 0, 0, 0, 2, 0, 0, 2]);
+    }
+
+    #[test]
+    fn a_first_emit_released_by_the_timeout_is_not_followed_at_once() {
+        let hook = CaptureHook::default();
+        let mut sched =
+            SightingScheduler::new(7, 1, Duration::from_secs(5)).with_max_overlap_iou(0.1);
+        let t0 = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let frame = dummy_frame(7, t0);
+        let clear = [tracked_box(1, bx(0.0)), tracked_box(2, bx(1000.0))];
+        let crowded = [tracked_box(1, bx(0.0)), tracked_box(2, bx(10.0))];
+        assert_eq!(tick_at(&mut sched, &frame, &crowded, t0, &hook), 0);
+        assert_eq!(tick_at(&mut sched, &frame, &crowded, secs(t0, 5), &hook), 2);
+        // A first emit has no grid to keep: the next one is a full interval
+        // after the release, not on the very next clear frame.
+        let next_frame = secs(t0, 5) + chrono::Duration::milliseconds(33);
+        assert_eq!(tick_at(&mut sched, &frame, &clear, next_frame, &hook), 0);
+        assert_eq!(tick_at(&mut sched, &frame, &clear, secs(t0, 10), &hook), 2);
+    }
+
+    #[test]
+    fn a_hold_restarts_after_the_track_was_away() {
+        let hook = CaptureHook::default();
+        let mut sched =
+            SightingScheduler::new(7, 1, Duration::from_secs(5)).with_max_overlap_iou(0.1);
+        let t0 = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let frame = dummy_frame(7, t0);
+        let clear = [tracked_box(1, bx(0.0)), tracked_box(2, bx(1000.0))];
+        let crowded = [tracked_box(1, bx(0.0)), tracked_box(2, bx(10.0))];
+        assert_eq!(tick_at(&mut sched, &frame, &clear, t0, &hook), 2);
+        assert_eq!(tick_at(&mut sched, &frame, &crowded, secs(t0, 5), &hook), 0);
+        // Both tracks are out of view at 8 s (under the GC horizon) and come
+        // back still overlapped: the old hold clock must not release them.
+        assert_eq!(tick_at(&mut sched, &frame, &[], secs(t0, 8), &hook), 0);
+        assert_eq!(
+            tick_at(&mut sched, &frame, &crowded, secs(t0, 11), &hook),
+            0
+        );
+        assert_eq!(
+            tick_at(&mut sched, &frame, &crowded, secs(t0, 16), &hook),
+            2
+        );
     }
 
     #[test]
