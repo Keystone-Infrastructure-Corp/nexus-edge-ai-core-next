@@ -17,8 +17,9 @@ whose owner agreed to that is used.
 
 ## Setup
 
-`plates.py` and `review.py measure` need only the Python 3.11 standard library.
-`requirements.txt` pins the packages later steps use:
+`plates.py` and `review.py measure` need only the Python 3.11 standard library. The
+other review modes read frames with OpenCV, and `propose.py` and `review.py passes` call
+the vision service through the `anthropic` package. `requirements.txt` pins both:
 
 ```bash
 cd tools/plate-labeler
@@ -26,7 +27,11 @@ python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-Tests, from the repository root: `python3 -m unittest tools/plate-labeler/test_plates.py`.
+Tests, from the repository root (no network, no vision model):
+
+```bash
+python3 -m unittest tools/plate-labeler/test_plates.py tools/plate-labeler/test_propose.py tools/plate-labeler/test_review.py
+```
 
 ## Data layout
 
@@ -73,6 +78,84 @@ characters a camera confuses count as one plate: `O Q D` to `0`, `I L` to `1`, `
 plate.
 
 ## Commands
+
+In the order a person uses them:
+
+1. Write the first eight columns of `passes.csv` for the recorded passes.
+2. `review.py passes`: answer every pass.
+3. `plates.py split`, then `review.py blind`: the blind second answers.
+4. The harvest in `tools/models`, then `propose.py`: training crops and their auto labels.
+5. `review.py crops --sample 300`: check a fixed sample of the auto labels, before any
+   other review of them; then, if wanted, `review.py crops` for the rest.
+6. `plates.py split` again (same arguments) to place the new crops, `plates.py
+   check-split` and `plates.py stats`.
+
+Every review mode serves one page on `127.0.0.1` at a port the system picks, prints its
+address and opens no browser; Ctrl-C stops it. Only requests addressed to
+`127.0.0.1:<port>` or `localhost:<port>` are answered. Frames are read from
+`<data>/clips/<clip>` and shown at their own resolution in a scrolling area; no frame or
+crop is written to disk. Each answer is written at once, so closing the browser loses
+nothing already answered, and a mode resumes where it stopped. In the text box, Enter
+accepts; a refused answer or a server error is shown on the page.
+
+### Proposals: `propose.py`
+
+```bash
+python3 tools/plate-labeler/propose.py --data <data> --model <model-id>
+```
+
+Sends each harvested crop in `<data>/crops/` with no answer yet to the vision service
+and writes `proposal`, `state`, `proposal_confidence` and `unreadable` to `crops.csv`.
+An answer that is readable with a confidence of at least 0.9 also becomes the `plate`
+with `source` = `auto`. The model id has no default.
+
+### First answers: `review.py passes`
+
+```bash
+python3 tools/plate-labeler/review.py passes --data <data> --model <model-id>
+```
+
+Shows every pass with an empty `readable`. Move the slider between `start_s` and
+`end_s` to the frame where the plate is largest and whole, then click its left and
+right edges. The server cuts the plate from the full-resolution frame, asks the vision
+service for a proposal and fills the plate and state boxes; the page also shows the
+plate width at 1536x864. If the proposal fails the page says so and you type the
+plate. Accept (after any correction) or mark the pass unreadable. Only that writes the
+row of `passes.csv`: `readable`, `plate`, `state`, `t`, `x1`, `y1`, `x2`, `y2` and the
+`proposal` and `proposal_confidence` the server got for those clicks. A readable answer
+needs a plate and the two clicks.
+
+### Blind second answers: `review.py blind`
+
+```bash
+python3 tools/plate-labeler/review.py blind --data <data>
+```
+
+Shows the fixed tenth of the answered `dev` and `test` passes picked by a hash of
+`pass_id` that have no second answer yet, at the frame and points the first answer
+marked (an unreadable pass with no marked frame starts at `start_s`, with the slider).
+The page receives no proposal and no first answer, and this mode never loads the
+vision service. Each answer appends `pass_id`, `readable` and `plate` to
+`second_pass.csv`.
+
+### Auto labels: `review.py crops`
+
+```bash
+python3 tools/plate-labeler/review.py crops --data <data> --sample 300
+python3 tools/plate-labeler/review.py crops --data <data>
+```
+
+Shows the full-resolution frame of each crop at its `t` with the harvested box and the
+auto label. Accept, type a correction and accept, or mark the crop unreadable.
+
+- With `--sample N`: N crops drawn with a fixed seed from those with `source` = `auto`
+  and those already in `auto_sample.csv`, so the draw is the same on every run; answered
+  ones are skipped. Each answer appends `crop_id` and `correct` (`1` for accept, `0`
+  otherwise) to `auto_sample.csv`. A correction or an unreadable mark also fixes the row
+  in `crops.csv` as below; an accepted crop keeps `source` = `auto`.
+- Without it: every crop with `source` = `auto`. Accept sets `source` = `person`; a
+  correction sets the new `plate` and `source` = `person`; unreadable sets
+  `unreadable` = `1`, an empty `plate` and `source` = `person`.
 
 ### Plate width: `review.py measure`
 
