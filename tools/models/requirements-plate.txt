@@ -1,0 +1,3 @@
+# Installed on top of requirements.txt in the model-gen environment (SPEC-251).
+# Developer tools only: nothing here is linked into the engine.
+fast-plate-ocr[onnx,train]==1.1.0

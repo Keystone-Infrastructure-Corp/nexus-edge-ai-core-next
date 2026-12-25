@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Plate review</title>
+<style>
+  body { margin: 0; font: 14px sans-serif; }
+  #bar { padding: 8px; border-bottom: 1px solid #ccc; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  #bar[hidden], #slider[hidden] { display: none; }
+  #status.error { color: #b00020; font-weight: bold; }
+  #view { position: relative; overflow: auto; height: calc(100vh - 90px); }
+  #view img { display: block; max-width: none; cursor: crosshair; }
+  .mark { position: absolute; top: 0; width: 1px; background: red; pointer-events: none; }
+  .point { position: absolute; width: 9px; height: 9px; margin: -5px 0 0 -5px; border: 1px solid red; pointer-events: none; }
+  .box { position: absolute; border: 2px solid red; pointer-events: none; }
+</style>
+</head>
+<body>
+<form id="bar" hidden>
+  <span id="title"></span>
+  <label id="slider" hidden>Time <input id="time" type="range" step="0.04"> <span id="seconds"></span> s</label>
+  <label>Plate <input id="plate" autocomplete="off" spellcheck="false"></label>
+  <label id="stateBox">State <input id="state" size="3" autocomplete="off"></label>
+  <button id="accept" type="submit">Accept</button>
+  <button id="unreadable" type="button">Unreadable</button>
+</form>
+<div><span id="status" role="status" aria-live="polite"></span></div>
+<div id="view"><img id="frame" alt="frame"></div>
+<script>
+  // The image is shown at its natural size, so a click offset is a full-resolution pixel.
+  const $ = (id) => document.getElementById(id);
+  const img = $("frame"), view = $("view"), status = $("status"), plate = $("plate"), state = $("state");
+  let mode = "", item = null, clicks = [], frameT = 0;
+  // Until the requested frame has loaded, the picture on screen is not the one at `frameT`: clicks and answers wait.
+  function notReady() {
+    if (img.complete && img.naturalWidth > 0) return false;
+    say("Wait for the frame to load.", true);
+    return true;
+  }
+
+  function say(text, error) {
+    status.textContent = text;
+    status.className = error ? "error" : "";
+  }
+
+  async function call(url, body) {
+    const options = body === undefined ? {} :
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
+    let reply;
+    try {
+      reply = await fetch(url, options);
+    } catch (e) {
+      throw new Error("the server did not answer (" + e.message + "); is review.py still running?");
+    }
+    const result = await reply.json().catch(() => ({}));
+    if (!reply.ok) throw new Error(result.error || ("server error " + reply.status));
+    return result;
+  }
+
+  function clearMarks() {
+    view.querySelectorAll(".mark, .point, .box").forEach((m) => m.remove());
+  }
+
+  function add(className, style) {
+    const el = document.createElement("div");
+    el.className = className;
+    Object.assign(el.style, style);
+    view.appendChild(el);
+  }
+
+  function point(x, y) {
+    add("point", { left: x + "px", top: y + "px" });
+  }
+
+  function showFrame(t) {
+    frameT = t;
+    $("seconds").textContent = t.toFixed(2);
+    img.src = "/frame?id=" + encodeURIComponent(item.pass_id || item.crop_id) + "&t=" + t;
+  }
+
+  async function next() {
+    clearMarks();
+    clicks = [];
+    plate.value = state.value = "";
+    try {
+      const reply = await call("/item");
+      mode = reply.mode;
+      item = reply.item;
+      if (mode === "measure") return measure();
+      $("bar").hidden = false;
+      $("stateBox").hidden = mode !== "passes";
+      if (!item) {
+        $("bar").hidden = true;
+        img.removeAttribute("src");
+        return say("Nothing left to review in " + mode + " mode.");
+      }
+      const id = item.pass_id || item.crop_id;
+      $("title").textContent = mode + ": " + id + " (" + reply.left + " left)";
+      $("slider").hidden = mode === "crops" || item.points !== null;
+      if (mode !== "crops") {
+        Object.assign($("time"), { min: item.start_s, max: item.end_s, value: item.t });
+      }
+      showFrame(item.t);
+      if (mode === "crops") {
+        plate.value = item.plate;
+        const [x1, y1, x2, y2] = item.box;
+        add("box", { left: x1 + "px", top: y1 + "px", width: (x2 - x1) + "px", height: (y2 - y1) + "px" });
+        say("Auto label " + item.plate + ". Accept it, type a correction and accept, or mark it unreadable.");
+        plate.focus();
+      } else if (item.points) {
+        item.points.forEach(([x, y]) => point(x, y));
+        say("Type the plate at the marked points, or mark the pass unreadable.");
+        plate.focus();
+      } else if (mode === "blind") {
+        say("No marked frame: move the slider to find the plate, type it, or mark the pass unreadable.");
+        plate.focus();
+      } else {
+        say("Move the slider to the frame where the plate is largest and whole, then click its left and right edges.");
+        $("time").focus();
+      }
+    } catch (e) {
+      say(e.message, true);
+    }
+  }
+
+  $("time").addEventListener("input", () => {
+    clearMarks();
+    clicks = [];
+    showFrame(Number($("time").value));
+  });
+
+  img.addEventListener("click", async (e) => {
+    if (mode !== "passes" || !item || notReady()) return;
+    if (clicks.length === 2) {
+      clicks = [];
+      clearMarks();
+    }
+    clicks.push([Math.round(e.offsetX * img.naturalWidth / img.clientWidth),
+                 Math.round(e.offsetY * img.naturalHeight / img.clientHeight)]);
+    point(e.offsetX, e.offsetY);
+    if (clicks.length === 1) return say("Left edge marked; click the right edge.");
+    const t = frameT;
+    say("Asking for a proposal...");
+    // Every new selection and every new pass replaces `clicks`, so a late answer to an earlier one is dropped.
+    const asked = clicks;
+    try {
+      const a = await call("/propose", { pass_id: item.pass_id, t: t, x1: clicks[0][0], y1: clicks[0][1],
+                                         x2: clicks[1][0], y2: clicks[1][1] });
+      if (clicks !== asked) return;
+      const width = "Plate width at 1536x864: " + a.width + " px. ";
+      if (a.error) {
+        say(width + a.error + ". Type the plate.", true);
+      } else {
+        plate.value = a.plate;
+        state.value = a.state;
+        say(width + "Proposal " + (a.unreadable ? "unreadable" : a.plate) + " (confidence " +
+            a.confidence.toFixed(2) + "). Correct it if needed and press Enter, or mark the pass unreadable.");
+      }
+    } catch (err) {
+      if (clicks !== asked) return;
+      say(err.message + ". Type the plate.", true);
+    }
+    plate.focus();
+  });
+
+  async function submit(readable) {
+    if (!item || notReady()) return;
+    let body;
+    if (mode === "crops") {
+      const typed = plate.value.toUpperCase().replace(/[^A-Z0-9]/g, "");
+      body = { crop_id: item.crop_id,
+               action: !readable ? "unreadable" : typed === item.plate ? "accept" : "correct", plate: typed };
+    } else {
+      body = { pass_id: item.pass_id, readable: readable ? "1" : "0", plate: plate.value };
+      if (mode === "passes") {
+        body.state = state.value;
+        if (clicks.length === 2) {
+          Object.assign(body, { t: frameT, x1: clicks[0][0], y1: clicks[0][1],
+                                x2: clicks[1][0], y2: clicks[1][1] });
+        } else if (readable) {
+          return say("Click the left and right plate edges first.", true);
+        }
+      }
+    }
+    try {
+      await call("/submit", body);
+      await next();
+    } catch (e) {
+      say(e.message, true);
+    }
+  }
+
+  $("bar").addEventListener("submit", (e) => {
+    e.preventDefault();
+    submit(true);
+  });
+  $("unreadable").addEventListener("click", () => submit(false));
+
+  function measure() {
+    say("Click the left edge of the plate, then the right edge.");
+    img.src = "/image";
+    img.addEventListener("click", async (e) => {
+      if (clicks.length === 2) {
+        clicks = [];
+        clearMarks();
+      }
+      const x = Math.round(e.offsetX * img.naturalWidth / img.clientWidth);
+      clicks.push(x);
+      add("mark", { left: e.offsetX + "px", height: img.naturalHeight + "px" });
+      if (clicks.length === 1) return say("left edge at x=" + x);
+      try {
+        const result = await call("/measure", { x1: clicks[0], x2: clicks[1], frame_w: img.naturalWidth,
+                                                frame_h: img.naturalHeight });
+        say("edges at x=" + clicks[0] + " and x=" + clicks[1] + " in " + img.naturalWidth + "x" +
+            img.naturalHeight + ": width at 1536x864 is " + result.width + " px. Click again to measure another.");
+      } catch (err) {
+        say(err.message, true);
+      }
+    });
+  }
+
+  next();
+</script>
+</body>
+</html>
