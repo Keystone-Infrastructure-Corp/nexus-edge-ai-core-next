@@ -153,6 +153,18 @@ impl InferenceRouter {
         // lost its candidates inside the detector, by camera order.
         let mut floors: BTreeMap<LayerKey, f32> = BTreeMap::new();
         floors.insert(default_key.floor_key(), default_cfg.model.score_threshold);
+        // SPEC-227 — the key a model's layer really gets: a size `s` this
+        // core cannot run is built as nano, so it lowers the nano floor.
+        let resolved = |m: &ModelConfig| {
+            let key = LayerKey::from_model(m);
+            match refuse_unrunnable_size(&derive_inference_cfg(default_cfg, m)) {
+                Ok(()) => key,
+                Err(_) => LayerKey {
+                    size: DetectorSize::N,
+                    ..key
+                },
+            }
+        };
         let mut lower = |key: LayerKey, threshold: f32| {
             floors
                 .entry(key.floor_key())
@@ -163,20 +175,16 @@ impl InferenceRouter {
             let base = cam.detector.model_override.as_ref();
             let threshold = base.map_or(default_cfg.model.score_threshold, |m| m.score_threshold);
             if let Some(m) = base {
-                lower(LayerKey::from_model(m), threshold);
+                lower(resolved(m), threshold);
             }
             if let (Some(dw), Some(dh)) = (
                 cam.behavior.detector_downscale_to_width,
                 cam.behavior.detector_downscale_to_height,
             ) {
-                lower(
-                    LayerKey {
-                        input_w: dw,
-                        input_h: dh,
-                        ..LayerKey::from_model(base.unwrap_or(&default_cfg.model))
-                    },
-                    threshold,
-                );
+                let mut low = base.unwrap_or(&default_cfg.model).clone();
+                low.input_width = dw;
+                low.input_height = dh;
+                lower(resolved(&low), threshold);
             }
         }
         // An ensemble member shares a standalone layer's detector on Hailo
@@ -189,7 +197,12 @@ impl InferenceRouter {
                 .filter_map(|c| c.detector.model_override.as_ref()),
         );
         for member in models.flat_map(|m| &m.members) {
-            lower(LayerKey::from_model(member), member.score_threshold);
+            // A member's `s` is always refused, so every member builds as nano.
+            let key = LayerKey {
+                size: DetectorSize::N,
+                ..LayerKey::from_model(member)
+            };
+            lower(key, member.score_threshold);
         }
         let ctx = BuildContext {
             visual_prompt_store,
@@ -257,6 +270,7 @@ impl InferenceRouter {
                 if layers.contains_key(&key) {
                     continue;
                 }
+                derived = with_floor(derived, &key);
             }
             match build_with_context(&derived, &ctx) {
                 Ok(layer) => {
@@ -324,7 +338,8 @@ impl InferenceRouter {
                 warn!(
                     key = %key.display(),
                     camera_id = cam.id,
-                    "router: low-res layer {why}; camera will stay on its high-res detector"
+                    "router: low-res layer {why}; camera uses the nano layer at that shape \
+                     if one is built, else stays on its high-res detector"
                 );
                 continue;
             }
@@ -1082,6 +1097,33 @@ mod tests {
             assert_eq!(
                 router.score_thresholds_for_camera(&loose),
                 Some((0.50, 0.50))
+            );
+        }
+    }
+
+    /// SPEC-227 — a small override the core cannot run shares the nano layer
+    /// at its shape, so that layer is built at the lower of both cameras'
+    /// thresholds whichever camera the router met first. `EMITS` is not the
+    /// closed-vocabulary kind, so its `s` is refused and runs as nano.
+    #[tokio::test]
+    async fn a_refused_small_override_shares_the_nano_floor_in_either_order() {
+        let cfg = cfg_with_kind("mock");
+        let mut strict_small = override_cam(1, 0.95, 640);
+        if let Some(m) = strict_small.detector.model_override.as_mut() {
+            m.size = nexus_config::DetectorSize::S;
+        }
+        let loose = override_cam(2, 0.20, 640);
+        for cams in [
+            vec![strict_small.clone(), loose.clone()],
+            vec![loose.clone(), strict_small.clone()],
+        ] {
+            let router = InferenceRouter::build(&cfg, &cams).unwrap();
+            assert_eq!(router.layer_keys().len(), 2, "one shared nano layer");
+            assert_eq!(detection_count(&router, &loose).await, 1);
+            assert_eq!(detection_count(&router, &strict_small).await, 0);
+            assert_eq!(
+                router.score_thresholds_for_camera(&loose),
+                Some((0.20, 0.20))
             );
         }
     }
