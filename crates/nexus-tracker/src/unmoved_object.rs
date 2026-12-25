@@ -109,7 +109,9 @@ impl UnmovedObjectFilter {
                     s.last_age_ms = o.age_ms;
                     // A skipped frame (predicted box only) changes nothing.
                     if let Some(b) = o.detection_bbox {
-                        if !s.moved && s.first_box.iou(&b) < min_iou {
+                        // An overlap that is not a number cannot show the box stayed.
+                        let iou = s.first_box.iou(&b);
+                        if !s.moved && (iou.is_nan() || iou < min_iou) {
                             s.moved = true;
                             if s.marked {
                                 s.marked = false;
@@ -603,6 +605,35 @@ mod tests {
             let o = one(&mut f, age, o);
             assert!(is_object_static(&o));
             assert!(!o.attributes.contains_key(STATIC_REASON_ATTRIBUTE_KEY));
+        }
+    }
+
+    /// A box that is not a number cannot be shown to overlap the first box,
+    /// so it counts as movement rather than hiding the track.
+    #[test]
+    fn a_box_that_is_not_a_number_counts_as_moved() {
+        let nan = bx(f32::NAN, 0.0, 512.0, 288.0);
+        // A later detection box is NaN.
+        let mut f = filter();
+        for age in 0..=130 {
+            let b = if age == 60 { nan } else { FULL };
+            let o = one(&mut f, age, seen(1, "vehicle.car", b, age));
+            assert!(!is_object_static(&o), "later NaN box: marked at {age} s");
+        }
+        // The first detection box is NaN.
+        let mut f = filter();
+        for age in 0..=130 {
+            let b = if age == 0 { nan } else { FULL };
+            let o = one(&mut f, age, seen(1, "vehicle.car", b, age));
+            assert!(!is_object_static(&o), "first NaN box: marked at {age} s");
+        }
+        // Infinitely wide boxes: their IoU is NaN (inf + inf - inf).
+        let wide = bx(f32::NEG_INFINITY, 0.0, f32::INFINITY, 288.0);
+        assert!(wide.iou(&wide).is_nan());
+        let mut f = filter();
+        for age in 0..=130 {
+            let o = one(&mut f, age, seen(1, "vehicle.car", wide, age));
+            assert!(!is_object_static(&o), "NaN overlap: marked at {age} s");
         }
     }
 
