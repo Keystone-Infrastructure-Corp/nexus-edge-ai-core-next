@@ -5882,9 +5882,15 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
+ "image",
+ "nexus-config",
+ "nexus-inference",
+ "nexus-types",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

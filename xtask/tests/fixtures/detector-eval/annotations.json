@@ -1,0 +1,18 @@
+{
+  "images": [
+    { "id": 1, "file_name": "frame-1.png", "width": 512, "height": 288 },
+    { "id": 2, "file_name": "frame-2.png", "width": 512, "height": 288 },
+    { "id": 3, "file_name": "frame-3.png", "width": 512, "height": 288 }
+  ],
+  "categories": [
+    { "id": 1, "name": "person" },
+    { "id": 2, "name": "vehicle.truck" },
+    { "id": 3, "name": "vehicle.car" }
+  ],
+  "annotations": [
+    { "id": 1, "image_id": 1, "category_id": 1, "bbox": [10, 10, 40, 100] },
+    { "id": 2, "image_id": 1, "category_id": 2, "bbox": [200, 50, 120, 80] },
+    { "id": 3, "image_id": 1, "category_id": 1, "bbox": [400, 20, 10, 20] },
+    { "id": 4, "image_id": 2, "category_id": 3, "bbox": [50, 50, 100, 60] }
+  ]
+}

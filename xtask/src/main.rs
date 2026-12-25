@@ -60,6 +60,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use serde::Deserialize;
 
+mod detector_eval;
 mod span_cardinality;
 
 /// CLI surface for `cargo xtask <subcommand>`.
@@ -79,6 +80,9 @@ enum Cmd {
     /// per-request / per-frame ids) in `tracing` macros under crates/.
     /// Exits non-zero on any violation.
     CheckSpanCardinality,
+    /// Precision and recall of the detector over a labelled frame set
+    /// (SPEC-226). See xtask/README.md.
+    DetectorEval(detector_eval::Args),
 }
 
 #[derive(Debug, clap::Args)]
@@ -106,6 +110,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::CheckModels(args) => check_models(args),
+        Cmd::DetectorEval(args) => detector_eval::run(args),
         Cmd::CheckSpanCardinality => {
             let root = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .parent()
