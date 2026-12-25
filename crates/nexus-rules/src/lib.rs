@@ -19,7 +19,9 @@ use cel_interpreter::objects::{Key, Map as CelMap};
 use cel_interpreter::{Context, Program, Value as CelValue};
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use chrono_tz::Tz;
-use nexus_config::{AlertScope, RuleConfig, RulesBackendKind, RulesConfig, ZoneConfig};
+use nexus_config::{
+    AlertScope, CameraConfig, RuleConfig, RulesBackendKind, RulesConfig, ZoneConfig,
+};
 use nexus_types::{
     AlertEvent, Artifacts, BBox, CameraId, FrameId, Severity, TraceId, TrackedObject,
 };
@@ -401,6 +403,39 @@ fn find_alerted(
         .map(|(i, _, _)| i)
 }
 
+/// SPEC-223: a zone id a rule names that a camera in its scope does not
+/// have. The rule matches nothing on that camera.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct UnresolvedZone {
+    pub camera_id: CameraId,
+    pub zone_id: String,
+}
+
+/// SPEC-223: the zone ids `rule` names that each camera its camera filter
+/// admits does not define, in camera then rule order. Disabled rules and
+/// cameras are included: this is the configured scope, not only what runs.
+pub fn unresolved_zones(rule: &RuleConfig, cameras: &[CameraConfig]) -> Vec<UnresolvedZone> {
+    let ids = rule.gates.zones.as_deref().unwrap_or_default();
+    cameras
+        .iter()
+        .filter(|c| {
+            rule.gates
+                .camera_filter
+                .as_ref()
+                .is_none_or(|f| f.contains(&c.id))
+        })
+        .flat_map(|c| {
+            ids.iter()
+                .enumerate()
+                .filter(|&(i, id)| !ids[..i].contains(id) && !c.zones.iter().any(|z| &z.id == id))
+                .map(|(_, id)| UnresolvedZone {
+                    camera_id: c.id,
+                    zone_id: id.clone(),
+                })
+        })
+        .collect()
+}
+
 pub struct RuleEvaluator {
     engine: Arc<dyn RuleEngine>,
     rules: ArcSwap<Vec<Arc<CompiledRule>>>,
@@ -415,6 +450,9 @@ pub struct RuleEvaluator {
     /// The delivery settings' IANA name and the zone it resolved to (UTC
     /// when unknown); `now.local_*` is computed in it.
     timezone: ArcSwap<(String, Tz)>,
+    /// SPEC-223: the zone ids each (rule, camera) last warned as missing, so
+    /// a missing zone warns once per change, not per frame. A reload clears it.
+    zone_warnings: Mutex<HashMap<(String, CameraId), Vec<String>>>,
 }
 
 impl RuleEvaluator {
@@ -428,6 +466,7 @@ impl RuleEvaluator {
             rules: ArcSwap::from_pointee(compiled),
             track_state: Mutex::new(HashMap::new()),
             timezone: ArcSwap::from_pointee(("UTC".to_owned(), Tz::UTC)),
+            zone_warnings: Mutex::new(HashMap::new()),
         })
     }
 
@@ -463,7 +502,33 @@ impl RuleEvaluator {
     pub fn reload(&self, rules: &[RuleConfig]) -> Result<(), RulesError> {
         let compiled = compile_all(&*self.engine, rules)?;
         self.rules.store(Arc::new(compiled));
+        self.zone_warnings.lock().clear();
         Ok(())
+    }
+
+    /// SPEC-223: warn once per zone when the zones `rule` names that `camera`
+    /// lacks differ from the last set warned for that pair.
+    fn warn_unresolved_zones(&self, rule: &str, camera: CameraId, missing: &[&String]) {
+        let mut warned = self.zone_warnings.lock();
+        if missing.is_empty() && warned.is_empty() {
+            return;
+        }
+        let key = (rule.to_owned(), camera);
+        let unchanged = warned.get(&key).map_or(missing.is_empty(), |prev| {
+            prev.iter().eq(missing.iter().copied())
+        });
+        if unchanged {
+            return;
+        }
+        for zone in missing {
+            warn!(rule, camera, zone = %zone,
+                "rules: rule names a zone this camera does not have; it matches nothing on this camera");
+        }
+        if missing.is_empty() {
+            warned.remove(&key);
+        } else {
+            warned.insert(key, missing.iter().map(|z| (*z).clone()).collect());
+        }
     }
 
     pub fn engine_kind(&self) -> RulesBackendKind {
@@ -635,8 +700,8 @@ impl RuleEvaluator {
             //                  configured id failed to resolve —
             //                  see below).
             //
-            // Missing ids are silently skipped per-id (we log once
-            // at resolution time so misconfigurations are visible).
+            // Missing ids are skipped per-id and warned once per change
+            // (SPEC-223) so misconfigurations are visible.
             // But if `cfg.zones` was set + non-empty AND every id
             // failed to resolve (e.g. the operator deleted every
             // referenced zone), we keep `Some(vec![])` rather than
@@ -651,14 +716,15 @@ impl RuleEvaluator {
                 Some(ids) if ids.is_empty() => None,
                 Some(ids) => {
                     let mut resolved: Vec<&ZoneConfig> = Vec::with_capacity(ids.len());
+                    let mut missing: Vec<&String> = Vec::new();
                     for id in ids {
                         if let Some(z) = camera_zones.iter().find(|z| &z.id == id) {
                             resolved.push(z);
-                        } else {
-                            debug!(rule = %cfg.id, zone = %id, camera = camera_id,
-                                "rule references unknown zone id; skipping for this camera");
+                        } else if !missing.contains(&id) {
+                            missing.push(id);
                         }
                     }
+                    self.warn_unresolved_zones(&cfg.id, camera_id, &missing);
                     Some(resolved)
                 }
             };
@@ -1351,6 +1417,138 @@ mod tests {
             alerts.is_empty(),
             "unresolved zone id ⇒ suppress, not fall back to no-gate"
         );
+    }
+
+    fn camera_with_zones(id: CameraId, zones: &[&str]) -> nexus_config::CameraConfig {
+        let zones: Vec<ZoneConfig> = zones
+            .iter()
+            .map(|z| ZoneConfig {
+                id: (*z).into(),
+                ..top_left_quad_zone()
+            })
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": "cam", "url": "rtsp://127.0.0.1/s", "zones": zones,
+        }))
+        .unwrap()
+    }
+
+    fn unresolved(rule: &RuleConfig, cameras: &[nexus_config::CameraConfig]) -> Vec<(i64, String)> {
+        unresolved_zones(rule, cameras)
+            .into_iter()
+            .map(|u| (u.camera_id, u.zone_id))
+            .collect()
+    }
+
+    /// SPEC-223: each zone id a rule names that a camera in its scope lacks
+    /// is one (camera, zone) entry; adding the zone clears it.
+    #[test]
+    fn a_zone_a_camera_lacks_is_reported_until_the_camera_has_it() {
+        // A repeated id is one entry.
+        let rule = rule_with_zones(Some(vec![
+            "z_topleft".into(),
+            "z_ghost".into(),
+            "z_ghost".into(),
+        ]));
+        let cameras = [
+            camera_with_zones(1, &["z_topleft"]),
+            camera_with_zones(2, &[]),
+        ];
+        assert_eq!(
+            unresolved(&rule, &cameras),
+            [
+                (1, "z_ghost".into()),
+                (2, "z_topleft".into()),
+                (2, "z_ghost".into())
+            ]
+        );
+        let cameras = [
+            camera_with_zones(1, &["z_topleft", "z_ghost"]),
+            camera_with_zones(2, &["z_ghost", "z_topleft"]),
+        ];
+        assert_eq!(unresolved(&rule, &cameras), []);
+        assert_eq!(unresolved(&rule_with_zones(None), &cameras[..1]), []);
+        assert_eq!(
+            unresolved(&rule_with_zones(Some(vec![])), &cameras[..1]),
+            []
+        );
+    }
+
+    /// SPEC-223: a camera the rule's camera filter excludes produces no entry.
+    #[test]
+    fn a_camera_outside_the_rule_filter_is_not_reported() {
+        let mut rule = rule_with_zones(Some(vec!["z_ghost".into()]));
+        rule.gates.camera_filter = Some(vec![2]);
+        let cameras = [camera_with_zones(1, &[]), camera_with_zones(2, &[])];
+        assert_eq!(unresolved(&rule, &cameras), [(2, "z_ghost".into())]);
+    }
+
+    /// SPEC-223: an unresolved zone warns once per rule, camera and zone when
+    /// rules or zones change, never per frame, and the rule still matches
+    /// nothing on that camera.
+    #[test]
+    fn an_unresolved_zone_warns_once_per_change_not_per_frame() {
+        let rule = rule_with_zones(Some(vec![
+            "z_topleft".into(),
+            "z_ghost".into(),
+            "z_ghost".into(),
+        ]));
+        let ev = RuleEvaluator::new(&unit_rules_cfg(), std::slice::from_ref(&rule)).unwrap();
+        let log = LogBuf::default();
+        let sub = tracing_subscriber::fmt()
+            .with_writer({
+                let log = log.clone();
+                move || log.clone()
+            })
+            .with_ansi(false)
+            .finish();
+        let warnings = || {
+            String::from_utf8(log.0.lock().clone())
+                .unwrap()
+                .matches("WARN")
+                .count()
+        };
+        let frame = |camera: CameraId, frame: u64, zones: &[ZoneConfig]| {
+            ev.evaluate(
+                camera,
+                frame,
+                Utc::now(),
+                Instant::now(),
+                &"t".into(),
+                100,
+                100,
+                zones,
+                &[obj_at_pixels(60.0, 60.0, 90.0, 90.0)],
+            )
+        };
+        let none: Vec<ZoneConfig> = vec![];
+        let ghost = ZoneConfig {
+            id: "z_ghost".into(),
+            polygon: vec![(0.5, 0.5), (1.0, 0.5), (1.0, 1.0), (0.5, 1.0)],
+            ..top_left_quad_zone()
+        };
+        let both = vec![top_left_quad_zone(), ghost];
+        tracing::subscriber::with_default(sub, || {
+            for f in 1..=5 {
+                assert!(frame(1, f, &none).is_empty(), "missing zones match nothing");
+            }
+            assert_eq!(warnings(), 2, "one per (rule, camera, zone), not per frame");
+            let text = String::from_utf8(log.0.lock().clone()).unwrap();
+            assert!(
+                text.contains("rule=\"zone_gated\" camera=1 zone=z_ghost"),
+                "{text}"
+            );
+            assert!(frame(2, 1, &none).is_empty());
+            assert_eq!(warnings(), 4, "another camera warns for itself");
+            assert_eq!(frame(1, 6, &both).len(), 1, "the added zone resolves");
+            assert_eq!(warnings(), 4, "a resolved reference does not warn");
+            assert!(frame(1, 7, &none).is_empty());
+            assert_eq!(warnings(), 6, "removing the zones again warns again");
+            ev.reload(std::slice::from_ref(&rule)).unwrap();
+            assert!(frame(1, 8, &none).is_empty());
+            assert!(frame(1, 9, &none).is_empty());
+            assert_eq!(warnings(), 8, "a rules change warns once more");
+        });
     }
 
     #[test]

@@ -1311,6 +1311,9 @@ async fn pump_rpc_dispatch<H: TunnelHandle>(
 /// every build does.
 /// `rule_alert_scope_v1` says this engine evaluates a rule's `alert_scope` and
 /// `realert_after_ms` (SPEC-218); every build does.
+/// `rule_zone_report_v1` says the rules read (`GET /admin/rules`) lists each
+/// rule's `unresolved_zones`, the camera and zone ids it names that the camera
+/// does not have (SPEC-223); every build does.
 pub(crate) fn heartbeat_caps(
     hd_transport: Option<nexus_types::HdTransport>,
     talkdown_hw_volume: bool,
@@ -1327,6 +1330,7 @@ pub(crate) fn heartbeat_caps(
         "parking_policy_v2".to_string(),
         "rule_local_time_v1".to_string(),
         "rule_alert_scope_v1".to_string(),
+        "rule_zone_report_v1".to_string(),
     ];
     caps.extend(hd_transport.map(|t| t.cap_tag().to_string()));
     caps.extend(talkdown_hw_volume.then(|| "talkdown_hw_volume".to_string()));
@@ -2860,7 +2864,8 @@ mod health_tests {
                 "recording_policy_write_v1",
                 "parking_policy_v2",
                 "rule_local_time_v1",
-                "rule_alert_scope_v1"
+                "rule_alert_scope_v1",
+                "rule_zone_report_v1"
             ]
         );
         for t in nexus_types::HdTransport::all() {
@@ -2877,6 +2882,7 @@ mod health_tests {
                     "parking_policy_v2",
                     "rule_local_time_v1",
                     "rule_alert_scope_v1",
+                    "rule_zone_report_v1",
                     t.cap_tag()
                 ]
             );
@@ -2909,6 +2915,7 @@ mod health_tests {
                 "parking_policy_v2",
                 "rule_local_time_v1",
                 "rule_alert_scope_v1",
+                "rule_zone_report_v1",
                 "talkdown_tts"
             ]
         );
@@ -4779,7 +4786,8 @@ mod heartbeat_ack_tests {
                     "recording_policy_write_v1",
                     "parking_policy_v2",
                     "rule_local_time_v1",
-                    "rule_alert_scope_v1"
+                    "rule_alert_scope_v1",
+                    "rule_zone_report_v1"
                 ],
                 "{t}"
             );
@@ -4807,6 +4815,7 @@ mod heartbeat_ack_tests {
                 "parking_policy_v2",
                 "rule_local_time_v1",
                 "rule_alert_scope_v1",
+                "rule_zone_report_v1",
                 "hd_sfu"
             ]
         );
@@ -4833,6 +4842,7 @@ mod heartbeat_ack_tests {
                 "parking_policy_v2",
                 "rule_local_time_v1",
                 "rule_alert_scope_v1",
+                "rule_zone_report_v1",
                 "hd_moq",
             ]
         } else {
@@ -4847,6 +4857,7 @@ mod heartbeat_ack_tests {
                 "parking_policy_v2",
                 "rule_local_time_v1",
                 "rule_alert_scope_v1",
+                "rule_zone_report_v1",
             ]
         };
         assert_eq!(
