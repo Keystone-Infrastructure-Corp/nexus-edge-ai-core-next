@@ -113,6 +113,11 @@ jobs:
           cargo clippy --locked -p nexus-engine --features ort,ep-cpu --all-targets -- -D warnings
           cargo test --locked -p nexus-engine --features ort,ep-cpu --bin nexus-engine ov_prewarm
 
+      # `cargo xtask detector-eval` (SPEC-226) rebuilds xtask with its `ort`
+      # feature to run the detector; nothing else compiles that path.
+      - name: cargo clippy (xtask detector-eval, ort feature)
+        run: cargo clippy --locked -p xtask --features ort --all-targets -- -D warnings
+
       # `imp.rs`, `ffi.rs` and the `nexus-hailo-probe` binary sit behind
       # `all(target_os = "linux", feature = "linked")`, so the workspace
       # check above compiles `stub.rs` in their place and has never
