@@ -1,6 +1,6 @@
 //! Tracker
 
-use crate::static_filter::StaticObjectConfig;
+use crate::static_filter::{StaticObjectConfig, UnmovedObjectConfig};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -27,6 +27,9 @@ pub struct TrackerConfig {
     /// per-camera via `cameras[*].parking_lot_mode = true`.
     #[serde(default)]
     pub static_object: StaticObjectConfig,
+    /// SPEC-263 never-moved filter. On by default, on every camera.
+    #[serde(default)]
+    pub unmoved_object: UnmovedObjectConfig,
 }
 
 // Hand-written so `Default` agrees with the `#[serde(default = "...")]`
@@ -48,6 +51,7 @@ impl Default for TrackerConfig {
             bytetrack: ByteTrackConfig::default(),
             annotator: AnnotatorConfig::default(),
             static_object: StaticObjectConfig::default(),
+            unmoved_object: UnmovedObjectConfig::default(),
         }
     }
 }
