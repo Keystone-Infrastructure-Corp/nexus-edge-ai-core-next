@@ -139,7 +139,9 @@ Shows the fixed tenth of the answered `dev` and `test` passes picked by a hash o
 marked (an unreadable pass with no marked frame starts at `start_s`, with the slider).
 The page receives no proposal and no first answer, and this mode never loads the
 vision service. Each answer appends `pass_id`, `readable` and `plate` to
-`second_pass.csv`.
+`second_pass.csv`. Known limit: when the first answer was unreadable there is no
+marked position to show, so the missing box tells the second reader that the first
+answer was unreadable.
 
 ### Auto labels: `review.py crops`
 
@@ -200,6 +202,8 @@ python3 tools/plate-labeler/plates.py check-split --data <data>
 
 Exits non-zero and lists the plates when any folded plate is in more than one of
 `train`, `dev` and `test`, or when a training crop comes from the test-only site.
+It also prints one line with the count of passes answered after the last split
+(they have no `part` yet); run `split` again to place them.
 
 ### Progress: `plates.py stats`
 

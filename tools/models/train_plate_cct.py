@@ -161,6 +161,7 @@ def main(epochs=None):
     if problems:
         raise SystemExit(f"{len(problems)} split problems, e.g. " + "; ".join(problems[:5])
                          + ". Run plates.py split again with the same arguments, then check-split.")
+    device = device_used(args.device)  # looked up first: a failure after a long run would lose the record
     out.mkdir(parents=True, exist_ok=True)
     started, t0 = datetime.now(timezone.utc), time.monotonic()
     counts = build_dataset(data, out)
@@ -171,7 +172,7 @@ def main(epochs=None):
     run = {
         "started_utc": started.isoformat(timespec="seconds"),
         "seconds": round(time.monotonic() - t0, 1),
-        "device": device_used(args.device),
+        "device": device,
         "train_rows": counts["train"],
         "val_rows": counts["val"],
         "plates": counts["plates"],

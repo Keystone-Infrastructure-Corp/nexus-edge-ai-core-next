@@ -134,9 +134,12 @@ def split(data, test_only_site, dev_share):
 def check_split(data):
     """Lines naming each folded plate in more than one part and each training crop from the test-only site."""
     parts = defaultdict(set)
+    unsplit = 0
     for r in read_rows(data / "passes.csv")[1]:
         if r.get("part") in ("dev", "test") and _eligible(r):
             parts[fold(r["plate"])].add(r["part"])
+        elif r.get("readable") in ("0", "1") and r.get("part") not in ("dev", "test"):
+            unsplit += 1
     crops = read_rows(data / "crops.csv")[1]
     for r in crops:
         if r.get("part") == "train" and fold(r.get("plate")):
@@ -145,6 +148,8 @@ def check_split(data):
     site = _test_only_site(data)
     problems += [f"training crop {r['crop_id']} is from the test-only site"
                  for r in crops if r.get("part") == "train" and r["site"] == site]
+    if unsplit:
+        problems.append(f"{unsplit} passes were answered after the last split; run split again")
     return problems
 
 
