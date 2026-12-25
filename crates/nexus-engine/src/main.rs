@@ -757,6 +757,12 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
         .await
         .map_err(anyhow::Error::msg)?;
     let evaluator = Arc::new(RuleEvaluator::new(&cfg.rules, &rules)?);
+    // SPEC-221: rules read local time in the delivery settings' timezone;
+    // the delivery-reload task keeps it current.
+    match store.delivery_settings_get().await {
+        Ok(ds) => evaluator.set_timezone(&ds.timezone),
+        Err(e) => warn!(error = %e, "rules: delivery settings unreadable, local time is UTC"),
+    }
     info!(
         kind = ?evaluator.engine_kind(),
         rule_count = rules.len(),
@@ -1450,6 +1456,7 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
         store.clone(),
         cascading_policy.clone(),
         alert_clip_gate.clone(),
+        evaluator.clone(),
     );
     // M7 cloud-managed sinks — rebuild the registry on each
     // `sink.config.changed` signal (admin PUT/DELETE under
