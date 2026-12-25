@@ -1556,6 +1556,58 @@ impl Store {
         Ok(())
     }
 
+    /// SPEC-249 — held clips whose `clip_held` was acknowledged without a
+    /// stills URL and that ended at or after `since`, newest first.
+    pub async fn held_clips_announced_without_stills(
+        &self,
+        limit: i64,
+        since: DateTime<Utc>,
+        floor: Option<DateTime<Utc>>,
+    ) -> Result<Vec<ClipRow>, StoreError> {
+        let rows = sqlx::query(&format!(
+            "{CLIP_SELECT_COLUMNS_BASE}
+              WHERE {HELD_WHERE} AND NOT {SELECTED_GATE}
+                AND cloud_blob_url IS NULL
+                AND cloud_stills_url IS NULL
+                AND cloud_announced_at IS NOT NULL
+                AND cloud_announce_error IS NULL
+                AND ended_at >= ?2
+                AND (cloud_announce_core_id IS NULL
+                     OR cloud_announce_core_id = (SELECT core_id FROM cloud_enrollment WHERE id = 1))
+              ORDER BY ended_at DESC
+              LIMIT ?3"
+        ))
+        .bind(floor.map(|f| f.to_rfc3339()))
+        .bind(since.to_rfc3339())
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(clip_row_from_row).collect()
+    }
+
+    /// SPEC-249 — store late stills and reopen the held clip's announce in
+    /// one statement, so a stored URL is always announced again.
+    pub async fn set_clip_stills_url_and_reopen_announce(
+        &self,
+        clip_id: ClipId,
+        url: &str,
+    ) -> Result<(), StoreError> {
+        let res = sqlx::query(
+            "UPDATE motion_clips
+                SET cloud_stills_url = ?, cloud_announced_at = NULL,
+                    cloud_announce_attempts = 0, cloud_announce_next_at = NULL
+              WHERE id = ?",
+        )
+        .bind(url)
+        .bind(clip_id)
+        .execute(&self.pool)
+        .await?;
+        if res.rows_affected() == 0 {
+            return Err(StoreError::NotFound(format!("motion_clip id={clip_id}")));
+        }
+        Ok(())
+    }
+
     /// SPEC-203 — record the `meta.id` of the `clip_held` about to announce
     /// a held clip, and the enrolled core that owns the announce. Like
     /// [`Self::stamp_clip_announce`], call before the send and

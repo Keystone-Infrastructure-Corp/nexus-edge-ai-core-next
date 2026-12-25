@@ -844,6 +844,28 @@ async fn reannounce(cfg: &ColdReplicatorConfig, store: &Store, now: chrono::Date
         }
     }
 
+    // SPEC-249 — stills that missed an acknowledged `clip_held`: upload them
+    // and reopen the announce, so the held loop below sends it again.
+    let mut stills_budget = STILLS_PASS_BUDGET;
+    let late = store
+        .held_clips_announced_without_stills(ANNOUNCE_BATCH, now - LATE_STILLS_WINDOW, floor)
+        .await
+        .unwrap_or_else(|e| {
+            warn!(error = %e, "cold replicator: held_clips_announced_without_stills failed");
+            Vec::new()
+        });
+    for clip in late {
+        let edge_clip_id = clip.id.to_string();
+        if let Some(url) = upload_stills(cfg, &clip, &edge_clip_id, &mut stills_budget).await {
+            if let Err(e) = store
+                .set_clip_stills_url_and_reopen_announce(clip.id, &url)
+                .await
+            {
+                warn!(clip_id = clip.id, error = %e, "cold replicator: set_clip_stills_url_and_reopen_announce failed");
+            }
+        }
+    }
+
     // SPEC-203 — announce held clips so the cloud indexes them.
     let held = store
         .held_clips_pending_cloud_announce(ANNOUNCE_BATCH, now, floor)
@@ -852,12 +874,19 @@ async fn reannounce(cfg: &ColdReplicatorConfig, store: &Store, now: chrono::Date
             warn!(error = %e, "cold replicator: held_clips_pending_cloud_announce failed");
             Vec::new()
         });
-    let mut stills_budget = STILLS_PASS_BUDGET;
     for (clip, stills_url, attempts) in held {
         let edge_clip_id = clip.id.to_string();
         let stills_url = match stills_url {
             Some(url) => Some(url),
-            None => upload_stills(cfg, store, &clip, &edge_clip_id, &mut stills_budget).await,
+            None => {
+                let url = upload_stills(cfg, &clip, &edge_clip_id, &mut stills_budget).await;
+                if let Some(url) = &url {
+                    if let Err(e) = store.set_clip_stills_url(clip.id, url).await {
+                        warn!(clip_id = clip.id, error = %e, "cold replicator: set_clip_stills_url failed");
+                    }
+                }
+                url
+            }
         };
         let env = build_clip_held_envelope(&ClipHeldProjection {
             edge_clip_id,
@@ -890,6 +919,9 @@ async fn reannounce(cfg: &ColdReplicatorConfig, store: &Store, now: chrono::Date
     }
 }
 
+/// SPEC-249 — how long after a held clip ends its late stills are looked for.
+const LATE_STILLS_WINDOW: chrono::Duration = chrono::Duration::hours(24);
+
 /// SPEC-211 — a stills file larger than this is never uploaded.
 const STILLS_MAX_UPLOAD_BYTES: u64 = 20 * 1024 * 1024;
 
@@ -898,18 +930,16 @@ const STILLS_MAX_UPLOAD_BYTES: u64 = 20 * 1024 * 1024;
 const STILLS_PASS_BUDGET: Duration = Duration::from_secs(60);
 
 /// SPEC-211 — upload the held clip's stills file, if it has a valid one,
-/// under `edge_clip_id` (the id its `clip_held` carries) and store the URL
-/// without its query. `None`, logged, when there is nothing to upload or
-/// the upload failed: the clip is announced without stills.
+/// under `edge_clip_id` (the id its `clip_held` carries) and return the URL
+/// without its query, for the caller to store. `None`, logged, when there
+/// is nothing to upload or the upload failed: the clip is announced
+/// without stills.
 ///
 /// `budget` is what is left of the pass's [`STILLS_PASS_BUDGET`]: each
 /// upload spends its time, a failed one spends it all, and nothing is
 /// uploaded once it is gone.
-///
-/// shortcut: a stills upload that fails before the first ack is not retried after it, retry if operators miss previews
 async fn upload_stills(
     cfg: &ColdReplicatorConfig,
-    store: &Store,
     clip: &ClipRow,
     edge_clip_id: &str,
     budget: &mut Duration,
@@ -958,14 +988,11 @@ async fn upload_stills(
         }
     };
     // The query is the SAS signature: it never reaches the store or the wire.
-    let url = url
-        .split_once('?')
-        .map_or(url.as_str(), |(base, _)| base)
-        .to_owned();
-    if let Err(e) = store.set_clip_stills_url(clip.id, &url).await {
-        warn!(clip_id = clip.id, error = %e, "cold replicator: set_clip_stills_url failed");
-    }
-    Some(url)
+    Some(
+        url.split_once('?')
+            .map_or(url.as_str(), |(base, _)| base)
+            .to_owned(),
+    )
 }
 
 /// SPEC-203 — how often an unchanged `held_clips_state` is re-sent.
@@ -4164,6 +4191,97 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(due[0].1, None, "no URL stored for a failed upload");
+    }
+
+    // ── SPEC-249: stills that missed the acknowledged announcement ──
+
+    #[tokio::test]
+    async fn stills_that_arrive_after_the_ack_are_uploaded_and_announced_on_a_later_pass() {
+        let (store, clip_id, cfg, tunnel, _dir) = seed_held_clip().await;
+        let fake = install_stills(&cfg, false);
+        let now = Utc::now();
+        reannounce(&cfg, &store, now).await;
+        let sent = held_sent(&tunnel);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1.stills_blob_url, None, "no stills file yet");
+        store
+            .record_clip_announce_ack(&sent[0].0, now, None)
+            .await
+            .unwrap();
+
+        let bytes = write_stills(&cfg).await;
+        reannounce(&cfg, &store, now + ChronoDuration::minutes(5)).await;
+        assert_eq!(fake.calls.lock().len(), 1);
+        assert_eq!(fake.calls.lock()[0].1, bytes);
+        let sent = held_sent(&tunnel);
+        assert_eq!(sent.len(), 2, "announced again");
+        let url = format!("https://blob.test/stills/{clip_id}.stills");
+        assert_eq!(sent[1].1.stills_blob_url.as_deref(), Some(url.as_str()));
+        assert_eq!(sent[1].1.still_interval_ms, Some(10_000));
+
+        store
+            .record_clip_announce_ack(&sent[1].0, now, None)
+            .await
+            .unwrap();
+        reannounce(&cfg, &store, now + ChronoDuration::minutes(10)).await;
+        assert_eq!(fake.calls.lock().len(), 1, "uploaded once");
+        assert_eq!(held_sent(&tunnel).len(), 2, "acked with stills: done");
+    }
+
+    #[tokio::test]
+    async fn a_clip_with_no_stills_file_is_checked_and_left_alone() {
+        let (store, clip_id, cfg, tunnel, _dir) = seed_held_clip().await;
+        let fake = install_stills(&cfg, false);
+        let now = Utc::now();
+        reannounce(&cfg, &store, now).await;
+        let sent = held_sent(&tunnel);
+        store
+            .record_clip_announce_ack(&sent[0].0, now, None)
+            .await
+            .unwrap();
+        for minutes in [5, 10] {
+            reannounce(&cfg, &store, now + ChronoDuration::minutes(minutes)).await;
+        }
+        assert!(fake.calls.lock().is_empty());
+        assert_eq!(held_sent(&tunnel).len(), 1, "not announced again");
+        let still_listed: Vec<i64> = store
+            .held_clips_announced_without_stills(ANNOUNCE_BATCH, now - LATE_STILLS_WINDOW, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(still_listed, vec![clip_id], "left as it was");
+    }
+
+    #[tokio::test]
+    async fn late_stills_share_the_pass_budget_and_stop_after_one_failure() {
+        let (store, clip_id, cfg, tunnel, _dir) = seed_held_clip().await;
+        let now = Utc::now();
+        // No uploader yet: the first announce goes out without stills.
+        reannounce(&cfg, &store, now).await;
+        let sent = held_sent(&tunnel);
+        store
+            .record_clip_announce_ack(&sent[0].0, now, None)
+            .await
+            .unwrap();
+        write_stills(&cfg).await;
+        add_held_clips_with_stills(&store, &cfg, 2).await;
+
+        let fake = install_stills(&cfg, true);
+        reannounce(&cfg, &store, now + ChronoDuration::minutes(5)).await;
+        let calls = fake.calls.lock().clone();
+        assert_eq!(calls.len(), 1, "no upload after the failure");
+        assert_eq!(calls[0].0, clip_id.to_string(), "late stills go first");
+        let sent = held_sent(&tunnel);
+        assert_eq!(sent.len(), 3, "the two new held clips are announced");
+        assert!(sent.iter().all(|(_, p)| p.stills_blob_url.is_none()));
+        assert!(
+            sent[1..]
+                .iter()
+                .all(|(_, p)| p.edge_clip_id != clip_id.to_string()),
+            "a failed late upload does not reopen the announce"
+        );
     }
 
     #[tokio::test]
