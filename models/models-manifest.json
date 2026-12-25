@@ -1,7 +1,7 @@
 {
   "version": "v2",
-  "pack_version": "v8",
-  "_pack_version_comment": "Bumped only when ONNX/HEF bytes change OR a new artifact filename is introduced. Engine release workflow pulls model assets from the `models-${pack_version}` GitHub Release (cut once, reused by every engine cut). Workflow: regenerate ONNX (`gen_*.py --all-static`) -> compile HEFs (`gen_*_hailo.py`) -> bump this field -> commit -> `gh release create models-vN --prerelease ...` -> upload models there. Bumping this WITHOUT cutting the matching `models-vN` release breaks the next engine release build. v7 adds the text-to-speech voices under tts/ (uploaded to the pack release as ONE asset, `tts.tar`, which unpacks to tts/...; release.yml checks every `sherpa-onnx` artifact's sha256 after unpacking); all v6 artifacts are byte-identical. v6 (BUG-221) recompiles the yolo26n and yoloe26_s HEFs with a clamped class-branch quantisation range; ONNX and all other artifacts are byte-identical to v5. v5 (M_NATIVE_ASPECT) retired the square inputs: every detector ships the native 16:9 ladder (512x288/1024x576/1536x864) for both ONNX and Hailo-8 HEF; dinov2-s-v1 stays 224 (crop encoder). All rectangular HEFs are operator-compiled via the DFC (no public prebuilt) and ship sha256=PENDING_COMPILE + requires_compile=true until compiled. See /memories/repo/nexus-models-manifest-pending-compile.md and tools/models/README.md \u00a7'Hailo HEF compilation'.",
+  "pack_version": "v9",
+  "_pack_version_comment": "Bumped only when ONNX/HEF bytes change OR a new artifact filename is introduced. Engine release workflow pulls model assets from the `models-${pack_version}` GitHub Release (cut once, reused by every engine cut). Workflow: regenerate ONNX (`gen_*.py --all-static`) -> compile HEFs (`gen_*_hailo.py`) -> bump this field -> commit -> `gh release create models-vN --prerelease ...` -> upload models there. Bumping this WITHOUT cutting the matching `models-vN` release breaks the next engine release build. v9 (SPEC-227) adds the yolo26s ONNX ladder (yolo26s_512x288/1024x576/1536x864.onnx); all v8 artifacts are byte-identical. v7 adds the text-to-speech voices under tts/ (uploaded to the pack release as ONE asset, `tts.tar`, which unpacks to tts/...; release.yml checks every `sherpa-onnx` artifact's sha256 after unpacking); all v6 artifacts are byte-identical. v6 (BUG-221) recompiles the yolo26n and yoloe26_s HEFs with a clamped class-branch quantisation range; ONNX and all other artifacts are byte-identical to v5. v5 (M_NATIVE_ASPECT) retired the square inputs: every detector ships the native 16:9 ladder (512x288/1024x576/1536x864) for both ONNX and Hailo-8 HEF; dinov2-s-v1 stays 224 (crop encoder). All rectangular HEFs are operator-compiled via the DFC (no public prebuilt) and ship sha256=PENDING_COMPILE + requires_compile=true until compiled. See /memories/repo/nexus-models-manifest-pending-compile.md and tools/models/README.md \u00a7'Hailo HEF compilation'.",
   "_comment": "Model pack v2 manifest. See models/MODEL_PACK_V2.md for the schema reference. Paths are resolved relative to this file. sha256 is verified at engine load time when artifact verification is wired up (W-DETECT D5).",
   "_generated_by": "models/tools/generate_model_pack.py (or hand-edited at the repo root for the ship-in-tree models below)",
   "models": [
@@ -125,6 +125,64 @@
           "inputWidth": 1536,
           "inputHeight": 864,
           "artifact": "yolo26n_1536x864_hailo.hef"
+        }
+      ],
+      "default_preset": "512x288"
+    },
+    {
+      "id": "yolo26s",
+      "task": "detect",
+      "_comment": "SPEC-227 - YOLO26-small, the larger closed-vocabulary detector, on the same native 16:9 ladder as yolo26n. Selected per detector config with `size: \"s\"` (default `n`); ONNX Runtime only, no Hailo or NPU build. License per upstream ultralytics (AGPL-3.0, COCO-pretrained). Regenerate with `python tools/models/gen_yolo26n.py --size s --all-static`; output is the same pre-TopK cut as yolo26n.",
+      "license": "AGPL-3.0",
+      "weights_dataset_license": "COCO:CC-BY-4.0",
+      "input": {
+        "width": 512,
+        "height": 288,
+        "channels": 3,
+        "format": "RGB"
+      },
+      "default_thresholds": {
+        "confidence": 0.3,
+        "nms": 0.45
+      },
+      "artifacts": [
+        {
+          "backend": "onnx",
+          "path": "yolo26s_512x288.onnx",
+          "preset": "512x288",
+          "sha256": "0d66c72b8e54512f4504168bae745cb0fb20cf688ee676ea0042c39af25629c1"
+        },
+        {
+          "backend": "onnx",
+          "path": "yolo26s_1024x576.onnx",
+          "preset": "1024x576",
+          "sha256": "837719f51ed2d304b815d8b06af5bcd6448137a5a86f083756f7ad5eaa28fcfe"
+        },
+        {
+          "backend": "onnx",
+          "path": "yolo26s_1536x864.onnx",
+          "preset": "1536x864",
+          "sha256": "b107cb396cd8249a69616930efd208188b8c7853ba2c9ecff4262169efd1a738"
+        }
+      ],
+      "presets": [
+        {
+          "name": "512x288",
+          "inputWidth": 512,
+          "inputHeight": 288,
+          "artifact": "yolo26s_512x288.onnx"
+        },
+        {
+          "name": "1024x576",
+          "inputWidth": 1024,
+          "inputHeight": 576,
+          "artifact": "yolo26s_1024x576.onnx"
+        },
+        {
+          "name": "1536x864",
+          "inputWidth": 1536,
+          "inputHeight": 864,
+          "artifact": "yolo26s_1536x864.onnx"
         }
       ],
       "default_preset": "512x288"

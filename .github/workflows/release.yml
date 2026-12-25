@@ -22,6 +22,7 @@
 #   3. Commit + push.
 #   4. `gh release create models-vN --prerelease --title "Model pack vN"`
 #      `gh release upload models-vN models/yolo26n_*.onnx \`
+#         `models/yolo26s_*.onnx \`
 #         `models/yolo_world_v2_s_*.onnx models/yoloe26_s_*.onnx \`
 #         `models/dinov2_s_224.onnx \`
 #         `models/models-manifest.json`
@@ -350,6 +351,7 @@ jobs:
       #   3. Commit + push.
       #   4. `gh release create models-vN --prerelease --title "Model pack vN"`
       #      `gh release upload models-vN models/yolo26n_*.onnx \`
+      #         `models/yolo26s_*.onnx \`
       #         `models/yolo_world_v2_s_*.onnx models/yoloe26_s_*.onnx \`
       #         `models/dinov2_s_224.onnx \`
       #         `models/models-manifest.json`
@@ -392,6 +394,7 @@ jobs:
           gh release download "$PACK_TAG" \
             --repo "${{ github.repository }}" \
             --pattern 'yolo26n_*x*.onnx' \
+            --pattern 'yolo26s_*x*.onnx' \
             --pattern 'yolo_world_v2_s_*x*.onnx' \
             --pattern 'yoloe26_s_*x*.onnx' \
             --pattern 'dinov2_s_224.onnx' \

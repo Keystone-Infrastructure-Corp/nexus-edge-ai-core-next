@@ -86,7 +86,12 @@ impl YoloOrtDetector {
                     .into(),
             )
         })?;
-        let path = resolve_yolo26n_path(pack, cfg.model.input_width, cfg.model.input_height)?;
+        let path = resolve_yolo26_path(
+            pack,
+            cfg.model.size,
+            cfg.model.input_width,
+            cfg.model.input_height,
+        )?;
         Self::open(
             &path,
             cfg.model.input_width,
@@ -167,14 +172,19 @@ impl YoloOrtDetector {
 /// candidate exists with the escape hatch off). The selected path is
 /// logged at INFO so operators can see exactly which ONNX served any
 /// given camera identity.
-fn resolve_yolo26n_path(
+///
+/// SPEC-227: `size` picks the stem (`yolo26n_` or `yolo26s_`); fallback stays
+/// within that size.
+fn resolve_yolo26_path(
     pack: &Path,
+    size: nexus_config::DetectorSize,
     input_w: u32,
     input_h: u32,
 ) -> Result<PathBuf, InferenceError> {
+    let stem = size.yolo_stem();
     // Native 16:9 shapes — the shipped exports are 1×3×H×W on the
     // exact-16:9 ∩ stride-32 ladder. Pick the shape-matched file.
-    let primary = pack.join(format!("yolo26n_{input_w}x{input_h}.onnx"));
+    let primary = pack.join(crate::router::closed_vocab_onnx(size, input_w, input_h));
     if primary.exists() {
         info!(
             requested_w = input_w,
@@ -189,12 +199,12 @@ fn resolve_yolo26n_path(
     // missing the shape they asked for. That is a misconfiguration. Hard
     // fail unless the dev escape hatch is set.
     if !size_fallback_allowed() {
-        let listing = list_pack_yolo26n_files(pack);
+        let listing = list_pack_yolo26_files(pack, stem);
         return Err(InferenceError::ModelLoad(format!(
             "yolo: pack {pack} is missing the shape-matched ONNX \
-             `yolo26n_{input_w}x{input_h}.onnx`. Available in pack: [{listing}]. \
+             `{stem}_{input_w}x{input_h}.onnx`. Available in pack: [{listing}]. \
              Fix: regenerate the missing file with \
-             `python tools/models/gen_yolo26n.py --all-static` and \
+             `python tools/models/gen_yolo26n.py --size {size} --all-static` and \
              re-stage the model pack. For a dev escape hatch (NOT for \
              production — Intel NPU plugin silently CPU-falls-back on \
              dynamic shapes), set `NEXUS_ALLOW_MODEL_SIZE_FALLBACK=1`.",
@@ -202,12 +212,16 @@ fn resolve_yolo26n_path(
             input_w = input_w,
             input_h = input_h,
             listing = listing,
+            size = match size {
+                nexus_config::DetectorSize::N => "n",
+                nexus_config::DetectorSize::S => "s",
+            },
         )));
     }
 
     // Dev mode only. Try every ship-shape file.
     for (w, h) in [(512u32, 288u32), (1024, 576), (1536, 864)] {
-        let candidate = pack.join(format!("yolo26n_{w}x{h}.onnx"));
+        let candidate = pack.join(crate::router::closed_vocab_onnx(size, w, h));
         if candidate.exists() {
             warn!(
                 requested_w = input_w,
@@ -222,10 +236,10 @@ fn resolve_yolo26n_path(
         }
     }
 
-    let listing = list_pack_yolo26n_files(pack);
+    let listing = list_pack_yolo26_files(pack, stem);
     Err(InferenceError::ModelLoad(format!(
-        "no yolo26n_*.onnx in pack {}; expected yolo26n_{input_w}x{input_h}.onnx \
-         (or one of yolo26n_{{512x288,1024x576,1536x864}}.onnx). Available: [{}]",
+        "no {stem}_*.onnx in pack {}; expected {stem}_{input_w}x{input_h}.onnx \
+         (or one of {stem}_{{512x288,1024x576,1536x864}}.onnx). Available: [{}]",
         pack.display(),
         listing
     )))
@@ -242,16 +256,16 @@ fn size_fallback_allowed() -> bool {
     )
 }
 
-/// Enumerate the yolo26n_*.onnx files actually present in a pack.
+/// Enumerate the `<stem>_*.onnx` files actually present in a pack.
 /// Used to make resolver error messages diagnose themselves —
 /// operators can see at a glance what they DID stage when the engine
 /// refuses to boot for a missing size.
-fn list_pack_yolo26n_files(pack: &Path) -> String {
+fn list_pack_yolo26_files(pack: &Path, stem: &str) -> String {
     let mut found: Vec<String> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(pack) {
         for ent in entries.flatten() {
             if let Some(name) = ent.file_name().to_str() {
-                if name.starts_with("yolo26n") && name.ends_with(".onnx") {
+                if name.starts_with(stem) && name.ends_with(".onnx") {
                     found.push(name.to_string());
                 }
             }
@@ -1026,7 +1040,7 @@ mod tests {
         touch(pack, "yolo26n_1024x576.onnx");
         touch(pack, "yolo26n_1536x864.onnx");
 
-        let p = resolve_yolo26n_path(pack, 1024, 576).unwrap();
+        let p = resolve_yolo26_path(pack, nexus_config::DetectorSize::N, 1024, 576).unwrap();
         assert_eq!(p, pack.join("yolo26n_1024x576.onnx"));
     }
 
@@ -1039,7 +1053,7 @@ mod tests {
         // Pack only has 512x288 but operator asks for 1024x576.
         touch(pack, "yolo26n_512x288.onnx");
 
-        let err = resolve_yolo26n_path(pack, 1024, 576).unwrap_err();
+        let err = resolve_yolo26_path(pack, nexus_config::DetectorSize::N, 1024, 576).unwrap_err();
         let msg = format!("{err}");
         assert!(
             msg.contains("yolo26n_1024x576.onnx"),
@@ -1065,7 +1079,7 @@ mod tests {
 
         // With escape hatch on, asking for 1024x576 falls back to the
         // nearest available ladder rung (512x288).
-        let p = resolve_yolo26n_path(pack, 1024, 576).unwrap();
+        let p = resolve_yolo26_path(pack, nexus_config::DetectorSize::N, 1024, 576).unwrap();
         assert_eq!(p, pack.join("yolo26n_512x288.onnx"));
     }
 
@@ -1076,8 +1090,24 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let pack = tmp.path();
         // No files staged at all.
-        let err = resolve_yolo26n_path(pack, 512, 288).unwrap_err();
+        let err = resolve_yolo26_path(pack, nexus_config::DetectorSize::N, 512, 288).unwrap_err();
         let msg = format!("{err}");
         assert!(msg.contains("no yolo26n_*.onnx in pack"), "{msg}");
+    }
+
+    /// SPEC-227 — the small size loads its own file and never the nano one.
+    #[test]
+    fn resolver_picks_the_small_file_for_size_s() {
+        let _g = ENV_LOCK.lock();
+        let _on = EnvVarGuard::set("NEXUS_ALLOW_MODEL_SIZE_FALLBACK", "1");
+        let tmp = TempDir::new().unwrap();
+        let pack = tmp.path();
+        touch(pack, "yolo26n_512x288.onnx");
+        let err = resolve_yolo26_path(pack, nexus_config::DetectorSize::S, 512, 288).unwrap_err();
+        assert!(format!("{err}").contains("yolo26s_512x288.onnx"), "{err}");
+
+        touch(pack, "yolo26s_512x288.onnx");
+        let p = resolve_yolo26_path(pack, nexus_config::DetectorSize::S, 512, 288).unwrap();
+        assert_eq!(p, pack.join("yolo26s_512x288.onnx"));
     }
 }

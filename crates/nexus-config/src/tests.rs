@@ -1593,3 +1593,28 @@ fn a_default_model_number_json_cannot_hold_is_refused_at_load() {
         "{err}"
     );
 }
+
+// --- SPEC-227: detector size ---------------------------------------------
+
+#[test]
+fn model_size_defaults_to_nano_and_is_left_out_when_default() {
+    let m: ModelConfig = serde_json::from_value(serde_json::json!({ "kind": "yolo" })).unwrap();
+    assert_eq!(m.size, DetectorSize::N);
+    let explicit: ModelConfig =
+        serde_json::from_value(serde_json::json!({ "kind": "yolo", "size": "n" })).unwrap();
+    assert_eq!(explicit.size, DetectorSize::N);
+    let v = serde_json::to_value(&explicit).unwrap();
+    assert!(v.get("size").is_none(), "{v}");
+}
+
+#[test]
+fn model_size_small_round_trips_and_unknown_sizes_are_refused() {
+    let m: ModelConfig =
+        serde_json::from_value(serde_json::json!({ "kind": "yolo", "size": "s" })).unwrap();
+    assert_eq!(m.size, DetectorSize::S);
+    assert_eq!(serde_json::to_value(&m).unwrap()["size"], "s");
+    assert!(
+        serde_json::from_value::<ModelConfig>(serde_json::json!({ "size": "m" })).is_err(),
+        "only n and s ship"
+    );
+}

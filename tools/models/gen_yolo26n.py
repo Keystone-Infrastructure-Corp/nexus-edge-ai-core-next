@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
-Generate the closed-vocab YOLOv26-nano ONNX detectors that power M1's
-`YoloOrtDetector`. The engine ships STATIC-shape exports on the native
+Generate the closed-vocab YOLO26 ONNX detectors that power M1's
+`YoloOrtDetector`: nano (`--size n`, the default) or small (`--size s`,
+SPEC-227, selected per config with `ModelConfig.size`). The engine ships STATIC-shape exports on the native
 16:9 ladder — `yolo26n_512x288.onnx`, `yolo26n_1024x576.onnx`,
 `yolo26n_1536x864.onnx` — one per supported
 input shape (matched to per-profile defaults and the per-camera shape
@@ -25,6 +26,8 @@ Run from the workspace root with the model-gen venv active:
     python tools/models/gen_yolo26n.py --static --shape 512x288
     python tools/models/gen_yolo26n.py --static --shape 1024x576
     python tools/models/gen_yolo26n.py --static --shape 1536x864
+    # The small model, same ladder, same parity check:
+    python tools/models/gen_yolo26n.py --size s --all-static
 
 Each invocation patches the matching `artifacts[].sha256` entry in
 `models/models-manifest.json` so the engine's load-time checksum
@@ -39,6 +42,7 @@ Outputs:
     models/yolo26n_512x288.onnx    (1×3×288×512, image input → [1,A,84])
     models/yolo26n_1024x576.onnx
     models/yolo26n_1536x864.onnx
+    models/yolo26s_<W>x<H>.onnx    (--size s, same three shapes)
 
 where A = W/8·H/8 + W/16·H/16 + W/32·H/32 anchors and each row is
 x1,y1,x2,y2 in input pixels followed by 80 post-sigmoid class scores.
@@ -76,16 +80,16 @@ def parse_shape(text: str) -> tuple[int, int]:
         )
 
 
-def static_output_for(w: int, h: int) -> Path:
+def static_output_for(size: str, w: int, h: int) -> Path:
     """Where the static-mode export writes the per-shape ONNX."""
 
-    return MODELS_DIR / f"yolo26n_{w}x{h}.onnx"
+    return MODELS_DIR / static_artifact_path(size, w, h)
 
 
-def static_artifact_path(w: int, h: int) -> str:
-    """The `path` field in `models-manifest.json` for this shape."""
+def static_artifact_path(size: str, w: int, h: int) -> str:
+    """The `path` field in `models-manifest.json` for this size and shape."""
 
-    return f"yolo26n_{w}x{h}.onnx"
+    return f"yolo26{size}_{w}x{h}.onnx"
 
 
 def sha256_file(path: Path) -> str:
@@ -203,14 +207,20 @@ def verify_cut(uncut: Path, cut: Path, *, w: int, h: int, tail=numpy_tail) -> st
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Export yolo26n ONNX (static shapes)")
+    parser = argparse.ArgumentParser(description="Export yolo26n/yolo26s ONNX (static shapes)")
+    parser.add_argument(
+        "--size",
+        choices=("n", "s"),
+        default="n",
+        help="Model size: n (nano, default) or s (small, SPEC-227).",
+    )
     parser.add_argument(
         "--output",
         type=Path,
         default=None,
         help=(
             "Override the output ONNX path. Default: "
-            "models/yolo26n_<W>x<H>.onnx."
+            "models/yolo26<size>_<W>x<H>.onnx."
         ),
     )
     parser.add_argument(
@@ -254,9 +264,10 @@ def main() -> int:
         print("[gen_yolo26n]   pip install -r tools/models/requirements.txt")
         return 1
 
-    print("[gen_yolo26n] loading YOLO26N checkpoint")
+    stem = f"yolo26{args.size}"
+    print(f"[gen_yolo26n] loading {stem} checkpoint")
     try:
-        model = YOLO("yolo26n.pt")
+        model = YOLO(f"{stem}.pt")
     except Exception as ex:  # noqa: BLE001
         print(f"[gen_yolo26n] ERROR: checkpoint load failed: {ex}")
         return 1
@@ -268,14 +279,15 @@ def main() -> int:
         shapes = [args.shape]
 
     for w, h in shapes:
-        output = args.output if (args.output and not args.all_static) else static_output_for(w, h)
+        output = args.output if (args.output and not args.all_static) else static_output_for(args.size, w, h)
         rc = export_one(
             model,
+            stem=stem,
             w=w,
             h=h,
             opset=args.opset,
             output=output,
-            manifest_artifact=static_artifact_path(w, h),
+            manifest_artifact=static_artifact_path(args.size, w, h),
         )
         if rc != 0:
             return rc
@@ -286,6 +298,7 @@ def main() -> int:
 def export_one(
     model,
     *,
+    stem: str,
     w: int,
     h: int,
     opset: int,
@@ -305,17 +318,22 @@ def export_one(
             dynamic=False,
             opset=opset,
             imgsz=[h, w],
+            # The NMS-free end2end head (`output0` [1, MAX_DET, 6]) is the parity
+            # reference; later ultralytics 8.4 releases export the raw head and
+            # 1000 detections unless asked. Both values were the old defaults.
+            nms=False,
+            max_det=MAX_DET,
         )
     except Exception as ex:  # noqa: BLE001
         print(f"[gen_yolo26n] ERROR: export failed: {ex}")
         return 1
 
-    # ultralytics writes `yolo26n.onnx` to the current working directory
+    # ultralytics writes `<stem>.onnx` to the current working directory
     # (or next to the source .pt). Sweep both spots.
     candidates = [
-        Path.cwd() / "yolo26n.onnx",
-        REPO_ROOT / "yolo26n.onnx",
-        MODELS_DIR / "yolo26n.onnx",
+        Path.cwd() / f"{stem}.onnx",
+        REPO_ROOT / f"{stem}.onnx",
+        MODELS_DIR / f"{stem}.onnx",
     ]
     src = next((p for p in candidates if p.is_file()), None)
     if src is None:
@@ -333,14 +351,14 @@ def export_one(
         os.replace(tmp, output)
     finally:
         for p in (src, tmp):
-            if p.resolve() != output.resolve():  # `--output yolo26n.onnx` names the export itself
+            if p.resolve() != output.resolve():  # `--output <stem>.onnx` names the export itself
                 p.unlink(missing_ok=True)
     print(f"[gen_yolo26n] wrote cut graph {output}")
 
     sha = sha256_file(output)
     print(f"[gen_yolo26n] sha256 {sha}")
     print(f"[gen_yolo26n] size   {output.stat().st_size / (1024 * 1024):.2f} MB")
-    update_manifest_sha("yolo26n", manifest_artifact, sha)
+    update_manifest_sha(stem, manifest_artifact, sha)
     print(f"[gen_yolo26n] success: {output}")
     return 0
 

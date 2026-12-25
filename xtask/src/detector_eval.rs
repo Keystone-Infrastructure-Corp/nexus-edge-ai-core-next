@@ -34,10 +34,14 @@ pub(crate) struct Args {
     /// Second confidence cut, the score a rule needs to fire.
     #[arg(long, default_value_t = 0.6)]
     rule_threshold: f32,
-    /// Directory holding `yolo26n_<W>x<H>.onnx`.
+    /// Detector size (SPEC-227): `n` (nano) or `s` (small).
+    #[arg(long, default_value = "n", value_parser = ["n", "s"])]
+    size: String,
+    /// Directory holding `yolo26<size>_<W>x<H>.onnx`.
     #[arg(long, default_value = "models")]
     models: PathBuf,
-    /// JSON report path. Defaults to `<dataset>/detector-eval-<W>x<H>.json`.
+    /// JSON report path. Defaults to `<dataset>/detector-eval-<W>x<H>.json`,
+    /// with `-s` before `.json` for the small size.
     #[arg(long)]
     report: Option<PathBuf>,
 }
@@ -245,6 +249,7 @@ pub(crate) fn evaluate(
 
 #[derive(Debug, Serialize)]
 struct Report<'a> {
+    model: String,
     shape: String,
     frames: usize,
     detector_threshold: f32,
@@ -260,6 +265,7 @@ pub(crate) fn run(args: Args) -> Result<()> {
     let rows = evaluate(&coco, &detections, args.rule_threshold)?;
     let (w, h) = args.shape;
     let report = Report {
+        model: format!("yolo26{}", args.size),
         shape: format!("{w}x{h}"),
         frames: coco.images.len(),
         detector_threshold,
@@ -267,9 +273,11 @@ pub(crate) fn run(args: Args) -> Result<()> {
         labels: &rows,
     };
     print!("{}", render(&report));
-    let path = args
-        .report
-        .unwrap_or_else(|| args.dataset.join(format!("detector-eval-{w}x{h}.json")));
+    let path = args.report.unwrap_or_else(|| {
+        let suffix = if args.size == "s" { "-s" } else { "" };
+        args.dataset
+            .join(format!("detector-eval-{w}x{h}{suffix}.json"))
+    });
     std::fs::write(&path, serde_json::to_string_pretty(&report)?)
         .with_context(|| format!("write {}", path.display()))?;
     println!("report: {}", path.display());
@@ -279,9 +287,9 @@ pub(crate) fn run(args: Args) -> Result<()> {
 fn render(r: &Report<'_>) -> String {
     let pct = |v: Option<f64>| v.map_or("-".to_string(), |v| format!("{:.1}", v * 100.0));
     let mut out = format!(
-        "yolo26n {} over {} frames; P/R in percent at the detector threshold {} and the rule threshold {}\n\
+        "{} {} over {} frames; P/R in percent at the detector threshold {} and the rule threshold {}\n\
          {:<18}{:>6}{:>7}{:>7}{:>7}{:>7} |{:>6}{:>7}{:>7}{:>7}{:>7}\n",
-        r.shape, r.frames, r.detector_threshold, r.rule_threshold,
+        r.model, r.shape, r.frames, r.detector_threshold, r.rule_threshold,
         "label", "boxes", "P@det", "R@det", "P@rule", "R@rule",
         "<32px", "P@det", "R@det", "P@rule", "R@rule",
     );
@@ -347,6 +355,7 @@ fn detect(args: &Args, coco: &Coco) -> Result<(f32, HashMap<u64, Vec<Detection>>
     let mut cfg = nexus_config::InferenceConfig::default();
     cfg.model.pack_path = Some(args.models.clone());
     (cfg.model.input_width, cfg.model.input_height) = args.shape;
+    cfg.model.size = serde_json::from_value(serde_json::Value::String(args.size.clone()))?;
     check_rule_threshold(args.rule_threshold, cfg.model.score_threshold)?;
     let detector = nexus_inference::yolo::YoloOrtDetector::from_config(&cfg)
         .map_err(|e| anyhow::anyhow!("open detector: {e}"))?;
