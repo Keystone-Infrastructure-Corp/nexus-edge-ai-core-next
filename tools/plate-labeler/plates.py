@@ -62,7 +62,7 @@ def read_rows(path):
     """(fieldnames, rows) of a CSV, or ([], []) when the file does not exist."""
     if not Path(path).exists():
         return [], []
-    with open(path, newline="", encoding="utf-8") as f:
+    with open(path, newline="", encoding="utf-8-sig") as f:  # spreadsheet exports start with a mark
         reader = csv.DictReader(f)
         return list(reader.fieldnames or []), list(reader)
 
@@ -97,6 +97,13 @@ def _test_only_site(data):
 
 def split(data, test_only_site, dev_share):
     """Set `part` on every answered pass and every crop, and write split.json."""
+    if (data / "split.json").exists():
+        stored = json.loads((data / "split.json").read_text())
+        if stored != {"test_only_site": test_only_site, "dev_share": dev_share}:
+            raise SystemExit(
+                f"split.json holds test_only_site={stored['test_only_site']} dev_share={stored['dev_share']}, "
+                f"but this run gave test_only_site={test_only_site} dev_share={dev_share}. Deleting split.json "
+                "splits afresh; that is safe only before anything was tuned or scored.")
     fields, passes = read_rows(data / "passes.csv")
     test_plates = {fold(r["plate"]) for r in passes if r["site"] == test_only_site and _eligible(r)}
     waiting = 0
@@ -152,7 +159,7 @@ def stats(data):
     dev = [r for r in passes if r.get("part") == "dev" and _eligible(r)]
     train = {fold(r["plate"]) for r in crops if r.get("part") == "train" and fold(r.get("plate"))}
     wrong = sum(r["correct"] == "0" for r in sample)
-    error = wrong / len(sample) if sample else 1.0
+    error = wrong / len(sample) if sample else None
     picked = {r["pass_id"] for r in passes if r.get("part") in ("dev", "test") and blind_selected(r["pass_id"])}
     blind = [r for r in second if r.get("readable") in ("0", "1")]
 
@@ -170,11 +177,12 @@ def stats(data):
         ("auto-label sample size", len(sample), 300),
     ):
         target(label, value, value >= goal, f">= {goal}")
-    target("auto-label sample error rate", f"{100 * error:.1f} %", sample and error <= 0.02, "<= 2 %")
+    target("auto-label sample error rate", "no sample yet" if error is None else f"{100 * error:.1f} %",
+           error is not None and error <= 0.02, "<= 2 %")
     given = sum(r["pass_id"] in picked for r in blind)
-    target("blind second answers given", given, given >= len(picked), f"{len(picked)} picked")
+    target("blind second answers given", given, bool(picked) and given >= len(picked), f"{len(picked)} picked")
 
-    first = {r["pass_id"]: r for r in passes}
+    first = {r["pass_id"]: r for r in passes if r.get("part") in ("dev", "test") and r.get("readable") in ("0", "1")}
     compared = [(r, first[r["pass_id"]]) for r in blind if r["pass_id"] in first]
     differ = sum(b["readable"] != a.get("readable") or normalize(b.get("plate")) != normalize(a.get("plate"))
                  for b, a in compared)

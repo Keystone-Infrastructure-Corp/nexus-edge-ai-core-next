@@ -97,6 +97,7 @@ python3 tools/plate-labeler/plates.py split --data <data> --test-only-site <site
   development share, else `test`, so one plate is never on both sides. An unreadable
   pass goes by a hash of its `pass_id`. A pass with no answer yet keeps an empty
   `part`; their count is printed.
+- Rerunning with a different `--test-only-site` or `--dev-share` than `split.json` holds exits without writing; deleting `split.json` splits afresh, which is safe only before anything was tuned or scored.
 - A training crop is `excluded` when its site is the test-only site or its folded plate
   is in `dev` or `test`; otherwise it is `train`.
 - Writes `split.json` with the test-only site and development share.

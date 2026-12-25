@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import unittest.mock as mock
 import urllib.error
 import urllib.request
 import zlib
@@ -99,6 +100,42 @@ class Split(TempData):
         self.assertEqual(crops, {"c1": "excluded", "c2": "excluded", "c3": "train", "c4": "train"})
 
 
+class SplitRules(TempData):
+    def test_an_unreadable_pass_is_test_at_the_test_only_site_and_otherwise_goes_by_its_id(self):
+        write(self.data, "passes.csv", [pass_row("u1", "site-t", "", readable="0"),
+                                        pass_row("u2", "site-a", "", readable="0")])
+        for share, expected in ((1.0, "dev"), (0.0, "test")):
+            with contextlib.redirect_stdout(io.StringIO()):
+                plates.split(self.data, "site-t", share)
+            self.assertEqual(parts_by_id(self.data), {"u1": "test", "u2": expected})
+            (self.data / "split.json").unlink()
+
+    def test_a_dev_share_above_one_is_refused(self):
+        argv = ["plates.py", "split", "--data", self.data.as_posix(), "--test-only-site", "site-t",
+                "--dev-share", "1.5"]
+        with mock.patch.object(sys, "argv", argv), self.assertRaises(SystemExit):
+            plates.main()
+        self.assertFalse((self.data / "split.json").exists())
+
+    def test_rerun_with_other_arguments_is_refused_and_writes_nothing(self):
+        write(self.data, "passes.csv", [pass_row("p1", "site-a", "ABC1234")])
+        with contextlib.redirect_stdout(io.StringIO()):
+            plates.split(self.data, "site-t", 0.5)
+            plates.split(self.data, "site-t", 0.5)  # same arguments still work
+        before = (self.data / "passes.csv").read_bytes()
+        for args in (("site-u", 0.5), ("site-t", 0.9)):
+            with self.assertRaises(SystemExit) as raised:
+                plates.split(self.data, *args)
+            message = str(raised.exception)
+            self.assertIn("site-t", message)
+            self.assertIn("0.5", message)
+            self.assertIn(str(args[1]), message)
+            self.assertIn("split.json", message)
+            self.assertEqual((self.data / "passes.csv").read_bytes(), before)
+            self.assertEqual(json.loads((self.data / "split.json").read_text()),
+                             {"test_only_site": "site-t", "dev_share": 0.5})
+
+
 class CheckSplit(TempData):
     def test_fails_when_a_training_crop_differs_from_a_test_plate_only_by_o_against_0(self):
         write(self.data, "passes.csv", [pass_row("p1", "site-a", "ABC1O34", part="test")])
@@ -113,10 +150,22 @@ class CheckSplit(TempData):
         (self.data / "split.json").write_text(json.dumps({"test_only_site": "site-t", "dev_share": 0.5}))
         self.assertEqual(len(plates.check_split(self.data)), 1)
 
-    def test_a_clean_split_passes(self):
-        write(self.data, "passes.csv", [pass_row("p1", "site-a", "ABC1234", part="test"),
-                                        pass_row("p2", "site-a", "XYZ9876", part="dev")])
+    def test_a_clean_split_passes_and_a_moved_crop_plate_fails(self):
+        write(self.data, "passes.csv", [pass_row(f"p{i}", site, plate) for i, (site, plate) in enumerate(
+            [("site-a", "ABC1234"), ("site-b", "ABC1234"), ("site-a", "XYZ9876"), ("site-b", "KLM5555"),
+             ("site-t", "QRS2020"), ("site-a", "QRS2020"), ("site-a", "", ), ])])
+        write(self.data, "crops.csv", [{"crop_id": "c1", "site": "site-b", "plate": "ABC1234"},
+                                       {"crop_id": "c2", "site": "site-t", "plate": "NEW1111"},
+                                       {"crop_id": "c3", "site": "site-b", "plate": "NEW2222"},
+                                       {"crop_id": "c4", "site": "site-a", "plate": "NEW3333"}])
+        with contextlib.redirect_stdout(io.StringIO()):
+            plates.split(self.data, "site-t", 0.5)
         self.assertEqual(plates.check_split(self.data), [])
+        crops = plates.read_rows(self.data / "crops.csv")[1]
+        train = next(r for r in crops if r["part"] == "train")
+        train["plate"] = "QRS2020"
+        write(self.data, "crops.csv", crops)
+        self.assertEqual(len(plates.check_split(self.data)), 1)
 
 
 def line(lines, label):
@@ -147,6 +196,25 @@ class Stats(TempData):
         self.assertIn("1/2", line(plates.stats(self.data), "blind disagreement"))
 
 
+    def test_no_sample_and_no_picked_pass_are_short(self):
+        write(self.data, "passes.csv", [pass_row("p1", "site-a", "ABC1234", part="test")])
+        lines = plates.stats(self.data)
+        self.assertEqual(line(lines, "auto-label sample error rate"),
+                         "auto-label sample error rate: no sample yet (target <= 2 %) short")
+        picked = [r for r in ("p1",) if plates.blind_selected(r)]
+        self.assertEqual(picked, [])  # the fixture must have no picked pass
+        self.assertTrue(line(lines, "blind second answers given").endswith("short"))
+
+    def test_blind_disagreement_compares_only_answers_whose_pass_is_in_dev_or_test(self):
+        write(self.data, "passes.csv", [pass_row("p1", "site-a", "ABC1234", part="test"),
+                                        pass_row("p2", "site-a", "XYZ9876", part=""),
+                                        pass_row("p3", "site-a", "", readable="", part="dev")])
+        write(self.data, "second_pass.csv", [{"pass_id": "p1", "readable": "1", "plate": "ABC1234"},
+                                             {"pass_id": "p2", "readable": "0", "plate": ""},
+                                             {"pass_id": "p3", "readable": "1", "plate": "KLM5555"}])
+        self.assertIn("0/1", line(plates.stats(self.data), "blind disagreement"))
+
+
 class Helpers(unittest.TestCase):
     def test_wilson_interval(self):
         self.assertEqual(plates.wilson(0, 0), (0.0, 1.0))
@@ -164,6 +232,12 @@ class Helpers(unittest.TestCase):
             plates.outside_repo(Path(__file__).resolve().parent / "data")
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(plates.outside_repo(tmp), Path(tmp).resolve())
+
+    def test_read_rows_skips_a_byte_order_mark(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "x.csv"
+            path.write_bytes(b"\xef\xbb\xbfa,b\n1,2\n")
+            self.assertEqual(plates.read_rows(path), (["a", "b"], [{"a": "1", "b": "2"}]))
 
     def test_write_rows_fills_missing_cells_and_reads_back(self):
         with tempfile.TemporaryDirectory() as tmp:
