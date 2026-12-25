@@ -241,7 +241,7 @@ The scripts here read and write these files in `<data>`; the full column table i
 |---|---|
 | `clips/<site>/<camera>/...` | read by `plate_harvest.py` and `plate_eval.py` (people put the clips there) |
 | `crops.csv`, `crops/`, `frames/` | written by `plate_harvest.py`; `train_plate_cct.py` and `train_plate_yolo26n.py` read the `part` = `train` rows |
-| `passes.csv` | read by `plate_eval.py` (only the rows of the part scored); never by the training scripts |
+| `passes.csv` | read by `plate_eval.py` (only the rows of the part scored); the training scripts read it only for the split check |
 | `frozen.json` | written by `plate_eval.py --freeze`, read by the test run |
 | `scorings.csv` | appended to by each test run |
 
@@ -251,7 +251,7 @@ its JSON report to `--report`, and the scripts that write refuse a path inside t
 ### Scripts
 
 Plate localiser export, from the repository root. `--no-manifest` writes only the ONNX file and
-needs `--output` outside `models/`:
+needs `--output` outside the repository:
 
 ```bash
 python tools/models/gen_yoloe.py --prompts tools/models/yoloe_plate_prompts.txt \
@@ -310,16 +310,19 @@ python tools/models/plate_bench.py --model <onnx>
 
 1. Record clips into `<data>/clips/` and list the passes in `passes.csv` (see
    `tools/plate-labeler/README.md`).
-2. Export the plate localiser with `gen_yoloe.py --no-manifest`.
-3. `plate_harvest.py` over the clips to find training crops.
-4. Label the crops (`tools/plate-labeler/propose.py`, then review) and label the passes in the
-   review page.
-5. `plates.py split`, then `plates.py check-split` and `plates.py stats` (plate-labeler).
-6. `train_plate_cct.py` and `train_plate_yolo26n.py`.
-7. `plate_eval.py --part dev` (also a `--yardstick` run with the published weights), then the
+2. Label the passes in the review page.
+3. `plates.py split`, then the blind second answers (`review.py blind`).
+4. Export the plate localiser with `gen_yoloe.py --no-manifest`.
+5. `plate_harvest.py` over the clips to find training crops.
+6. `propose.py`, then the sample check and the crop review (plate-labeler).
+7. `plates.py split` again with the same arguments, then `plates.py check-split` and
+   `plates.py stats`, after any relabelling and before training.
+8. `train_plate_cct.py` and `train_plate_yolo26n.py`. Both refuse to start while `check-split`
+   reports a problem.
+9. `plate_eval.py --part dev` (also a `--yardstick` run with the published weights), then the
    same with `--freeze` once the threshold and floor are chosen.
-8. `plate_eval.py --part test --frozen ...`.
-9. `plate_bench.py` on the recogniser, on the box whose cost is wanted.
+10. `plate_eval.py --part test --frozen ...`.
+11. `plate_bench.py` on the recogniser, on the box whose cost is wanted.
 
 ### Rules the harness enforces
 

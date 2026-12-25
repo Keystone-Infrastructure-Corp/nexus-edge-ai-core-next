@@ -27,7 +27,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plate-labeler"))
 import plates  # noqa: E402
 from gen_yolo26n import MAX_DET, sha256_file  # noqa: E402
-from plate_models import REPO, outside_repo  # noqa: E402,F401
+from plate_models import outside_repo  # noqa: E402
 
 FRAME_W, FRAME_H = 1536, 864
 STEM = "yolo26n"  # the published checkpoint, named as gen_yolo26n.py names it
@@ -96,6 +96,10 @@ def main(argv=None):
     ap.add_argument("--device", help="training device, e.g. cpu, mps or 0 (default: the library picks)")
     args = ap.parse_args(argv)
     data, out = outside_repo(args.data), outside_repo(args.out)
+    problems = plates.check_split(data)
+    if problems:
+        raise SystemExit(f"{len(problems)} split problems, e.g. " + "; ".join(problems[:5])
+                         + ". Run plates.py split again with the same arguments, then check-split.")
     out.mkdir(parents=True, exist_ok=True)
 
     started = datetime.now(timezone.utc)
@@ -110,7 +114,7 @@ def main(argv=None):
     import ultralytics
     from ultralytics import YOLO
 
-    # The library's AMP check loads the checkpoint by bare name from the working directory.
+    # Anything the library writes by relative path (downloads, caches) lands under --out, not in a checkout.
     os.chdir(out)
     model = YOLO(str(out / f"{STEM}.pt"))  # downloaded to this path when absent
     # rect batches keep the 16:9 frames at 1536x864 instead of a 1536 square.

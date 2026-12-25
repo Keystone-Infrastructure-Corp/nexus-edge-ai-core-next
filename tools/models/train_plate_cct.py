@@ -118,6 +118,16 @@ def write_configs(out):
     return paths
 
 
+def device_used(device):
+    """The given device name, or the one Keras picks in the environment training runs in."""
+    if device:
+        return device
+    code = "import keras; print(keras.ops.zeros(1).device)"
+    done = subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True,
+                          env=dict(os.environ, KERAS_BACKEND="torch"))
+    return done.stdout.strip().splitlines()[-1]
+
+
 def train(out, device, epochs=None):
     """Train from random weights and export ONNX into `out`; returns the ONNX path.
     `epochs` None keeps the package default."""
@@ -144,9 +154,13 @@ def main(epochs=None):
     ap.add_argument("--data", required=True, type=Path, help="private data folder, outside every checkout")
     ap.add_argument("--out", required=True, type=Path, help="private output folder, outside every checkout")
     ap.add_argument("--device", help="Keras torch device (cpu, mps, cuda), passed as KERAS_TORCH_DEVICE: "
-                    "fast-plate-ocr 1.1.0 train has no device option; unset lets Keras pick")
+                    "fast-plate-ocr 1.1.0 train has no device option; unset records the device Keras picks")
     args = ap.parse_args()
     data, out = plate_models.outside_repo(args.data), plate_models.outside_repo(args.out)
+    problems = plates.check_split(data)
+    if problems:
+        raise SystemExit(f"{len(problems)} split problems, e.g. " + "; ".join(problems[:5])
+                         + ". Run plates.py split again with the same arguments, then check-split.")
     out.mkdir(parents=True, exist_ok=True)
     started, t0 = datetime.now(timezone.utc), time.monotonic()
     counts = build_dataset(data, out)
@@ -157,7 +171,7 @@ def main(epochs=None):
     run = {
         "started_utc": started.isoformat(timespec="seconds"),
         "seconds": round(time.monotonic() - t0, 1),
-        "device": args.device or "keras default",
+        "device": device_used(args.device),
         "train_rows": counts["train"],
         "val_rows": counts["val"],
         "plates": counts["plates"],

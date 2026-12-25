@@ -75,8 +75,14 @@ class NoManifestRefusals(unittest.TestCase):
     def test_with_all_static(self):
         self.refused(["--output", "OUT", "--all-static"], "private/p.onnx")
 
-    def test_output_inside_models_dir(self):
-        self.refused(["--output", "OUT"], "models/p.onnx")
+    def test_output_inside_the_repository(self):
+        for name in ("models/p.onnx", "weights.onnx"):
+            target = gen.REPO_ROOT / name
+            with tempfile.TemporaryDirectory() as d, mock.patch.object(sys, "stderr"), \
+                    self.assertRaises(SystemExit) as cm:
+                MainManifestFlag.run_main(self, Path(d), ["--output", str(target), "--no-manifest"])
+            self.assertEqual(cm.exception.code, 2)
+            self.assertFalse(target.exists())
 
 
 class PlatePromptFile(unittest.TestCase):

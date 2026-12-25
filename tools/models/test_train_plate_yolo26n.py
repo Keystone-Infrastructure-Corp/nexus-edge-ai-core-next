@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import plate_models  # noqa: E402
 import train_plate_yolo26n as tr  # noqa: E402
 
 COLUMNS = ["crop_id", "site", "camera", "clip", "t", "frame", "x1", "y1", "x2", "y2", "score", "plate", "part"]
@@ -108,7 +109,7 @@ class PassesNeverRead(Built):
 
 class PathsInsideTheCheckout(unittest.TestCase):
     def test_out_inside_the_checkout_is_refused(self):
-        inside = tr.REPO / "plate-train-out"
+        inside = plate_models.REPO / "plate-train-out"
         with tempfile.TemporaryDirectory() as tmp, self.assertRaises(SystemExit) as caught:
             tr.main(["--data", tmp, "--out", str(inside)])
         self.assertIn("inside the checkout", str(caught.exception))
@@ -116,8 +117,23 @@ class PathsInsideTheCheckout(unittest.TestCase):
 
     def test_data_inside_the_checkout_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp, self.assertRaises(SystemExit) as caught:
-            tr.main(["--data", str(tr.REPO), "--out", tmp])
+            tr.main(["--data", str(plate_models.REPO), "--out", tmp])
         self.assertIn("inside the checkout", str(caught.exception))
+
+
+class StaleSplit(unittest.TestCase):
+    def test_a_plate_in_dev_and_train_stops_training_before_any_file_is_written(self):
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaises(SystemExit) as caught:
+            data, out = Path(tmp) / "data", Path(tmp) / "out"
+            data.mkdir()
+            (data / "passes.csv").write_text("pass_id,plate,readable,part\np1,ACK7777,1,dev\n")
+            with open(data / "crops.csv", "w", newline="") as f:
+                w = csv.DictWriter(f, COLUMNS)
+                w.writeheader()
+                w.writerow(row("f1.jpg", "ACK7777"))
+            tr.main(["--data", str(data), "--out", str(out)])
+        self.assertIn("ACK7777", str(caught.exception))
+        self.assertFalse(out.exists() and any(out.iterdir()))
 
 
 if __name__ == "__main__":

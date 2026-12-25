@@ -110,6 +110,29 @@ class Build(unittest.TestCase):
         self.assertFalse(any(p.endswith("passes.csv") for p in opened))
 
 
+class StaleSplit(unittest.TestCase):
+    def test_a_plate_in_dev_and_train_stops_training_before_any_file_is_written(self):
+        data, out = make_data(self, [("c1", "ACK7777", "train")]), tmpdir(self) / "out"
+        (data / "passes.csv").write_text("pass_id,plate,readable,part\np1,ACK7777,1,dev\n")
+        with mock.patch.object(sys, "argv", ["x", "--data", str(data), "--out", str(out)]):
+            with self.assertRaises(SystemExit) as caught:
+                tp.main()
+        self.assertIn("ACK7777", str(caught.exception))
+        self.assertFalse(out.exists() and any(out.iterdir()))
+
+
+class DeviceName(unittest.TestCase):
+    def test_a_given_name_starts_no_process(self):
+        with mock.patch.object(tp.subprocess, "run", side_effect=AssertionError("started a process")):
+            self.assertEqual(tp.device_used("mps"), "mps")
+
+    def test_no_name_asks_keras_and_takes_the_last_output_line(self):
+        fake = mock.Mock(stdout="warning text\ncuda:0\n")
+        with mock.patch.object(tp.subprocess, "run", return_value=fake) as run:
+            self.assertEqual(tp.device_used(None), "cuda:0")
+        self.assertEqual(run.call_args.kwargs["env"]["KERAS_BACKEND"], "torch")
+
+
 class PlateConfig(unittest.TestCase):
     def test_written_plate_config_loads_for_inference(self):
         from fast_plate_ocr.inference.config import PlateConfig as InferenceConfig
@@ -143,7 +166,7 @@ class Cli(unittest.TestCase):
                               capture_output=True, text=True)
 
     def test_out_inside_the_checkout_is_refused(self):
-        data = make_data(self, [("c1", "ABC1234", "train")])
+        data = make_data(self, [("c1", "ACK7777", "train")])
         inside = HERE / "cct-out-must-not-exist"
         r = self.run_script("--data", str(data), "--out", str(inside))
         self.assertNotEqual(r.returncode, 0)
