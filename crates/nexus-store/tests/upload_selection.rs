@@ -383,7 +383,7 @@ async fn pending_count_excludes_held_and_held_totals_report_them() {
     clip(&store, 2, at(12, 0, 0), Some(at(12, 5, 0))).await;
     event(&store, 1, Some(a), true).await;
 
-    let stats = store.cold_replica_stats().await.unwrap();
+    let stats = store.cold_replica_stats(None).await.unwrap();
     assert_eq!(stats.pending_count, 1);
     assert_eq!(stats.held_count, 2);
     assert_eq!(stats.held_bytes, 2 * SIZE);
@@ -903,6 +903,31 @@ async fn held_state_reports_oldest_local_and_oldest_held_per_camera() {
     );
 }
 
+// SPEC-249 — the storage view's held figures take the same floor as the
+// held report to the cloud; `pending_count` does not.
+#[tokio::test]
+async fn the_storage_view_and_the_held_report_count_the_same_clips_after_a_re_enrollment() {
+    let (store, _dir) = open_store().await;
+    rule_matches(&store).await;
+    let matched = clip(&store, 1, at(8, 0, 0), Some(at(8, 1, 0))).await;
+    event(&store, 1, Some(matched), true).await;
+    clip(&store, 1, at(9, 0, 0), Some(at(9, 1, 0))).await;
+    clip(&store, 1, at(10, 0, 0), Some(at(10, 1, 0))).await;
+    let floor = Some(at(9, 30, 0));
+
+    let stats = store.cold_replica_stats(floor).await.unwrap();
+    let reported: i64 = store
+        .held_clips_state(floor)
+        .await
+        .unwrap()
+        .iter()
+        .map(|c| c.held_count)
+        .sum();
+    assert_eq!((stats.held_count, stats.held_bytes), (1, SIZE));
+    assert_eq!(reported, 1);
+    assert_eq!(stats.pending_count, 1, "the floor does not change pending");
+}
+
 // A clip from before the enrollment floor never uploads, so it must not count
 // as held, be announced, or hold back the watermark the cloud prunes against.
 #[tokio::test]
@@ -932,4 +957,112 @@ async fn held_state_and_announce_ignore_clips_before_the_enrollment_floor() {
         .map(|(clip, _, _)| clip.id)
         .collect();
     assert_eq!(due, vec![after]);
+}
+
+// ---------------------------------------------------------------------------
+// SPEC-249 — stills that missed a held clip's acknowledged announce.
+// ---------------------------------------------------------------------------
+
+/// A held clip on camera 1 announced as `announce` and acknowledged with
+/// `rejection`.
+async fn acked_held(
+    store: &Store,
+    started: DateTime<Utc>,
+    announce: &str,
+    rejection: Option<&str>,
+) -> i64 {
+    let id = clip(store, 1, started, Some(started + Duration::minutes(5))).await;
+    store.stamp_held_clip_announce(id, announce).await.unwrap();
+    store
+        .record_clip_announce_sent(id, started + Duration::hours(1))
+        .await
+        .unwrap();
+    store
+        .record_clip_announce_ack(announce, started + Duration::minutes(6), rejection)
+        .await
+        .unwrap();
+    id
+}
+
+async fn late_stills(
+    store: &Store,
+    since: DateTime<Utc>,
+    floor: Option<DateTime<Utc>>,
+) -> Vec<i64> {
+    store
+        .held_clips_announced_without_stills(32, since, floor)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|c| c.id)
+        .collect()
+}
+
+#[tokio::test]
+async fn an_acked_held_clip_without_stills_is_listed_for_late_stills() {
+    let (store, _dir) = open_store().await;
+    rule_matches(&store).await;
+    let unacked = clip(&store, 1, at(9, 0, 0), Some(at(9, 5, 0))).await;
+    let older = acked_held(&store, at(10, 0, 0), "h1", None).await;
+    let newer = acked_held(&store, at(11, 0, 0), "h2", None).await;
+    let with_stills = acked_held(&store, at(12, 0, 0), "h3", None).await;
+    store
+        .set_clip_stills_url(with_stills, "https://blob.test/s.stills")
+        .await
+        .unwrap();
+    assert_eq!(
+        late_stills(&store, at(0, 0, 0), None).await,
+        vec![newer, older],
+        "newest first; {unacked} is still the held loop's and {with_stills} has stills"
+    );
+}
+
+#[tokio::test]
+async fn one_older_than_the_window_is_not() {
+    let (store, _dir) = open_store().await;
+    rule_matches(&store).await;
+    acked_held(&store, at(10, 0, 0), "h1", None).await;
+    assert!(late_stills(&store, at(10, 5, 1), None).await.is_empty());
+}
+
+#[tokio::test]
+async fn one_before_the_enrollment_floor_is_not() {
+    let (store, _dir) = open_store().await;
+    rule_matches(&store).await;
+    acked_held(&store, at(10, 0, 0), "h1", None).await;
+    assert!(late_stills(&store, at(0, 0, 0), Some(at(10, 0, 1)))
+        .await
+        .is_empty());
+}
+
+#[tokio::test]
+async fn one_with_an_announce_error_is_not() {
+    let (store, _dir) = open_store().await;
+    rule_matches(&store).await;
+    acked_held(&store, at(10, 0, 0), "h1", Some("rejected")).await;
+    assert!(late_stills(&store, at(0, 0, 0), None).await.is_empty());
+}
+
+#[tokio::test]
+async fn storing_late_stills_reopens_the_announce() {
+    let (store, _dir) = open_store().await;
+    rule_matches(&store).await;
+    let a = acked_held(&store, at(10, 0, 0), "h1", None).await;
+    store
+        .set_clip_stills_url_and_reopen_announce(a, "https://blob.test/a.stills")
+        .await
+        .unwrap();
+    assert_eq!(announce_cols(&store, a).await, (None, None, 0, None));
+    let due = store
+        .held_clips_pending_cloud_announce(10, at(12, 0, 0), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        due.into_iter()
+            .map(|(c, stills, attempts)| (c.id, stills, attempts))
+            .collect::<Vec<_>>(),
+        vec![(a, Some("https://blob.test/a.stills".to_string()), 0)],
+        "clip_held is sent again with the stills"
+    );
+    assert!(late_stills(&store, at(0, 0, 0), None).await.is_empty());
 }

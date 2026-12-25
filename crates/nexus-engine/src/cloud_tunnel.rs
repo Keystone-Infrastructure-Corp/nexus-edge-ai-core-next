@@ -5631,6 +5631,39 @@ mod enrollment_wait_tests {
         }
     }
 
+    /// SPEC-249 — the backend API refuses the reserved `cloud` handle; the
+    /// tunnel writes its own row through the store, not that API.
+    #[tokio::test]
+    async fn the_tunnel_still_installs_its_own_cloud_row() {
+        let (store, _tmp) = fresh_store().await;
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["core.test".to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let enrollment = CloudEnrollment {
+            cert_pem: cert.pem(),
+            private_key_pem: key.serialize_pem(),
+            ca_chain_pem: cert.pem(),
+            ..sample_enrollment()
+        };
+        install_cloud_blob_backend(
+            &enrollment,
+            &store,
+            &Registry::new(),
+            &Arc::new(Notify::new()),
+            &Default::default(),
+            &Default::default(),
+        )
+        .await;
+        let rows = store.list_storage_backends().await.unwrap();
+        let row = rows
+            .iter()
+            .find(|r| r.handle == crate::cold_replicator::CLOUD_HANDLE)
+            .expect("the tunnel's row");
+        assert_eq!(row.kind, crate::cold_replicator::CLOUD_KIND);
+    }
+
     /// BUG-201 — `nexus-engine enroll` runs in its OWN process, so it can
     /// write the `cloud_enrollment` row but cannot signal this process's
     /// `enrollment_changed` Notify. Without the poll arm the wait loop

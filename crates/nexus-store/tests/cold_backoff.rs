@@ -159,7 +159,7 @@ async fn quarantine_removes_clip_from_pending_and_stats() {
 
     // Sanity: exactly one pending clip before quarantine.
     assert_eq!(
-        store.cold_replica_stats().await.unwrap().pending_count,
+        store.cold_replica_stats(None).await.unwrap().pending_count,
         1,
         "freshly-closed clip should count as pending"
     );
@@ -175,7 +175,7 @@ async fn quarantine_removes_clip_from_pending_and_stats() {
         "quarantined clip must be excluded from the pending set"
     );
     assert_eq!(
-        store.cold_replica_stats().await.unwrap().pending_count,
+        store.cold_replica_stats(None).await.unwrap().pending_count,
         0,
         "quarantined clip must not count toward the pending backlog"
     );
@@ -293,7 +293,10 @@ async fn migration_0043_requeues_only_rows_not_proven_bad() {
         .map(|c| c.id)
         .collect();
     assert_eq!(pending, vec![ids[0], ids[3]]);
-    assert_eq!(store.cold_replica_stats().await.unwrap().pending_count, 2);
+    assert_eq!(
+        store.cold_replica_stats(None).await.unwrap().pending_count,
+        2
+    );
 }
 
 #[tokio::test]

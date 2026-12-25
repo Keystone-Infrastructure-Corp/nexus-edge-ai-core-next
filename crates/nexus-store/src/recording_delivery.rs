@@ -1681,7 +1681,7 @@ mod tests {
             assert!(t.elapsed() < limit, "{mode:?} partitions {:?}", t.elapsed());
             assert_eq!(parts.len(), 20_000);
             let t = Instant::now();
-            let stats = store.cold_replica_stats().await.unwrap();
+            let stats = store.cold_replica_stats(None).await.unwrap();
             assert!(t.elapsed() < limit, "{mode:?} stats {:?}", t.elapsed());
             assert_eq!(stats.pending_count + stats.held_count, 20_000);
             if mode == UploadSelection::RuleMatches {

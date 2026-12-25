@@ -4376,8 +4376,18 @@ async fn get_storage(State(s): State<ApiState>) -> Result<Json<StorageResponse>,
         per_camera,
     };
 
+    // The floor decides the before-enrollment partition, so an unreadable
+    // enrollment yields no recording_delivery snapshot rather than a
+    // misclassified one. SPEC-249: the held figures take the same floor.
+    let enrollment = s.store.get_cloud_enrollment().await.inspect_err(|e| {
+        tracing::warn!(error = %e, "storage: get_cloud_enrollment failed; no recording_delivery");
+    });
+    let floor = enrollment
+        .as_ref()
+        .ok()
+        .and_then(|e| crate::cold_replicator::upload_floor(e.as_ref()));
     let policy = s.store.read_cold_replica().await?;
-    let stats = s.store.cold_replica_stats().await?;
+    let stats = s.store.cold_replica_stats(floor).await?;
     let cold = match policy.backend_handle.as_deref() {
         None => None,
         Some(handle) => {
@@ -4463,22 +4473,14 @@ async fn get_storage(State(s): State<ApiState>) -> Result<Json<StorageResponse>,
         preferred_active,
     };
 
-    // The floor decides the before-enrollment partition, so an unreadable
-    // enrollment yields no snapshot rather than a misclassified one.
-    let recording_delivery = match s.store.get_cloud_enrollment().await {
-        Ok(enrollment) => s
+    let recording_delivery = match enrollment {
+        Ok(_) => s
             .store
-            .recording_delivery_stats(
-                chrono::Utc::now,
-                crate::cold_replicator::upload_floor(enrollment.as_ref()),
-            )
+            .recording_delivery_stats(chrono::Utc::now, floor)
             .await
             .inspect_err(|e| tracing::warn!(error = %e, "storage: recording_delivery_stats failed"))
             .ok(),
-        Err(e) => {
-            tracing::warn!(error = %e, "storage: get_cloud_enrollment failed; no recording_delivery");
-            None
-        }
+        Err(_) => None,
     };
 
     Ok(Json(StorageResponse {
@@ -4678,7 +4680,9 @@ async fn put_storage_backend(
     if !is_valid_handle(&handle) {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
-            format!("handle '{handle}' must match ^[a-z0-9][a-z0-9_-]*$ and not be 'local'"),
+            format!(
+                "handle '{handle}' must match ^[a-z0-9][a-z0-9_-]*$ and not be a reserved handle ('local' or 'cloud')"
+            ),
         ));
     }
     // For cloud kinds, the API accepts either:
@@ -4801,6 +4805,13 @@ async fn delete_storage_backend(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     crate::auth::require_role::AdminContext(session): crate::auth::require_role::AdminContext,
 ) -> Result<StatusCode, ApiError> {
+    // SPEC-249 — the cloud tunnel owns this row.
+    if handle == crate::cold_replicator::CLOUD_HANDLE {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("backend '{handle}' is reserved for the cloud tunnel and cannot be deleted"),
+        ));
+    }
     // M6 Phase 4 Step 4.1 (tx-merge) — the DELETE and its audit
     // commit together. The pre-checks (local-handle reject,
     // active-cold replica, in-use motion_clips) run inside the
@@ -6084,7 +6095,8 @@ async fn get_admin_reid_status(State(s): State<ApiState>) -> Json<ReidStatusResp
 /// path-param check and `start_oauth`'s body-field check. Mirrors
 /// the regex documented in the admin-storage UI.
 fn is_valid_handle(s: &str) -> bool {
-    if s == "local" || s.is_empty() {
+    // SPEC-249 — the cloud tunnel owns `cloud` as the engine owns `local`.
+    if s == "local" || s == crate::cold_replicator::CLOUD_HANDLE || s.is_empty() {
         return false;
     }
     let mut chars = s.chars();
@@ -18686,6 +18698,75 @@ mod tests {
         assert_eq!(put_cold(app, body).await, StatusCode::OK);
     }
 
+    // SPEC-249 — the tunnel owns the `cloud` row, as the engine owns `local`.
+
+    async fn backend_kind(store: &Store, handle: &str) -> Option<String> {
+        store
+            .list_storage_backends()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|r| r.handle == handle)
+            .map(|r| r.kind)
+    }
+
+    #[tokio::test]
+    async fn put_backend_refuses_the_reserved_cloud_handle() {
+        let (app, store, dir) = cold_selection_app().await;
+        let (status, body) = cold_call(
+            &app,
+            Method::PUT,
+            "/api/v1/admin/storage/backends/cloud",
+            Some(serde_json::json!({ "kind": "lan", "config": { "root": dir.path() } })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("reserved"),
+            "{body}"
+        );
+        assert_eq!(
+            backend_kind(&store, "cloud").await.as_deref(),
+            Some("azure_blob")
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_backend_refuses_the_reserved_cloud_handle() {
+        let (app, store, _dir) = cold_selection_app().await;
+        let (status, body) = cold_call(
+            &app,
+            Method::DELETE,
+            "/api/v1/admin/storage/backends/cloud",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("reserved"),
+            "{body}"
+        );
+        assert_eq!(
+            backend_kind(&store, "cloud").await.as_deref(),
+            Some("azure_blob")
+        );
+    }
+
+    #[tokio::test]
+    async fn put_backend_refuses_the_reserved_local_handle() {
+        let (app, store, dir) = cold_selection_app().await;
+        let before = backend_kind(&store, "local").await;
+        let (status, body) = cold_call(
+            &app,
+            Method::PUT,
+            "/api/v1/admin/storage/backends/local",
+            Some(serde_json::json!({ "kind": "lan", "config": { "root": dir.path() } })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(backend_kind(&store, "local").await, before);
+    }
+
     #[tokio::test]
     async fn put_cold_stores_rule_matches_for_the_cloud_backend() {
         let (app, store, _dir) = cold_selection_app().await;
@@ -18753,6 +18834,67 @@ mod tests {
             Some(floor),
             "all -> all leaves the stamp"
         );
+    }
+
+    /// SPEC-249 — a clip from before the enrollment floor never uploads, so
+    /// the storage view does not count it as held.
+    #[tokio::test]
+    async fn the_storage_view_counts_held_clips_from_the_enrollment_floor() {
+        let (app, store, _dir) = cold_selection_app().await;
+        metered(&app).await;
+        store
+            .upsert_camera(&fleet_test_camera(1, "front"))
+            .await
+            .unwrap();
+        let at =
+            |h| chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 12, 1, h, 0, 0).unwrap();
+        for h in [9, 10] {
+            let id = store
+                .open_clip(&nexus_store::NewClip {
+                    camera_id: 1,
+                    started_at: at(h),
+                    hot_path: format!("cam1/{h}.mp4"),
+                    codec: "h264".into(),
+                    container: "mp4".into(),
+                    hot_handle: "local".into(),
+                    frame_width: 960,
+                    frame_height: 540,
+                })
+                .await
+                .unwrap();
+            let close = nexus_store::ClipClose {
+                ended_at: at(h) + chrono::Duration::minutes(1),
+                duration_ms: 60_000,
+                size_bytes: 1_000,
+                hot_path: None,
+                sha256: Some("a".repeat(64)),
+            };
+            store.close_clip(id, &close).await.unwrap();
+        }
+        // The store stamps `enrolled_at` itself; a keep-history cutoff sets an
+        // earlier floor, between the two held clips.
+        store
+            .set_cloud_enrollment(&nexus_store::cloud::CloudEnrollment {
+                core_id: "11111111-2222-3333-4444-555555555555".into(),
+                gateway_url: "wss://gateway.test/v1/tunnel".into(),
+                cert_pem: "cert".into(),
+                private_key_pem: "key".into(),
+                ca_chain_pem: "ca".into(),
+                entitlement_jwt: "eyJ.fake.jwt".into(),
+                signing_key_pem: None,
+                signing_kid: None,
+                enrolled_at: chrono::Utc::now(),
+                attach_replay_after: Some(at(9) + chrono::Duration::minutes(30)),
+                server_cert_pem: None,
+                server_private_key_pem: None,
+                ssh_ca_public_key: None,
+            })
+            .await
+            .unwrap();
+
+        let (status, body) = cold_call(&app, Method::GET, "/api/v1/storage", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["cold"]["held_count"], 1, "{body}");
     }
 
     #[tokio::test]

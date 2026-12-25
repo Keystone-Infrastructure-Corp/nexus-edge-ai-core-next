@@ -81,7 +81,8 @@ pub(super) async fn start_oauth(
     if !is_valid_handle(&handle) {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
-            "handle must match ^[a-z0-9][a-z0-9_-]*$ and not be 'local'".to_string(),
+            "handle must match ^[a-z0-9][a-z0-9_-]*$ and not be a reserved handle ('local' or 'cloud')"
+                .to_string(),
         ));
     }
 

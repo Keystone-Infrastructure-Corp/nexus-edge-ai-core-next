@@ -1251,8 +1251,12 @@ impl Store {
     /// [`ColdReplicaStats`] for field semantics. Single SUM/COUNT
     /// pass with conditional-aggregate filters so it stays O(n) over
     /// the table (no per-bucket subqueries).
-    pub async fn cold_replica_stats(&self) -> Result<ColdReplicaStats, StoreError> {
-        // `pending_count` and `held_*` are the same unselected-or-selected split.
+    pub async fn cold_replica_stats(
+        &self,
+        floor: Option<DateTime<Utc>>,
+    ) -> Result<ColdReplicaStats, StoreError> {
+        // `pending_count` and `held_*` are the same unselected-or-selected
+        // split; SPEC-249: only `held_*` take the floor, as the held report does.
         let row = sqlx::query(&format!(
             "WITH c AS (
                 SELECT *,
@@ -1262,16 +1266,17 @@ impl Store {
                         AND hot_handle IS NOT NULL
                         AND hot_path IS NOT NULL
                         AND cold_quarantined = 0) AS queued,
+                       ({HELD_WHERE}) AS held_queued,
                        {SELECTED_GATE} AS selected
                   FROM motion_clips
              )
              SELECT
-                COUNT(*) FILTER (WHERE queued AND selected)       AS pending_count,
-                COUNT(*) FILTER (WHERE queued AND NOT selected)   AS held_count,
+                COUNT(*) FILTER (WHERE queued AND selected)            AS pending_count,
+                COUNT(*) FILTER (WHERE held_queued AND NOT selected)   AS held_count,
                 COALESCE(
-                    SUM(size_bytes) FILTER (WHERE queued AND NOT selected),
+                    SUM(size_bytes) FILTER (WHERE held_queued AND NOT selected),
                     0
-                )                                                 AS held_bytes,
+                )                                                      AS held_bytes,
                 COUNT(*) FILTER (WHERE cold_handle IS NOT NULL)   AS replicated_count,
                 COUNT(*) FILTER (
                     WHERE cold_handle IS NOT NULL
@@ -1283,6 +1288,7 @@ impl Store {
                 )                                                 AS lifetime_uploaded_bytes
               FROM c"
         ))
+        .bind(floor.map(|f| f.to_rfc3339()))
         .fetch_one(&self.pool)
         .await?;
         Ok(ColdReplicaStats {
@@ -1550,6 +1556,58 @@ impl Store {
             .bind(clip_id)
             .execute(&self.pool)
             .await?;
+        if res.rows_affected() == 0 {
+            return Err(StoreError::NotFound(format!("motion_clip id={clip_id}")));
+        }
+        Ok(())
+    }
+
+    /// SPEC-249 — held clips whose `clip_held` was acknowledged without a
+    /// stills URL and that ended at or after `since`, newest first.
+    pub async fn held_clips_announced_without_stills(
+        &self,
+        limit: i64,
+        since: DateTime<Utc>,
+        floor: Option<DateTime<Utc>>,
+    ) -> Result<Vec<ClipRow>, StoreError> {
+        let rows = sqlx::query(&format!(
+            "{CLIP_SELECT_COLUMNS_BASE}
+              WHERE {HELD_WHERE} AND NOT {SELECTED_GATE}
+                AND cloud_blob_url IS NULL
+                AND cloud_stills_url IS NULL
+                AND cloud_announced_at IS NOT NULL
+                AND cloud_announce_error IS NULL
+                AND ended_at >= ?2
+                AND (cloud_announce_core_id IS NULL
+                     OR cloud_announce_core_id = (SELECT core_id FROM cloud_enrollment WHERE id = 1))
+              ORDER BY ended_at DESC
+              LIMIT ?3"
+        ))
+        .bind(floor.map(|f| f.to_rfc3339()))
+        .bind(since.to_rfc3339())
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(clip_row_from_row).collect()
+    }
+
+    /// SPEC-249 — store late stills and reopen the held clip's announce in
+    /// one statement, so a stored URL is always announced again.
+    pub async fn set_clip_stills_url_and_reopen_announce(
+        &self,
+        clip_id: ClipId,
+        url: &str,
+    ) -> Result<(), StoreError> {
+        let res = sqlx::query(
+            "UPDATE motion_clips
+                SET cloud_stills_url = ?, cloud_announced_at = NULL,
+                    cloud_announce_attempts = 0, cloud_announce_next_at = NULL
+              WHERE id = ?",
+        )
+        .bind(url)
+        .bind(clip_id)
+        .execute(&self.pool)
+        .await?;
         if res.rows_affected() == 0 {
             return Err(StoreError::NotFound(format!("motion_clip id={clip_id}")));
         }
