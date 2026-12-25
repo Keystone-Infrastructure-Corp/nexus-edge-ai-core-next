@@ -351,13 +351,16 @@ fn find_alerted(
     now: Instant,
     realert_after_ms: u64,
 ) -> Option<usize> {
-    if let Some(i) = memory
-        .iter()
-        .position(|e| e.track_ids.contains(&o.track_id))
-    {
+    let group = label_group(&o.label);
+    // A camera restart resets the tracker's ids, so an id counts only for a
+    // same-group entry seen within the moved window.
+    if let Some(i) = memory.iter().position(|e| {
+        e.track_ids.contains(&o.track_id)
+            && e.label_group == group
+            && now.saturating_duration_since(e.last_seen) <= MOVED_MATCH_WINDOW
+    }) {
         return Some(i);
     }
-    let group = label_group(&o.label);
     let (cx, cy) = b.center();
     memory
         .iter()
@@ -2328,6 +2331,54 @@ mod tests {
             .map(|i| i * 3)
             .collect();
         assert_eq!(fired, vec![0, 12, 24], "minutes at which it alerted");
+    }
+
+    /// A camera restart resets the tracker's ids, so an id seen long ago or
+    /// under another label is not proof of the same object.
+    #[test]
+    fn object_scope_a_reused_track_id_elsewhere_after_a_gap_is_new() {
+        let ev = object_scope(600_000, 0);
+        let base = Instant::now();
+        assert_eq!(
+            alerts_at(
+                &ev,
+                base,
+                0,
+                &[thing(3, "person", 100.0, 100.0, 200.0, 300.0)]
+            ),
+            1
+        );
+        assert_eq!(
+            alerts_at(
+                &ev,
+                base,
+                60_000,
+                &[thing(3, "vehicle.car", 600.0, 600.0, 800.0, 700.0)]
+            ),
+            1,
+            "another label under the old id"
+        );
+        assert_eq!(
+            alerts_at(
+                &ev,
+                base,
+                120_000,
+                &[thing(3, "person", 700.0, 100.0, 800.0, 300.0)]
+            ),
+            1,
+            "the same label elsewhere after the window"
+        );
+    }
+
+    /// Ruling: with `realert_after_ms: 0` a static entry matches its box until
+    /// it is evicted, so a later object parked on the same box stays hidden.
+    #[test]
+    fn object_scope_realert_zero_keeps_a_static_box_without_a_time_limit() {
+        let ev = object_scope(0, 0);
+        let base = Instant::now();
+        let car = |id| thing(id, "vehicle.car", 100.0, 100.0, 300.0, 200.0);
+        assert_eq!(alerts_at(&ev, base, 0, &[car(1)]), 1);
+        assert_eq!(alerts_at(&ev, base, 3_600_000, &[car(2)]), 0);
     }
 
     #[test]
