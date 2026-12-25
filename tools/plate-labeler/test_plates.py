@@ -183,7 +183,18 @@ class CheckSplitAfterSplit(TempData):
         write(self.data, "passes.csv", passes + [pass_row("p3", "site-a", "", readable="0")])
         problems = plates.check_split(self.data)
         self.assertEqual(len(problems), 1)
-        self.assertIn("2 passes were answered after the last split", problems[0])
+        self.assertIn("2 answered passes have no part; run split", problems[0])
+
+    def test_reports_one_line_counting_crops_added_after_the_last_split(self):
+        write(self.data, "passes.csv", [pass_row("p1", "site-a", "ABC1234", part="test")])
+        write(self.data, "crops.csv", [{"crop_id": "c1", "site": "site-b", "plate": "KLM5555", "frame": "f1"}])
+        with contextlib.redirect_stdout(io.StringIO()):
+            plates.split(self.data, "site-t", 0.5)
+        self.assertEqual(plates.check_split(self.data), [])
+        crops = plates.read_rows(self.data / "crops.csv")[1]
+        crops.append({"crop_id": "c2", "site": "site-b", "plate": "ABC1234", "frame": "f1", "part": ""})
+        write(self.data, "crops.csv", crops)
+        self.assertEqual(plates.check_split(self.data), ["1 crops have no part; run split"])
 
 
 def line(lines, label):

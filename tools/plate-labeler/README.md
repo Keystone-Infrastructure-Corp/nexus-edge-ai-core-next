@@ -202,8 +202,8 @@ python3 tools/plate-labeler/plates.py check-split --data <data>
 
 Exits non-zero and lists the plates when any folded plate is in more than one of
 `train`, `dev` and `test`, or when a training crop comes from the test-only site.
-It also prints one line with the count of passes answered after the last split
-(they have no `part` yet); run `split` again to place them.
+It also prints one line with the count of answered passes that have no `part` and one
+with the count of crops that have no `part`; run `split` to place them.
 
 ### Progress: `plates.py stats`
 

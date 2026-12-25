@@ -132,7 +132,7 @@ def split(data, test_only_site, dev_share):
 
 
 def check_split(data):
-    """Lines naming each folded plate in more than one part and each training crop from the test-only site."""
+    """Lines naming each folded plate in more than one part and each training crop from the test-only site, then a count of answered passes and of crops with no part."""
     parts = defaultdict(set)
     unsplit = 0
     for r in read_rows(data / "passes.csv")[1]:
@@ -149,7 +149,10 @@ def check_split(data):
     problems += [f"training crop {r['crop_id']} is from the test-only site"
                  for r in crops if r.get("part") == "train" and r["site"] == site]
     if unsplit:
-        problems.append(f"{unsplit} passes were answered after the last split; run split again")
+        problems.append(f"{unsplit} answered passes have no part; run split")
+    unplaced = sum(r.get("part") not in ("train", "excluded") for r in crops)
+    if unplaced:
+        problems.append(f"{unplaced} crops have no part; run split")
     return problems
 
 
