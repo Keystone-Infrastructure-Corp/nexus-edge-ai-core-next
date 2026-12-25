@@ -30,7 +30,13 @@
   // The image is shown at its natural size, so a click offset is a full-resolution pixel.
   const $ = (id) => document.getElementById(id);
   const img = $("frame"), view = $("view"), status = $("status"), plate = $("plate"), state = $("state");
-  let mode = "", item = null, clicks = [];
+  let mode = "", item = null, clicks = [], frameT = 0;
+  // Until the requested frame has loaded, the picture on screen is not the one at `frameT`: clicks and answers wait.
+  function notReady() {
+    if (img.complete && img.naturalWidth > 0) return false;
+    say("Wait for the frame to load.", true);
+    return true;
+  }
 
   function say(text, error) {
     status.textContent = text;
@@ -67,6 +73,7 @@
   }
 
   function showFrame(t) {
+    frameT = t;
     $("seconds").textContent = t.toFixed(2);
     img.src = "/frame?id=" + encodeURIComponent(item.pass_id || item.crop_id) + "&t=" + t;
   }
@@ -123,7 +130,7 @@
   });
 
   img.addEventListener("click", async (e) => {
-    if (mode !== "passes" || !item) return;
+    if (mode !== "passes" || !item || notReady()) return;
     if (clicks.length === 2) {
       clicks = [];
       clearMarks();
@@ -132,7 +139,7 @@
                  Math.round(e.offsetY * img.naturalHeight / img.clientHeight)]);
     point(e.offsetX, e.offsetY);
     if (clicks.length === 1) return say("Left edge marked; click the right edge.");
-    const t = Number($("time").value);
+    const t = frameT;
     say("Asking for a proposal...");
     // Every new selection and every new pass replaces `clicks`, so a late answer to an earlier one is dropped.
     const asked = clicks;
@@ -157,7 +164,7 @@
   });
 
   async function submit(readable) {
-    if (!item) return;
+    if (!item || notReady()) return;
     let body;
     if (mode === "crops") {
       const typed = plate.value.toUpperCase().replace(/[^A-Z0-9]/g, "");
@@ -168,7 +175,7 @@
       if (mode === "passes") {
         body.state = state.value;
         if (clicks.length === 2) {
-          Object.assign(body, { t: Number($("time").value), x1: clicks[0][0], y1: clicks[0][1],
+          Object.assign(body, { t: frameT, x1: clicks[0][0], y1: clicks[0][1],
                                 x2: clicks[1][0], y2: clicks[1][1] });
         } else if (readable) {
           return say("Click the left and right plate edges first.", true);

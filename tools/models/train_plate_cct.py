@@ -80,7 +80,8 @@ def build_dataset(data, out):
     lists = {"train": [], "val": []}
     folded, dropped = set(), 0
     (out / "crops").mkdir(parents=True, exist_ok=True)
-    frames = {}
+    # One decoded frame is held: crops.csv lists a frame's crops together, and every frame at once would not fit in memory.
+    held = frame = None
     for r in plates.read_rows(data / "crops.csv")[1]:
         raw = r.get("plate") or ""
         if r.get("part") != "train" or not raw:
@@ -90,11 +91,10 @@ def build_dataset(data, out):
         if not plate or len(plate) > SLOTS or plate != raw.upper():
             dropped += 1
             continue
-        if r["frame"] not in frames:
-            frames[r["frame"]] = cv2.imread(str(data / "frames" / r["frame"]))
-            if frames[r["frame"]] is None:
+        if r["frame"] != held:
+            held, frame = r["frame"], cv2.imread(str(data / "frames" / r["frame"]))
+            if frame is None:
                 raise SystemExit(f"cannot read frames/{r['frame']}")
-        frame = frames[r["frame"]]
         x1, y1, x2, y2 = (round(float(r[k])) for k in ("x1", "y1", "x2", "y2"))
         name = f"crops/{r['crop_id']}.png"
         cv2.imwrite(str(out / name), frame[max(0, y1) : y2, max(0, x1) : x2])

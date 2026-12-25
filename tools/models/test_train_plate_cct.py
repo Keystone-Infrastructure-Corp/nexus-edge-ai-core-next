@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import weakref
 from pathlib import Path
 from unittest import mock
 
@@ -108,6 +109,34 @@ class Build(unittest.TestCase):
             tp.build_dataset(data, self.out)
         self.assertTrue(any(p.endswith("crops.csv") for p in opened))
         self.assertFalse(any(p.endswith("passes.csv") for p in opened))
+
+    def test_one_decoded_frame_is_held_at_a_time(self):
+        # Three frames with two crops each; thousands of decoded frames held at once would not fit in memory.
+        data = make_data(self, [(f"c{i}", f"ABC{i}234", "train") for i in range(6)])
+        rows = listed(data, "crops.csv")
+        for i, r in enumerate(rows):
+            r["frame"] = f"f-{i // 2}.jpg"
+            shutil.copy(data / "frames" / "f-00001.jpg", data / "frames" / r["frame"])
+        with open(data / "crops.csv", "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, COLUMNS)
+            w.writeheader()
+            w.writerows(rows)
+        decoded, alive = [], []
+        real_read, real_write = cv2.imread, cv2.imwrite
+
+        def read(path):
+            img = real_read(path)
+            decoded.append(weakref.ref(img))
+            return img
+
+        def write(path, crop):
+            alive.append(sum(ref() is not None for ref in decoded))
+            return real_write(path, crop)
+
+        with mock.patch.object(tp.cv2, "imread", read), mock.patch.object(tp.cv2, "imwrite", write):
+            tp.build_dataset(data, self.out)
+        self.assertEqual(len(decoded), 3)  # crops of one frame are listed together: each frame is decoded once
+        self.assertEqual(max(alive), 1)
 
 
 class StaleSplit(unittest.TestCase):
