@@ -329,19 +329,23 @@ impl InferenceRouter {
             let mut low_model = base_model.clone();
             low_model.input_width = dw;
             low_model.input_height = dh;
-            let key = LayerKey::from_model(&low_model);
+            let mut key = LayerKey::from_model(&low_model);
             if layers.contains_key(&key) {
                 continue;
             }
-            let derived = with_floor(derive_inference_cfg(default_cfg, &low_model), &key);
+            let mut derived = with_floor(derive_inference_cfg(default_cfg, &low_model), &key);
             if let Err(why) = refuse_unrunnable_size(&derived) {
                 warn!(
                     key = %key.display(),
                     camera_id = cam.id,
-                    "router: low-res layer {why}; camera uses the nano layer at that shape \
-                     if one is built, else stays on its high-res detector"
+                    "router: low-res layer {why}; ignoring size `s`, it runs size `n` at that shape"
                 );
-                continue;
+                to_nano(&mut derived.model);
+                key = LayerKey::from_model(&derived.model);
+                if layers.contains_key(&key) {
+                    continue;
+                }
+                derived = with_floor(derived, &key);
             }
             match build_with_context(&derived, &ctx) {
                 Ok(layer) => {
@@ -433,7 +437,7 @@ impl InferenceRouter {
     }
 
     /// The camera's E3 low-res layer, when it asked for one and it built; a
-    /// small camera whose low-res shape was refused uses nano there.
+    /// small camera whose low-res shape was refused runs nano there.
     fn low_res_key(&self, cam: &CameraConfig) -> Option<LayerKey> {
         let key = LayerKey {
             input_w: cam.behavior.detector_downscale_to_width?,
@@ -1128,6 +1132,30 @@ mod tests {
         }
     }
 
+    /// The other way round: the refused small override asks for less, so it
+    /// lowers the shared nano floor and keeps what it asked for.
+    #[tokio::test]
+    async fn a_refused_small_override_lowers_the_nano_floor_in_either_order() {
+        let cfg = cfg_with_kind("mock");
+        let mut loose_small = override_cam(1, 0.20, 640);
+        if let Some(m) = loose_small.detector.model_override.as_mut() {
+            m.size = nexus_config::DetectorSize::S;
+        }
+        let strict = override_cam(2, 0.95, 640);
+        for cams in [
+            vec![loose_small.clone(), strict.clone()],
+            vec![strict.clone(), loose_small.clone()],
+        ] {
+            let router = InferenceRouter::build(&cfg, &cams).unwrap();
+            assert_eq!(detection_count(&router, &loose_small).await, 1);
+            assert_eq!(detection_count(&router, &strict).await, 0);
+            assert_eq!(
+                router.score_thresholds_for_camera(&loose_small),
+                Some((0.20, 0.20))
+            );
+        }
+    }
+
     /// An override that resolves to the DEFAULT layer's identity still gets
     /// its own threshold, lower or higher than `inference.model`'s.
     #[tokio::test]
@@ -1527,6 +1555,19 @@ mod tests {
         c.behavior.detector_downscale_to_height = Some(288);
         let router = InferenceRouter::build(&yolo_host(pack.path(), "cpu"), &[c.clone()]).unwrap();
         assert_eq!(router.main_size(&c), nexus_config::DetectorSize::S);
+        assert!(router.detector_for_camera_low_res(&c).is_some());
+
+        // A low-res shape no other camera uses gets its own nano layer.
+        let pack = tempfile::tempdir().unwrap();
+        std::fs::write(pack.path().join("yolo26s_1536x864.onnx"), b"").unwrap();
+        let mut c = with_override(2, small(1536, 864));
+        c.behavior.detector_downscale_to_width = Some(1024);
+        c.behavior.detector_downscale_to_height = Some(576);
+        let router = InferenceRouter::build(&yolo_host(pack.path(), "cpu"), &[c.clone()]).unwrap();
+        assert_eq!(
+            router.layer_keys(),
+            ["yolo@512x288", "yolo@1024x576", "yolo:s@1536x864"]
+        );
         assert!(router.detector_for_camera_low_res(&c).is_some());
     }
 }
