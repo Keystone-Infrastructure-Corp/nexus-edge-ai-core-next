@@ -290,6 +290,16 @@ iou_threshold = 0.30
 # proximity_radius_box_multiplier = 1.5
 # tool_proximity_radius_box_multiplier = 1.0
 
+# SPEC-263 never-moved filter, on every camera. Marks a track static once
+# its box has overlapped its first box (IoU >= min_iou) for after_secs, and
+# remembers that box in memory for memory_ttl_secs so a track born again on
+# it is marked at birth. enabled = false restores the earlier behaviour.
+# [tracker.unmoved_object]
+# enabled = true
+# after_secs = 120.0
+# min_iou = 0.8
+# memory_ttl_secs = 86400
+
 # -----------------------------------------------------------------
 # Rules — CEL.
 # -----------------------------------------------------------------

@@ -124,10 +124,13 @@ pub struct CameraFrameStats {
     /// mean per-cascade latency.
     pub tile_inference_ms_total: u64,
     /// SPEC-263: tracks the never-moved filter marked static on the latest
-    /// analysed frame.
+    /// analysed frame. Counts marks, not distinct objects: a track the
+    /// parking-lot filter had already marked is included.
     pub unmoved_marked: u32,
-    /// SPEC-263: tracks the never-moved filter has newly marked static
-    /// since this camera was last (re)spawned.
+    /// SPEC-263: marks the never-moved filter has newly made since this
+    /// camera was last (re)spawned. Counts marks, not distinct objects: one
+    /// is added for every newly marked track, including a track marked at
+    /// birth from the filter's memory of a fixture's box.
     pub unmoved_marked_total: u64,
 }
 

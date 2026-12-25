@@ -3254,9 +3254,13 @@ struct CameraFrameStatsView {
     /// Distinct from `frames_dropped`, which is the motion gate doing its job.
     frames_backpressure_dropped: u64,
     /// SPEC-263 — tracks the never-moved filter marked static on the latest
-    /// analysed frame, and how many it has newly marked since the camera
-    /// was last (re)spawned.
+    /// analysed frame. Counts marks, not distinct objects: a track the
+    /// parking-lot filter had already marked is included.
     unmoved_marked: u32,
+    /// SPEC-263 — marks the never-moved filter has newly made since the
+    /// camera was last (re)spawned. Counts marks, not distinct objects: one
+    /// is added for every newly marked track, including a track marked at
+    /// birth from the filter's memory of a fixture's box.
     unmoved_marked_total: u64,
     /// Frames per second that reached the tracker: the rate association
     /// and the rules work at, as opposed to the source rate in `fps_ema`.
@@ -10832,6 +10836,12 @@ mod tests {
                     entry.read_to_string(&mut body).unwrap();
                     let rows: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
                     let row = rows.iter().find(|r| r["camera_id"] == id).unwrap();
+                    // SPEC-263 — the never-moved filter's counters are exported.
+                    assert!(
+                        row.get("unmoved_marked").is_some()
+                            && row.get("unmoved_marked_total").is_some(),
+                        "no unmoved-object counters: {row}"
+                    );
                     return row
                         .get("recording_activity_trace")
                         .cloned()
