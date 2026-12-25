@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import cv2
 import numpy as np
@@ -49,6 +50,11 @@ class DecodeRecoversTheBox(unittest.TestCase):
     def test_raw_head_keeps_separate_boxes_best_first(self):
         got = pm.decode([raw_head([(200, 100, 80, 20, 0.6), (600, 300, 80, 20, 0.9)])])
         self.assertEqual([round(b[4], 2) for b in got], [0.9, 0.6])
+
+    def test_transposed_raw_head_is_read_like_the_engine_does(self):
+        got = pm.decode([raw_head([(200, 100, 80, 20, 0.9)]).transpose(0, 2, 1)])
+        self.assertEqual(len(got), 1)
+        np.testing.assert_allclose(got[0], (160, 90, 240, 110, 0.9), rtol=1e-6)
 
     def test_two_output_rows_are_read_as_corners(self):
         protos = np.zeros((1, 32, 216, 384), np.float32)
@@ -155,12 +161,67 @@ class HarvestOneClip(unittest.TestCase):
             self.assertEqual(got[0], {**{k: "" for k in got[0]}, "crop_id": "old-1", "note": "keep"})
             new = got[1:]
             self.assertEqual(len(new), 2)
-            self.assertEqual([r["t"] for r in new], ["0", "1"])
+            self.assertEqual([r["t"] for r in new], ["0.0", "1.0"])
             r = new[0]
             self.assertEqual((r["site"], r["camera"], r["clip"]), ("site-a", "cam-1", "site-a/cam-1/c.avi"))
             self.assertEqual((r["x1"], r["y1"], r["x2"], r["y2"], r["score"]), ("272", "100", "352", "140", "0.9"))
             self.assertEqual(cv2.imread(str(data / "frames" / r["frame"])).shape, (864, 1536, 3))
             self.assertEqual(cv2.imread(str(data / "crops" / f"{r['crop_id']}.jpg")).shape, (50, 100, 3))
+
+
+def write_clip(path, fps, frames, size=(1440, 1080)):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    w = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"MJPG"), fps, size)
+    assert w.isOpened(), "no MJPG writer"
+    for _ in range(frames):
+        w.write(np.full((size[1], size[0], 3), 128, np.uint8))
+    w.release()
+
+
+def csv_rows(data):
+    with open(data / "crops.csv", newline="") as f:
+        return list(csv.DictReader(f))
+
+
+class HarvestFixes(unittest.TestCase):
+    def test_t_is_the_clip_second_of_the_sampled_frame(self):
+        with tempfile.TemporaryDirectory() as d:
+            data = Path(d)
+            clip = data / "clips" / "site-a" / "cam-1" / "c.avi"
+            write_clip(clip, 12.5, 25)  # every 12th frame: 0, 12, 24
+            plate_harvest.harvest_clip(data, clip, lambda img: [(272, 100, 352, 140, 0.9)])
+            self.assertEqual([r["t"] for r in csv_rows(data)], ["0.0", "0.96", "1.92"])
+
+    def test_frame_image_is_written_once_for_many_boxes(self):
+        with tempfile.TemporaryDirectory() as d:
+            data = Path(d)
+            clip = data / "clips" / "site-a" / "cam-1" / "c.avi"
+            write_clip(clip, 5, 1)
+            boxes = [(272, 100, 352, 140, 0.9), (400, 100, 500, 140, 0.8), (600, 100, 700, 140, 0.7)]
+            with mock.patch.object(cv2, "imwrite", wraps=cv2.imwrite) as iw:
+                self.assertEqual(plate_harvest.harvest_clip(data, clip, lambda img: boxes), 3)
+            frames = [c for c in iw.call_args_list if "frames" in str(c.args[0])]
+            self.assertEqual(len(frames), 1)
+
+    def test_box_is_clamped_to_the_picture_before_the_width_check(self):
+        with tempfile.TemporaryDirectory() as d:
+            data = Path(d)
+            clip = data / "clips" / "site-a" / "cam-1" / "c.avi"
+            write_clip(clip, 5, 1)  # 4:3: picture spans x 192..1344 of the analysis frame
+            boxes = [(150, 100, 260, 140, 0.9), (150, 100, 300, 140, 0.8)]  # 68 px and 108 px inside
+            self.assertEqual(plate_harvest.harvest_clip(data, clip, lambda img: boxes), 1)
+            r = csv_rows(data)[0]
+            self.assertEqual((r["x1"], r["x2"]), ("192", "300"))
+
+    def test_clip_outside_site_camera_folders_exits_with_a_message(self):
+        with tempfile.TemporaryDirectory() as d:
+            data = Path(d)
+            for rel in ("c.avi", "site-a/c.avi"):
+                clip = data / "clips" / rel
+                write_clip(clip, 5, 1)
+                with self.assertRaises(SystemExit) as cm:
+                    plate_harvest.harvest_clip(data, clip, lambda img: [])
+                self.assertIn("clips/<site>/<camera>/", str(cm.exception))
 
 
 if __name__ == "__main__":

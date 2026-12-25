@@ -52,16 +52,19 @@ def decode(outputs):
       coefficients, already suppressed (crates/nexus-inference/src/yoloe.rs, path (b));
     - one output `[1, 300, 6]`: the end-to-end head, rows of x1, y1, x2, y2, score, class,
       already suppressed (the 6-column end2end output0 in crates/nexus-inference/src/yolo.rs);
-    - one output `[1, 4+C, N]`: the raw head, columns of cx, cy, w, h and one score per class
-      (crates/nexus-inference/src/yoloe.rs, path (a)); the best class score is the box score,
-      then the score floor and non-maximum suppression."""
+    - one output `[1, 4+C, N]` or its transpose `[1, N, 4+C]`: the raw head, cx, cy, w, h and one
+      score per class (crates/nexus-inference/src/yoloe.rs, path (a)); the best class score is the
+      box score, then the score floor and non-maximum suppression. The orientation follows
+      orient_pred_rows in crates/nexus-inference/src/detectors.rs: the larger axis is the anchors."""
     first = outputs[0][0]
     if len(outputs) >= 2 or first.shape[-1] == 6:
         keep = first[first[:, 4] >= SCORE_FLOOR]
         keep = keep[np.argsort(-keep[:, 4], kind="stable")]
         return [tuple(float(v) for v in r[:5]) for r in keep]
-    cx, cy, w, h = first[:4]
-    score = first[4:].max(axis=0)
+    if first.shape[0] < first.shape[1]:
+        first = first.T  # now [N, 4+C]
+    cx, cy, w, h = first[:, :4].T
+    score = first[:, 4:].max(axis=1)
     xywh = np.stack([cx - w / 2, cy - h / 2, w, h], axis=1)
     idx = np.asarray(cv2.dnn.NMSBoxes(xywh.tolist(), score.tolist(), SCORE_FLOOR, NMS_IOU)).reshape(-1)
     idx = sorted(idx, key=lambda i: -score[i])

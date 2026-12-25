@@ -376,6 +376,13 @@ def main() -> int:
         help="Do not touch models-manifest.json; only write the ONNX file(s).",
     )
     args = parser.parse_args()
+    # Without a private output path the export would overwrite the shipped files the manifest describes.
+    if args.no_manifest and (
+        args.output is None
+        or args.all_static
+        or args.output.resolve().is_relative_to(MODELS_DIR.resolve())
+    ):
+        parser.error("--no-manifest needs --output outside models/ and no --all-static")
 
     explicit_single = (
         any(arg.startswith("--shape") for arg in sys.argv[1:])

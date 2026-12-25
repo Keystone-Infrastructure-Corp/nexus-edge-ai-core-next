@@ -58,6 +58,27 @@ class MainManifestFlag(unittest.TestCase):
             self.assertEqual(entry["artifacts"][0]["sha256"], gen.sha256_file(out))
 
 
+class NoManifestRefusals(unittest.TestCase):
+    def refused(self, extra, out_rel):
+        with tempfile.TemporaryDirectory() as d:
+            models = Path(d) / "models"
+            models.mkdir()
+            args = [a.replace("OUT", str(Path(d) / out_rel)) for a in extra]
+            with mock.patch.object(sys, "stderr"), self.assertRaises(SystemExit) as cm:
+                MainManifestFlag.run_main(self, models, args + ["--no-manifest"])
+            self.assertEqual(cm.exception.code, 2)
+            self.assertEqual(list(Path(d).rglob("*.onnx")), [])
+
+    def test_without_output(self):
+        self.refused([], "x")
+
+    def test_with_all_static(self):
+        self.refused(["--output", "OUT", "--all-static"], "private/p.onnx")
+
+    def test_output_inside_models_dir(self):
+        self.refused(["--output", "OUT"], "models/p.onnx")
+
+
 class PlatePromptFile(unittest.TestCase):
     def test_reads_as_one_prompt(self):
         self.assertEqual(gen.read_prompts(PLATE_PROMPTS), ["license plate"])
