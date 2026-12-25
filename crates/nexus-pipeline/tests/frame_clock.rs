@@ -23,7 +23,7 @@ use futures::StreamExt;
 use nexus_bus::{topic, BroadcastBus, Bus, BusExt};
 use nexus_config::{
     CameraBehavior, CameraConfig, ClipsConfig, RuleConfig, RuleDebounce, RuleGates, RulePredicate,
-    RulesConfig, StoreConfig, TrackerBackendKind, TrackerConfig,
+    RulesConfig, StoreConfig, TrackerBackendKind, TrackerConfig, UnmovedObjectConfig,
 };
 use nexus_inference::{Detector, InferenceError};
 use nexus_pipeline::cache::LatestFrameCache;
@@ -406,6 +406,11 @@ async fn run(s: Scenario) -> Outcome {
     let low = s.low_res.then(people);
     let tracker_cfg = TrackerConfig {
         backend: s.tracker,
+        // The scenarios hold one still track for minutes to test the clock; the SPEC-263 filter would end it at its allowance.
+        unmoved_object: UnmovedObjectConfig {
+            enabled: false,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let tiling = cam.behavior.effective_tiling(512, "yolo");

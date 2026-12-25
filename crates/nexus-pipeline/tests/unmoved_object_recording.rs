@@ -416,6 +416,17 @@ async fn a_fixture_stops_holding_the_clip_open() {
     )
     .await;
 
+    let fired = o.alerts_ms("any_vehicle");
+    assert!(
+        fired.iter().all(|&ms| ms < ALLOWANCE_MS),
+        "fired after the allowance: {:?}",
+        fired
+            .iter()
+            .filter(|&&ms| ms >= ALLOWANCE_MS)
+            .take(5)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(o.alerts_ms("any_vehicle_once"), vec![0], "fires once");
     assert_eq!(o.clips.len(), 1, "one clip: {:?}", o.clips);
     let (opened, closed) = o.clips[0];
     assert_eq!(opened, 0, "the clip opens at birth");
@@ -434,17 +445,6 @@ async fn a_fixture_stops_holding_the_clip_open() {
         rows.iter().all(|r| r.captured_at <= died.captured_at),
         "no fixture row after its died row"
     );
-    let fired = o.alerts_ms("any_vehicle");
-    assert!(
-        fired.iter().all(|&ms| ms < ALLOWANCE_MS),
-        "fired after the allowance: {:?}",
-        fired
-            .iter()
-            .filter(|&&ms| ms >= ALLOWANCE_MS)
-            .take(5)
-            .collect::<Vec<_>>()
-    );
-    assert_eq!(o.alerts_ms("any_vehicle_once"), vec![0], "fires once");
     assert_eq!(o.stats.unmoved_marked, 1, "marked on the last frame");
     assert_eq!(o.stats.unmoved_marked_total, 1, "marked once");
 }
