@@ -10,7 +10,10 @@
 //! 2. **Per-rule `enabled = false`** → suppress
 //!    (`SuppressionReason::RuleDisabled`). Schedules are
 //!    irrelevant for a rule that's been turned off entirely.
-//! 3. **Schedule check.** The rule's schedule, if set, **fully
+//! 3. **Override (SPEC-229).** While `DeliverySettings.override.until`
+//!    is after `now`, `deliver` decides (hold → `OffScheduleGlobal`) and
+//!    every weekly grid is skipped. A past `until` is ignored.
+//! 4. **Schedule check.** The rule's schedule, if set, **fully
 //!    replaces** (does not intersect) the global schedule. Off-
 //!    slot → suppress (`OffScheduleRule` or `OffScheduleGlobal`
 //!    depending on which schedule was consulted). If neither
@@ -210,7 +213,17 @@ pub fn evaluate_cascade(
         }
     }
 
-    // (3) Schedule check — rule schedule REPLACES global if present.
+    // (3) SPEC-229: an override in force replaces every weekly grid, the
+    // rule's included. It is read against `now`, so expiry needs no reload.
+    if let Some(deliver) = settings.delivery_override.and_then(|o| o.in_force(now)) {
+        return if deliver {
+            DeliveryVerdict::Deliver
+        } else {
+            DeliveryVerdict::Suppressed(SuppressionReason::OffScheduleGlobal)
+        };
+    }
+
+    // (4) Schedule check — rule schedule REPLACES global if present.
     let (schedule, off_reason) = match rule_policy.and_then(|p| p.schedule.as_ref()) {
         Some(s) => (Some(s), SuppressionReason::OffScheduleRule),
         None => (
@@ -249,6 +262,7 @@ mod tests {
             schedule,
             timezone: "UTC".into(),
             attach_alert_clip: true,
+            delivery_override: None,
             updated_at: Utc::now(),
         }
     }
@@ -520,5 +534,124 @@ mod tests {
         );
         let rid: RuleId = "any-rule".into();
         assert!(!policy.would_deliver(&rid, monday_noon_utc()));
+    }
+
+    // ---- SPEC-229: deliver or hold until a set time ----
+
+    fn with_override(
+        schedule: DeliverySchedule,
+        deliver: bool,
+        until: DateTime<Utc>,
+    ) -> DeliverySettings {
+        DeliverySettings {
+            delivery_override: Some(nexus_types::DeliveryOverride { deliver, until }),
+            ..settings(true, Some(schedule))
+        }
+    }
+
+    #[test]
+    fn override_on_delivers_inside_a_closed_grid_slot() {
+        let now = monday_noon_utc();
+        let s = with_override(
+            DeliverySchedule::never(),
+            true,
+            now + chrono::Duration::hours(1),
+        );
+        assert_eq!(
+            evaluate_cascade(&s, Tz::UTC, None, now),
+            DeliveryVerdict::Deliver
+        );
+    }
+
+    #[test]
+    fn override_off_holds_inside_an_open_grid_slot() {
+        let now = monday_noon_utc();
+        let s = with_override(
+            DeliverySchedule::always(),
+            false,
+            now + chrono::Duration::hours(1),
+        );
+        assert_eq!(
+            evaluate_cascade(&s, Tz::UTC, None, now),
+            DeliveryVerdict::Suppressed(SuppressionReason::OffScheduleGlobal)
+        );
+    }
+
+    #[test]
+    fn an_until_in_the_past_is_ignored() {
+        let now = monday_noon_utc();
+        let past = now - chrono::Duration::seconds(1);
+        // A stale "hold" does not suppress inside an open slot...
+        let hold = with_override(DeliverySchedule::always(), false, past);
+        assert_eq!(
+            evaluate_cascade(&hold, Tz::UTC, None, now),
+            DeliveryVerdict::Deliver
+        );
+        // ...and a stale "deliver" does not open a closed one.
+        let open = with_override(DeliverySchedule::never(), true, past);
+        assert_eq!(
+            evaluate_cascade(&open, Tz::UTC, None, now),
+            DeliveryVerdict::Suppressed(SuppressionReason::OffScheduleGlobal)
+        );
+    }
+
+    /// The override is evaluated at decision time against the instant asked
+    /// about, so one cached policy, never reloaded, flips back to the grid
+    /// the moment `until` passes.
+    #[test]
+    fn override_expires_mid_run_without_a_reload() {
+        let until = monday_noon_utc();
+        let policy = policy_with(
+            with_override(DeliverySchedule::always(), false, until),
+            HashMap::new(),
+        );
+        let rid: RuleId = "any-rule".into();
+        assert!(!policy.would_deliver(&rid, until - chrono::Duration::seconds(1)));
+        assert!(policy.would_deliver(&rid, until));
+    }
+
+    /// The kill switches stay absolute: an "alert continuously" override
+    /// does not reopen a disabled core or rule.
+    #[test]
+    fn override_on_does_not_beat_the_kill_switches() {
+        let now = monday_noon_utc();
+        let mut s = with_override(
+            DeliverySchedule::never(),
+            true,
+            now + chrono::Duration::hours(1),
+        );
+        s.enabled = false;
+        assert_eq!(
+            evaluate_cascade(&s, Tz::UTC, None, now),
+            DeliveryVerdict::Suppressed(SuppressionReason::GlobalDisabled)
+        );
+        s.enabled = true;
+        let off = RuleDeliveryPolicy {
+            enabled: false,
+            schedule: None,
+        };
+        assert_eq!(
+            evaluate_cascade(&s, Tz::UTC, Some(&off), now),
+            DeliveryVerdict::Suppressed(SuppressionReason::RuleDisabled)
+        );
+    }
+
+    /// A rule's own grid is a weekly grid too: the override replaces it.
+    #[test]
+    fn override_off_holds_a_rule_with_its_own_open_schedule() {
+        let now = monday_noon_utc();
+        let s = with_override(
+            DeliverySchedule::always(),
+            false,
+            now + chrono::Duration::hours(1),
+        );
+        let rule = RuleDeliveryPolicy {
+            enabled: true,
+            schedule: Some(DeliverySchedule::always()),
+        };
+        assert_eq!(
+            evaluate_cascade(&s, Tz::UTC, Some(&rule), now),
+            DeliveryVerdict::Suppressed(SuppressionReason::OffScheduleGlobal)
+        );
     }
 }

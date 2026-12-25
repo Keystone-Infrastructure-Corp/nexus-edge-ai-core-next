@@ -26,7 +26,8 @@
 //!   camera. `None` when there are no cameras or any camera lacks the
 //!   override / disagrees.
 //! * **delivery_settings** — `{enabled, schedule, timezone}` (the
-//!   `updated_at` field is excluded — the cloud has no equivalent).
+//!   `updated_at` field is excluded — the cloud has no equivalent), plus
+//!   `override` when one is stored (SPEC-229).
 //!   Always present (the edge seeds a singleton row).
 //! * **talkdown_audio** — `None` until a fleet apply has written the
 //!   category's marker; then the marker's managed items that are `ready`,
@@ -251,14 +252,19 @@ async fn hash_visual_prompts(
     Ok(Some(sha256_canonical(&arr)))
 }
 
-/// `delivery_settings` — `{enabled, schedule, timezone}` (no `updated_at`).
+/// `delivery_settings` — `{enabled, schedule, timezone}` (no `updated_at`),
+/// plus `override` only when one is stored (SPEC-229), so settings without
+/// it hash exactly as before.
 async fn hash_delivery_settings(store: &Store) -> anyhow::Result<Option<String>> {
     let s = store.delivery_settings_get().await?;
-    let value = serde_json::json!({
+    let mut value = serde_json::json!({
         "enabled": s.enabled,
         "schedule": s.schedule,
         "timezone": s.timezone,
     });
+    if let Some(o) = s.delivery_override {
+        value["override"] = serde_json::to_value(o)?;
+    }
     Ok(Some(sha256_canonical(&value)))
 }
 
@@ -769,6 +775,32 @@ mod tests {
         assert_eq!(
             compute(&store).await.unwrap().rules.as_deref(),
             Some("3dce388876dd125d58e239a23f06c50522426321018210abdfec2eb348730f1c")
+        );
+    }
+
+    /// FROZEN cross-repo vectors for `delivery_settings` (SPEC-229). Settings
+    /// without an override hash exactly as before the field existed; one
+    /// with an override adds the `override` key. The cloud's
+    /// `project_runtime_sha(Category::DeliverySettings, ..)` carries the same
+    /// two constants over the same input (api-gateway `fleet/hash.rs`
+    /// `delivery_override_frozen_vectors`).
+    #[tokio::test]
+    async fn delivery_settings_override_frozen_vectors() {
+        let store = open_store().await;
+        let mut s = nexus_types::DeliverySettings::default();
+        store.delivery_settings_put(&s).await.unwrap();
+        assert_eq!(
+            compute(&store).await.unwrap().delivery_settings.as_deref(),
+            Some("6ddaaf03377434b8024a4ec52ee4ecbdfeea0a74943a0d8ffa27a7a46cd76efa")
+        );
+        s.delivery_override = Some(nexus_types::DeliveryOverride {
+            deliver: false,
+            until: "2026-12-25T08:00:00Z".parse().unwrap(),
+        });
+        store.delivery_settings_put(&s).await.unwrap();
+        assert_eq!(
+            compute(&store).await.unwrap().delivery_settings.as_deref(),
+            Some("e2176fe5cfee5e68841feb37e7d69f399e2881e56bce29024b5f6e25e17c454b")
         );
     }
 

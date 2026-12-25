@@ -54,3 +54,39 @@ async fn attach_alert_clip_defaults_on_and_round_trips() {
         "re-enable must persist"
     );
 }
+
+/// SPEC-229: the delivery override is stored beside the other fields and
+/// round-trips; putting settings without one clears it.
+#[tokio::test]
+async fn delivery_override_round_trips_and_clears() {
+    let (store, _tmp) = fresh_store().await;
+    let ds = store.delivery_settings_get().await.unwrap();
+    assert_eq!(ds.delivery_override, None, "a fresh install has none");
+
+    let until = "2026-12-25T08:00:00Z".parse().unwrap();
+    let mut held = ds.clone();
+    held.delivery_override = Some(nexus_types::DeliveryOverride {
+        deliver: false,
+        until,
+    });
+    store.delivery_settings_put(&held).await.unwrap();
+    assert_eq!(
+        store
+            .delivery_settings_get()
+            .await
+            .unwrap()
+            .delivery_override,
+        held.delivery_override
+    );
+
+    store.delivery_settings_put(&ds).await.unwrap();
+    assert_eq!(
+        store
+            .delivery_settings_get()
+            .await
+            .unwrap()
+            .delivery_override,
+        None,
+        "ending the override removes it"
+    );
+}

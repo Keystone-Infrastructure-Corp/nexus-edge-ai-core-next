@@ -729,6 +729,10 @@ async fn own_schedule_allows(
     let only_this = nexus_types::DeliverySettings {
         enabled: true,
         schedule: Some(schedule.clone()),
+        // A rule's own talk-down schedule is exempt from the delivery
+        // override; without one, talk-down follows the cascade, override
+        // included (SPEC-229).
+        delivery_override: None,
         ..settings
     };
     matches!(
@@ -1117,6 +1121,38 @@ mod tests {
         g.store.delivery_settings_put(&closed).await.unwrap();
         g.r.d.policy.reload_settings(&g.store).await.unwrap();
         assert_eq!(g.decide("r1", 1, now).await, Err("off_schedule"));
+
+        // SPEC-229: a delivery hold does not reach a rule's own talk-down
+        // schedule; that schedule still replaces the cascade.
+        let mut g = rig(RuleTalkDown {
+            schedule: Some(DeliverySchedule::always()),
+            ..talk_down()
+        })
+        .await;
+        let mut held = g.store.delivery_settings_get().await.unwrap();
+        held.delivery_override = Some(nexus_types::DeliveryOverride {
+            deliver: false,
+            until: now + Duration::hours(1),
+        });
+        g.store.delivery_settings_put(&held).await.unwrap();
+        g.r.d.policy.reload_settings(&g.store).await.unwrap();
+        assert_eq!(g.decide("r1", 1, now).await, Ok(0));
+
+        // Without its own schedule, talk-down follows the override: a hold
+        // stops it in an open slot, a force starts it in a closed one.
+        let mut g = rig(talk_down()).await;
+        g.store.delivery_settings_put(&held).await.unwrap();
+        g.r.d.policy.reload_settings(&g.store).await.unwrap();
+        assert_eq!(g.decide("r1", 1, now).await, Err("off_schedule"));
+        let mut g = rig(talk_down()).await;
+        let mut forced = closed.clone();
+        forced.delivery_override = Some(nexus_types::DeliveryOverride {
+            deliver: true,
+            until: now + Duration::hours(1),
+        });
+        g.store.delivery_settings_put(&forced).await.unwrap();
+        g.r.d.policy.reload_settings(&g.store).await.unwrap();
+        assert_eq!(g.decide("r1", 1, now).await, Ok(0));
     }
 
     #[tokio::test]

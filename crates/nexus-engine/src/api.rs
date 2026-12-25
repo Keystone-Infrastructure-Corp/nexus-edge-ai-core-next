@@ -5253,6 +5253,8 @@ async fn put_admin_delivery(
         schedule: req.schedule,
         timezone,
         attach_alert_clip,
+        // SPEC-229: the override is set and ended from the fleet only.
+        delivery_override: before.as_ref().and_then(|b| b.delivery_override),
         updated_at: chrono::Utc::now(),
     };
     let after_str = serde_json::to_string(&settings).ok();
@@ -14547,6 +14549,69 @@ mod tests {
         let settings = store.delivery_settings_get().await.unwrap();
         assert!(settings.enabled);
         assert_eq!(settings.timezone, "America/Los_Angeles");
+    }
+
+    /// SPEC-229: a fleet push carrying `override` stores it; a push without
+    /// one ends it (ending removes the field). A local PUT keeps it.
+    #[tokio::test]
+    async fn fleet_apply_delivery_override_sets_and_ends() {
+        const SECRET: &[u8] = b"fleet-delivery-override-secret";
+        let (app, store, _dir) = build_test_router(Some(SECRET)).await;
+        let held = nexus_types::DeliveryOverride {
+            deliver: false,
+            until: "2026-12-25T08:00:00Z".parse().unwrap(),
+        };
+        let body = serde_json::json!({
+            "enabled": true,
+            "timezone": "UTC",
+            "override": { "deliver": false, "until": "2026-12-25T08:00:00Z" },
+        });
+        let res = fleet_apply(&app, SECRET, "delivery_settings", body).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            store
+                .delivery_settings_get()
+                .await
+                .unwrap()
+                .delivery_override,
+            Some(held)
+        );
+
+        // The local Delivery tab saves without the field: the override stays.
+        let token = sign_admin_jwt(SECRET);
+        let mut req = Request::builder()
+            .method(Method::PUT)
+            .uri("/api/v1/admin/delivery")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::from(
+                serde_json::json!({ "enabled": true, "timezone": "UTC", "schedule": null })
+                    .to_string(),
+            ))
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(loopback_peer()));
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            store
+                .delivery_settings_get()
+                .await
+                .unwrap()
+                .delivery_override,
+            Some(held)
+        );
+
+        let body = serde_json::json!({ "enabled": true, "timezone": "UTC" });
+        let res = fleet_apply(&app, SECRET, "delivery_settings", body).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            store
+                .delivery_settings_get()
+                .await
+                .unwrap()
+                .delivery_override,
+            None
+        );
     }
 
     /// `delivery_settings` with a bogus IANA timezone is a 400.
