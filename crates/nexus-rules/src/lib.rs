@@ -899,6 +899,8 @@ impl RuleEvaluator {
                                     .rev()
                                     .find(|(id, ..)| e.track_ids.contains(id))
                                     .map(|&(_, at, seen)| (at, seen));
+                                // One join per id: a reused id drops its old one.
+                                entry.absorbed.retain(|(id, ..)| *id != o.track_id);
                                 if gap > MOVED_MATCH_WINDOW {
                                     entry
                                         .absorbed
@@ -3202,6 +3204,28 @@ mod tests {
             0,
             "seen at 1700 s, inside its 30 min window"
         );
+    }
+
+    /// After a camera restart a reused track id names another still object;
+    /// the join it held on the first object does not split the second.
+    #[test]
+    fn object_scope_a_reused_id_does_not_take_a_join_from_another_entry() {
+        let ev = object_scope(600_000, 0);
+        let base = Instant::now();
+        let at = |id: u64, x: f32| thing(id, "person", x, 100.0, x + 100.0, 300.0);
+        let b: usize = (0..5)
+            .map(|s| alerts_at(&ev, base, s * 1000, &[at(1, 800.0)]))
+            .sum();
+        let a: usize = (10..15)
+            .map(|s| alerts_at(&ev, base, s * 1000, &[at(3, 100.0)]))
+            .sum();
+        assert_eq!((a, b), (1, 1));
+        assert_eq!(alerts_at(&ev, base, 60_000, &[at(2, 100.0)]), 0);
+        assert_eq!(alerts_at(&ev, base, 61_000, &[at(2, 100.0)]), 0);
+        let reused: usize = (120..130)
+            .map(|s| alerts_at(&ev, base, s * 1000, &[at(2, 800.0)]))
+            .sum();
+        assert_eq!(reused, 0, "the still person at B, under a reused id");
     }
 
     /// The parked car again: an absorbed track that stays put, its box
