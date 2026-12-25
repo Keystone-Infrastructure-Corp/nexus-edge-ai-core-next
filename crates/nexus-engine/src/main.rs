@@ -1057,6 +1057,7 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
             emit_interval: std::time::Duration::from_secs(cfg.reid.emit_interval_s),
             crowded_track_threshold: cfg.reid.crowded_track_threshold,
             crowded_emit_interval: std::time::Duration::from_secs(cfg.reid.crowded_emit_interval_s),
+            max_overlap_iou: cfg.reid.max_overlap_iou,
         };
         info!(
             model_id = %cfg.reid.model_id,
@@ -1067,6 +1068,7 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
             min_track_age_frames = cfg.reid.min_track_age_frames,
             min_crop_w_px = cfg.reid.min_crop_w_px,
             min_crop_h_px = cfg.reid.min_crop_h_px,
+            max_overlap_iou = cfg.reid.max_overlap_iou,
             model_path = ?cfg.reid.model_path,
             "reid enabled — entity-sighting hook installed"
         );

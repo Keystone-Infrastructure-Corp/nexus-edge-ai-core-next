@@ -49,6 +49,14 @@ fn intel_igpu_n150() {
     let c = config_for(&m);
     assert_eq!(c.inference.ep_priority, vec!["gpu", "cpu"]);
     assert_eq!(c.reid.ep_priority, vec!["gpu", "cpu"]);
+    assert_eq!(
+        (
+            c.reid.min_crop_w_px,
+            c.reid.min_crop_h_px,
+            c.reid.max_overlap_iou
+        ),
+        (16, 40, 0.1)
+    );
     assert_eq!(c.inference.workers, 1);
     assert_eq!(c.inference.model.preset, "512x288");
     assert_eq!(c.runtime.worker_threads, 4);

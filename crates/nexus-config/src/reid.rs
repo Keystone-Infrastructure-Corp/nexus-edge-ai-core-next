@@ -11,7 +11,7 @@ use std::path::PathBuf;
 /// envelopes through the cloud tunnel. See
 /// `crates/nexus-pipeline/src/entity_sighting.rs` for the per-track
 /// FSM and `WEDGE_PLAN.md §4` for the wire contract.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ReidConfig {
     /// Master switch. `false` keeps the supervisor's per-frame
@@ -80,19 +80,29 @@ pub struct ReidConfig {
     ///   multiple entities due to embedding drift across angles
     ///   — stricter filtering reduces noisy small-crop embeddings.
     ///
-    /// DINOv2-S patch_size=14 reaches stability around 30-40px per
-    /// side; below 20px drift becomes significant. Default 40
-    /// (paired with a 96px height floor) keeps only crops large
-    /// enough to embed cleanly — daytime-crowd validation showed
-    /// sub-40px crops were the dominant source of cross-camera
-    /// embedding drift. `0` disables the filter.
+    /// Default 16 (paired with a 40px height floor). Measured 2026-12-24
+    /// on production footage at the 512x288 analysis frame: 31% of detected
+    /// people fell below the former 40x96 floor, and crops between 16x40 and
+    /// that floor separated people nearly as well as larger ones (43%
+    /// against 46% recall at 1% false matches for the default model). The
+    /// floor is in pixels of the analysis frame and does not scale with its
+    /// size, so the measured 16x40 holds for a 512x288 frame. `0` disables
+    /// the filter.
     #[serde(default = "default_reid_min_crop_w_px")]
     pub min_crop_w_px: u32,
     /// M_PERF_CROWD B4 — worker-side bbox-height floor (pixels) for
     /// re-id extraction. See [`min_crop_w_px`] for tuning guidance.
-    /// Default 96. `0` disables the filter.
+    /// Default 40, for the reason given there. `0` disables the filter.
     #[serde(default = "default_reid_min_crop_h_px")]
     pub min_crop_h_px: u32,
+    /// Highest IoU a due track's box may share with another tracked object
+    /// of the same class seen on this frame before its re-id crop is held back. An overlapped crop mixes
+    /// two people into one embedding, so the scheduler waits for a clear
+    /// frame and emits anyway once one `emit_interval_s` has passed since the
+    /// track became due. `0.0` disables the check. Default 0.1; range
+    /// 0.0..=1.0.
+    #[serde(default = "default_reid_max_overlap_iou")]
+    pub max_overlap_iou: f32,
     /// EP priority list for the ORT session. Applies to the auto-discovered
     /// release-staged `dinov2_s_224.onnx` too, not just an explicit
     /// `model_path`. `nexus-probe emit-config` pins this per box; the
@@ -129,6 +139,7 @@ impl Default for ReidConfig {
             min_track_age_frames: default_reid_min_track_age_frames(),
             min_crop_w_px: default_reid_min_crop_w_px(),
             min_crop_h_px: default_reid_min_crop_h_px(),
+            max_overlap_iou: default_reid_max_overlap_iou(),
             ep_priority: default_ep_priority(),
             ort_intra_threads: None,
             ort_allow_spinning: false,
@@ -155,8 +166,25 @@ fn default_reid_min_track_age_frames() -> u32 {
     5
 }
 fn default_reid_min_crop_w_px() -> u32 {
-    40
+    16
 }
 fn default_reid_min_crop_h_px() -> u32 {
-    96
+    40
+}
+fn default_reid_max_overlap_iou() -> f32 {
+    0.1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spec_232_defaults() {
+        let c: ReidConfig = toml::from_str("").unwrap();
+        assert_eq!(c.max_overlap_iou, 0.1);
+        assert_eq!(c.min_crop_w_px, 16);
+        assert_eq!(c.min_crop_h_px, 40);
+        assert_eq!(ReidConfig::default().max_overlap_iou, 0.1);
+    }
 }
