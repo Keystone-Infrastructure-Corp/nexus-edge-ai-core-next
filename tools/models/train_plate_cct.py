@@ -34,25 +34,44 @@ PLATE_CONFIG = {
     "pad_char": PAD,
     "img_height": 64,
     "img_width": 128,
+    "keep_aspect_ratio": False,
+    "interpolation": "linear",
+    "image_color_mode": "rgb",
 }
-# A small CCT: three conv and pool stages turn 64x128 into 8x16 tokens of 64 features, the
-# projection size, for two transformer layers. Field names are model_schema.CCTModelConfig.
+# Architecture of the fast-plate-ocr project's published small CCT model config (v2), checked against 1.1.0.
 MODEL_CONFIG = {
     "model": "cct",
     "rescaling": {"scale": 1 / 255, "offset": 0.0},
     "tokenizer": {
         "blocks": [
-            {"layer": "Conv2D", "filters": 32, "kernel_size": 3},
-            {"layer": "MaxPooling2D"},
-            {"layer": "Conv2D", "filters": 64, "kernel_size": 3},
-            {"layer": "MaxPooling2D"},
-            {"layer": "Conv2D", "filters": 64, "kernel_size": 3},
-            {"layer": "MaxPooling2D"},
+            {"layer": "Conv2D", "filters": 48, "kernel_size": 3, "strides": 1, "padding": "same", "activation": "silu", "use_bias": True},
+            {"layer": "MaxBlurPooling2D", "pool_size": 2, "filter_size": 3},
+            {"layer": "Conv2D", "filters": 80, "kernel_size": 3, "strides": 1, "padding": "same", "activation": "silu", "use_bias": True},
+            {"layer": "Conv2D", "filters": 96, "kernel_size": 3, "strides": 1, "padding": "same", "activation": "silu", "use_bias": True},
+            {"layer": "Conv2D", "filters": 112, "kernel_size": 3, "strides": 1, "padding": "same", "activation": "silu", "use_bias": True},
         ],
-        "patch_size": 1,
+        "positional_emb": True,
+        "patch_size": 2,
+        "patch_mlp": {"layer": "MLP", "hidden_units": [112], "activation": "silu", "dropout_rate": 0.2},
     },
-    # dyt: with layer_norm the torch backend's ONNX export fails at 1.1.0 (keras 3.16, torch 2.16).
-    "transformer_encoder": {"layers": 2, "heads": 2, "projection_dim": 64, "units": [64, 64], "normalization": "dyt"},
+    "transformer_encoder": {
+        "layers": 5,
+        "heads": 2,
+        "projection_dim": 112,
+        "attention_layout": "split_projection",
+        "units": [112, 112],
+        "activation": "silu",
+        "stochastic_depth": 0.12,
+        "attention_dropout": 0.1,
+        "mlp_dropout": 0.2,
+        "head_mlp_dropout": 0.2,
+        "token_reducer_heads": 4,
+        "token_reducer_use_query_residual": True,
+        "token_reducer_use_output_norm": True,
+        "post_token_reducer_layers": 3,
+        "region_pre_seqpool_layers": 1,
+        "normalization": "dyt",
+    },
 }
 
 
@@ -114,8 +133,9 @@ def train(out, device, epochs=None):
         cmd += ["--epochs", str(epochs)]
     subprocess.run(cmd, check=True, env=env, cwd=out)
     best = sorted((out / "runs").glob("*/best.keras"))[-1]
+    # Static batch: a dynamic batch forces the TorchScript exporter, which fails on MaxBlurPooling2D at 1.1.0.
     subprocess.run([cli, "export", "-m", str(best), "-f", "onnx", "--plate-config-file", str(plate_cfg),
-                    "--save-dir", str(out)], check=True, env=env, cwd=out)
+                    "--no-dynamic-batch", "--save-dir", str(out)], check=True, env=env, cwd=out)
     return out / "best.onnx"
 
 

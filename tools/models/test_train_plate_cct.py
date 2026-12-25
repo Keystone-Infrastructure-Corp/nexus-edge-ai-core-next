@@ -121,6 +121,20 @@ class PlateConfig(unittest.TestCase):
         self.assertEqual(sorted(cfg.alphabet.replace(cfg.pad_char, "")),
                          sorted("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"))
         self.assertEqual(len(cfg.alphabet), 37)
+        self.assertEqual((cfg.img_height, cfg.img_width, cfg.image_color_mode), (64, 128, "rgb"))
+        self.assertFalse(cfg.keep_aspect_ratio)
+        self.assertEqual(cfg.interpolation, "linear")
+
+
+class ModelConfig(unittest.TestCase):
+    def test_written_model_config_validates_with_the_published_depth(self):
+        from fast_plate_ocr.train.model.model_schema import load_model_config_from_yaml
+
+        _, model_path = tp.write_configs(tmpdir(self))
+        cfg = load_model_config_from_yaml(model_path)
+        self.assertEqual(len(cfg.tokenizer.blocks), 5)
+        self.assertEqual(cfg.transformer_encoder.layers, 5)
+        self.assertEqual(cfg.transformer_encoder.projection_dim, 112)
 
 
 class Cli(unittest.TestCase):
