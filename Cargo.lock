@@ -2458,10 +2458,13 @@ name = "nexus-alpr"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "nexus-inference",
  "nexus-reid",
  "nexus-types",
+ "ort",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.18",
 ]
 
