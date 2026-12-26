@@ -272,6 +272,10 @@ impl Config {
             .model
             .validate_finite()
             .map_err(|why| ConfigError::Validation(format!("inference.model {why}")))?;
+        self.tracker
+            .unmoved_object
+            .validate()
+            .map_err(|why| ConfigError::Validation(format!("tracker.unmoved_object {why}")))?;
         for cam in &self.cameras {
             if cam.id <= 0 {
                 return Err(ConfigError::Validation(format!(

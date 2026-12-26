@@ -154,6 +154,7 @@ async fn spawn(
         Arc::from(nexus_tracker::build_tracker(&tracker_cfg)),
         tracker_cfg.annotator.clone(),
         tracker_cfg.static_object.clone(),
+        tracker_cfg.unmoved_object.clone(),
         ClipsConfig::default(),
         dir.to_path_buf(),
         Arc::new(RuleEvaluator::new(&RulesConfig::default(), &[]).expect("empty rule set")),

@@ -1133,6 +1133,7 @@ mod supervisor_shadow {
             Arc::from(build_tracker(&tracker_cfg)),
             tracker_cfg.annotator.clone(),
             tracker_cfg.static_object.clone(),
+            tracker_cfg.unmoved_object.clone(),
             ClipsConfig {
                 post_roll_secs: 2,
                 max_clip_bytes: 1,

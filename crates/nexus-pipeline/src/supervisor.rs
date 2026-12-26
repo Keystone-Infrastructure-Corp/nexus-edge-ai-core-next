@@ -13,13 +13,14 @@ use std::time::Duration;
 use nexus_bus::{topic, Bus, BusExt};
 use nexus_config::{
     AnnotatorConfig, CameraConfig, ClipsConfig, EffectiveTiling, StaticObjectConfig,
+    UnmovedObjectConfig,
 };
 use nexus_inference::{label_matches_any_prompt, Detector};
 use nexus_rules::RuleEvaluator;
 use nexus_store::Store;
 use nexus_tracker::{
     filter_excluded_zones, filter_zone_min_area, is_object_static, MotionEventEmitter, MotionKind,
-    StaticObjectFilter, TrackAnnotator, Tracker,
+    StaticObjectFilter, TrackAnnotator, Tracker, UnmovedObjectFilter,
 };
 use nexus_types::{
     AlertEvent, BBox, CameraId, Frame, FrameMetadata, FrameMetadataLite, PipelineState,
@@ -283,6 +284,7 @@ pub fn spawn_camera(
     tracker: Arc<dyn Tracker>,
     annotator_cfg: AnnotatorConfig,
     static_object_cfg: StaticObjectConfig,
+    unmoved_object_cfg: UnmovedObjectConfig,
     clips_cfg: ClipsConfig,
     state_dir: PathBuf,
     evaluator: Arc<RuleEvaluator>,
@@ -357,6 +359,7 @@ pub fn spawn_camera(
         tracker,
         annotator_cfg,
         static_object_cfg,
+        unmoved_object_cfg,
         clips_cfg,
         state_dir,
         evaluator,
@@ -490,6 +493,7 @@ async fn run_camera(
     tracker: Arc<dyn Tracker>,
     annotator_cfg: AnnotatorConfig,
     static_object_cfg: StaticObjectConfig,
+    unmoved_object_cfg: UnmovedObjectConfig,
     clips_cfg: ClipsConfig,
     state_dir: PathBuf,
     evaluator: Arc<RuleEvaluator>,
@@ -623,6 +627,10 @@ async fn run_camera(
         }
         let mut static_filter =
             static_filter_for(&cfg, effective_static_cfg, anchor_classes, &state_dir);
+        // SPEC-263 — on every camera, independent of parking-lot mode.
+        let mut unmoved_filter = unmoved_object_cfg
+            .enabled
+            .then(|| UnmovedObjectFilter::new(unmoved_object_cfg));
         // Snapshot the current operator-clear sequence so the first
         // frame after spawn doesn't trigger a spurious wipe just
         // because some other camera bumped its counter previously.
@@ -1192,6 +1200,12 @@ async fn run_camera(
                     // them out of rule eval + the motion lifecycle.
                     sf.classify_frame(&frame, &mut tracked, !skip_detector);
                 }
+                if let Some(uf) = unmoved_filter.as_mut() {
+                    let _g = info_span!("frame.unmoved_filter", filter = uf.name()).entered();
+                    let v = uf.classify(&frame, &mut tracked);
+                    stats.observe_unmoved(cfg.id, v.marked, v.newly_marked);
+                }
+                let static_marking = static_filter.is_some() || unmoved_filter.is_some();
                 // Built once: the cache, FRAME_METADATA and (via
                 // `dynamic_tracks`) the rule / sighting / motion consumers
                 // all read this one allocation.
@@ -1245,7 +1259,7 @@ async fn run_camera(
                 // so the live viewer can draw it (de-emphasised) and
                 // so the operator can see the static-suppression in
                 // action. This borrows the shared set; it never copies it.
-                let dynamic_tracked = dynamic_tracks(&tracked_arc, static_filter.is_some());
+                let dynamic_tracked = dynamic_tracks(&tracked_arc, static_marking);
 
                 // M-Alert-Clip: feed this frame's frame-aligned detection
                 // boxes into the recorder's per-camera box timeline so an
@@ -1431,7 +1445,7 @@ async fn run_camera(
                 let counts = backend.map_or_else(EvidenceCounts::default, |backend| {
                     evidence_counts(
                         backend,
-                        dynamic_tracks(&tracked_arc, static_filter.is_some()),
+                        dynamic_tracks(&tracked_arc, static_marking),
                         tracked_arc.len(),
                         excluded,
                     )

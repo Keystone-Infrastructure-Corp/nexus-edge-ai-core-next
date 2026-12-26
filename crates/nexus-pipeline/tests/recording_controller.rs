@@ -14,6 +14,7 @@ use nexus_bus::{topic, BroadcastBus, Bus, BusExt};
 use nexus_config::{
     CameraBehavior, CameraConfig, ClipsConfig, RecordingPolicyConfig, RecordingPolicyMode,
     RuleConfig, RulesBackendKind, RulesConfig, StoreConfig, TrackerBackendKind, TrackerConfig,
+    UnmovedObjectConfig,
 };
 use nexus_inference::{Detector, InferenceError};
 use nexus_pipeline::cache::LatestFrameCache;
@@ -339,6 +340,11 @@ async fn rig(setup: Setup) -> Rig {
     });
     let tracker_cfg = TrackerConfig {
         backend: TrackerBackendKind::Bytetrack,
+        // Scenarios hold one still person past the allowance to test rotation; the SPEC-263 filter would end it.
+        unmoved_object: UnmovedObjectConfig {
+            enabled: false,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let rules = RulesConfig {
@@ -354,6 +360,7 @@ async fn rig(setup: Setup) -> Rig {
         Arc::from(build_tracker(&tracker_cfg)),
         tracker_cfg.annotator.clone(),
         tracker_cfg.static_object.clone(),
+        tracker_cfg.unmoved_object.clone(),
         setup.clips,
         dir.path().to_path_buf(),
         Arc::new(RuleEvaluator::new(&rules, &[car_rule()]).unwrap()),

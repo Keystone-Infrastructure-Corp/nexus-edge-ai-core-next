@@ -123,6 +123,15 @@ pub struct CameraFrameStats {
     /// per-invocation elapsed-ms). Divide by `tile_invocations` for the
     /// mean per-cascade latency.
     pub tile_inference_ms_total: u64,
+    /// SPEC-263: tracks the never-moved filter marked static on the latest
+    /// analysed frame. Counts marks, not distinct objects: a track the
+    /// parking-lot filter had already marked is included.
+    pub unmoved_marked: u32,
+    /// SPEC-263: marks the never-moved filter has newly made since this
+    /// camera was last (re)spawned. Counts marks, not distinct objects: one
+    /// is added for every newly marked track, including a track marked at
+    /// birth from the filter's memory of a fixture's box.
+    pub unmoved_marked_total: u64,
 }
 
 impl CameraFrameStats {
@@ -197,6 +206,8 @@ struct Entry {
     tile_inference_ms_total: u64,
     analysed: RateWindow,
     analysed_fps: f32,
+    unmoved_marked: u32,
+    unmoved_marked_total: u64,
 }
 
 impl Entry {
@@ -244,6 +255,8 @@ impl Entry {
             tile_detections_added: self.tile_detections_added,
             tile_discovery_detections_added: self.tile_discovery_detections_added,
             tile_inference_ms_total: self.tile_inference_ms_total,
+            unmoved_marked: self.unmoved_marked,
+            unmoved_marked_total: self.unmoved_marked_total,
         }
     }
 }
@@ -380,6 +393,8 @@ impl FrameStatsRegistry {
             tile_inference_ms_total: 0,
             analysed: RateWindow::default(),
             analysed_fps: 0.0,
+            unmoved_marked: 0,
+            unmoved_marked_total: 0,
         });
         // Prune anything older than the window before appending so the
         // VecDeque stays bounded even at high arrival rates.
@@ -453,6 +468,19 @@ impl FrameStatsRegistry {
         if let Some(slot) = self.slot(camera_id) {
             if let Some(entry) = slot.lock().entry.as_mut() {
                 entry.analysed_fps = entry.analysed.record(Instant::now());
+            }
+        }
+    }
+
+    /// SPEC-263: record the never-moved filter's verdicts for one analysed
+    /// frame: `marked` now, and `newly_marked` added to the total.
+    pub fn observe_unmoved(&self, camera_id: CameraId, marked: u32, newly_marked: u32) {
+        if let Some(slot) = self.slot(camera_id) {
+            if let Some(entry) = slot.lock().entry.as_mut() {
+                entry.unmoved_marked = marked;
+                entry.unmoved_marked_total = entry
+                    .unmoved_marked_total
+                    .saturating_add(u64::from(newly_marked));
             }
         }
     }

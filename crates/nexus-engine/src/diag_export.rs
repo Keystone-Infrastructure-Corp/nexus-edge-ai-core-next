@@ -371,6 +371,8 @@ async fn build_snapshot(
                     "frames_emitted": st.frames_emitted,
                     "frames_dropped": st.frames_dropped,
                     "frames_backpressure_dropped": st.frames_backpressure_dropped,
+                    "unmoved_marked": st.unmoved_marked,
+                    "unmoved_marked_total": st.unmoved_marked_total,
                     "analysed_fps": st.analysed_fps,
                     "source_width": st.source_width,
                     "source_height": st.source_height,

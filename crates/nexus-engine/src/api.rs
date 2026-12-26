@@ -3253,6 +3253,15 @@ struct CameraFrameStatsView {
     /// the latest-wins tap coalescing while the loop is slow or wedged.
     /// Distinct from `frames_dropped`, which is the motion gate doing its job.
     frames_backpressure_dropped: u64,
+    /// SPEC-263 — tracks the never-moved filter marked static on the latest
+    /// analysed frame. Counts marks, not distinct objects: a track the
+    /// parking-lot filter had already marked is included.
+    unmoved_marked: u32,
+    /// SPEC-263 — marks the never-moved filter has newly made since the
+    /// camera was last (re)spawned. Counts marks, not distinct objects: one
+    /// is added for every newly marked track, including a track marked at
+    /// birth from the filter's memory of a fixture's box.
+    unmoved_marked_total: u64,
     /// Frames per second that reached the tracker: the rate association
     /// and the rules work at, as opposed to the source rate in `fps_ema`.
     analysed_fps: f32,
@@ -3620,6 +3629,8 @@ fn build_camera_stats_view(
         frames_emitted: snap.frames_emitted,
         frames_dropped: snap.frames_dropped,
         frames_backpressure_dropped: snap.frames_backpressure_dropped,
+        unmoved_marked: snap.unmoved_marked,
+        unmoved_marked_total: snap.unmoved_marked_total,
         analysed_fps: snap.analysed_fps,
         source_width: snap.source_width,
         source_height: snap.source_height,
@@ -10532,6 +10543,44 @@ mod tests {
         );
     }
 
+    /// SPEC-263 — the camera stats report the tracks the never-moved filter
+    /// marks on the latest frame and how many it has marked in total, on the
+    /// single and the batch read.
+    #[tokio::test]
+    async fn camera_stats_report_unmoved_object_marks() {
+        let (state, store, _dir, _reg, _bus) = build_test_state(None).await;
+        store_default_camera(&store, true).await;
+        let id = store.list_cameras().await.unwrap()[0].id;
+        let frame_stats = state.frame_stats.clone();
+        let epoch = frame_stats.begin_session(id);
+        frame_stats.observe_frame(id, epoch, chrono::Utc::now(), 512, 288);
+        frame_stats.observe_unmoved(id, 2, 2);
+        frame_stats.observe_unmoved(id, 1, 0);
+        let app = super::router(state);
+        for uri in [
+            format!("/api/v1/cameras/{id}/stats"),
+            "/api/v1/cameras/stats".into(),
+        ] {
+            let mut req = Request::builder()
+                .method(Method::GET)
+                .uri(&uri)
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(loopback_peer()));
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(res.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            let row = match body.as_array() {
+                Some(rows) => rows.iter().find(|r| r["camera_id"] == id).cloned().unwrap(),
+                None => body,
+            };
+            assert_eq!(row["unmoved_marked"], 1, "{uri}: {row}");
+            assert_eq!(row["unmoved_marked_total"], 2, "{uri}: {row}");
+        }
+    }
+
     /// SPEC-089 — `recording_activity` on the camera-stats read: absent while
     /// no supervisor runs the camera, so absence never reads as legacy; a
     /// legacy supervisor's mode, generation and applied revision with no
@@ -10787,6 +10836,12 @@ mod tests {
                     entry.read_to_string(&mut body).unwrap();
                     let rows: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
                     let row = rows.iter().find(|r| r["camera_id"] == id).unwrap();
+                    // SPEC-263 — the never-moved filter's counters are exported.
+                    assert!(
+                        row.get("unmoved_marked").is_some()
+                            && row.get("unmoved_marked_total").is_some(),
+                        "no unmoved-object counters: {row}"
+                    );
                     return row
                         .get("recording_activity_trace")
                         .cloned()

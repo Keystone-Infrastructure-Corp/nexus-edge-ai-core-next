@@ -103,3 +103,128 @@ fn default_static_object_track_id_reuse_reset_pixels() -> u32 {
 fn default_static_object_anchor_ttl_secs() -> u32 {
     3600
 }
+
+/// SPEC-263: marks a track static when its detection box has overlapped
+/// its first detection box ever since it was first seen, after an
+/// allowance. Runs on every camera, independent of `parking_lot_mode`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnmovedObjectConfig {
+    /// Default: true.
+    #[serde(default = "crate::inference::default_true")]
+    pub enabled: bool,
+    /// Seconds a track that has never moved is allowed before it is
+    /// marked static. Default: 120.
+    #[serde(default = "default_unmoved_object_after_secs")]
+    pub after_secs: f32,
+    /// Overlap (IoU) with the first box under which the track has moved,
+    /// for good. Also the overlap a newborn track needs with a remembered
+    /// box to be marked at birth. Default: 0.8.
+    #[serde(default = "default_unmoved_object_min_iou")]
+    pub min_iou: f32,
+    /// How long the box of a marked track that ended is remembered, in
+    /// memory only. `0` disables the memory. Default: 86400 (one day).
+    #[serde(default = "default_unmoved_object_memory_ttl_secs")]
+    pub memory_ttl_secs: u32,
+}
+
+impl Default for UnmovedObjectConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            after_secs: default_unmoved_object_after_secs(),
+            min_iou: default_unmoved_object_min_iou(),
+            memory_ttl_secs: default_unmoved_object_memory_ttl_secs(),
+        }
+    }
+}
+
+impl UnmovedObjectConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if !(self.after_secs.is_finite() && self.after_secs >= 1.0) {
+            return Err(format!(
+                "after_secs must be a finite number >= 1, got {}",
+                self.after_secs
+            ));
+        }
+        if !(0.1..=1.0).contains(&self.min_iou) {
+            return Err(format!(
+                "min_iou must be within 0.1 to 1.0, got {}",
+                self.min_iou
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn default_unmoved_object_after_secs() -> f32 {
+    120.0
+}
+fn default_unmoved_object_min_iou() -> f32 {
+    0.8
+}
+fn default_unmoved_object_memory_ttl_secs() -> u32 {
+    86_400
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Config, TrackerConfig};
+
+    /// SPEC-263: an existing config with no `[tracker.unmoved_object]`
+    /// section loads with the filter on and its documented defaults.
+    #[test]
+    fn an_empty_tracker_table_turns_the_unmoved_object_filter_on() {
+        let cfg: TrackerConfig = toml::from_str("").unwrap();
+        let u = &cfg.unmoved_object;
+        assert!(u.enabled);
+        assert_eq!(u.after_secs, 120.0);
+        assert_eq!(u.min_iou, 0.8);
+        assert_eq!(u.memory_ttl_secs, 86_400);
+
+        let d = TrackerConfig::default().unmoved_object;
+        assert!(d.enabled);
+        assert_eq!(d.after_secs, 120.0);
+        assert_eq!(d.min_iou, 0.8);
+        assert_eq!(d.memory_ttl_secs, 86_400);
+    }
+
+    #[test]
+    fn the_unmoved_object_filter_can_be_turned_off() {
+        let cfg: TrackerConfig = toml::from_str("[unmoved_object]\nenabled = false\n").unwrap();
+        assert!(!cfg.unmoved_object.enabled);
+        assert_eq!(cfg.unmoved_object.after_secs, 120.0);
+    }
+
+    #[test]
+    fn an_unknown_unmoved_object_key_is_refused() {
+        let err = toml::from_str::<TrackerConfig>("[unmoved_object]\nafter_seconds = 60\n");
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn a_bad_unmoved_object_setting_is_a_config_error() {
+        for (after_secs, min_iou) in [
+            (0.5, 0.8),
+            (f32::NAN, 0.8),
+            (f32::INFINITY, 0.8),
+            (120.0, 0.05),
+            (120.0, 1.01),
+            (120.0, f32::NAN),
+        ] {
+            let mut cfg = Config::default();
+            cfg.tracker.unmoved_object.after_secs = after_secs;
+            cfg.tracker.unmoved_object.min_iou = min_iou;
+            assert!(
+                cfg.validate().is_err(),
+                "after_secs={after_secs} min_iou={min_iou} must be refused"
+            );
+        }
+        let mut cfg = Config::default();
+        cfg.tracker.unmoved_object.after_secs = 1.0;
+        cfg.tracker.unmoved_object.min_iou = 0.1;
+        cfg.validate().unwrap();
+        cfg.tracker.unmoved_object.min_iou = 1.0;
+        cfg.validate().unwrap();
+    }
+}
