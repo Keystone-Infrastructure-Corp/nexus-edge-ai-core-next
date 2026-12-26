@@ -79,6 +79,18 @@ pub struct PlateKey {
     pub seal_public: [u8; 65],
 }
 
+impl PlateKey {
+    /// Lets a crate without `zeroize` build one: pass a zeroed `hmac` and
+    /// write the key into `self.hmac` in place, so no other copy is left.
+    pub fn new(version: u32, hmac: [u8; 32], seal_public: [u8; 65]) -> Self {
+        Self {
+            version,
+            hmac: zeroize::Zeroizing::new(hmac),
+            seal_public,
+        }
+    }
+}
+
 impl std::fmt::Debug for PlateKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "PlateKey(version {})", self.version)

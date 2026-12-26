@@ -148,6 +148,7 @@ pub fn spawn_tunnel(
     liveness: Arc<crate::cloud_liveness::TunnelLiveness>,
     watermark: StorageWatermarkHandle,
     alpr: crate::alpr_worker::AlprHandle,
+    plate_key: Arc<crate::plate_key::PlateKeyStore>,
 ) -> (oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
     ALPR_AVAILABLE.store(
         alpr.available().is_ok(),
@@ -231,6 +232,7 @@ pub fn spawn_tunnel(
             remote_access,
             liveness,
             watermark,
+            plate_key,
             rx,
         )
         .await;
@@ -638,6 +640,7 @@ async fn run(
     remote_access: Arc<crate::remote_shell::RemoteAccess>,
     liveness: Arc<crate::cloud_liveness::TunnelLiveness>,
     watermark: StorageWatermarkHandle,
+    plate_key: Arc<crate::plate_key::PlateKeyStore>,
     mut shutdown: oneshot::Receiver<()>,
 ) {
     let client = TunnelClient::new(
@@ -704,6 +707,8 @@ async fn run(
                     &frame_stats,
                     &engine_health,
                     &webrtc,
+                    &cloud_outbox,
+                    &plate_key,
                 );
                 let dispatch = pump_rpc_dispatch(
                     &*conn,
@@ -718,6 +723,7 @@ async fn run(
                     &webrtc,
                     &remote_shell,
                     &liveness,
+                    &plate_key,
                 );
                 let storage_events = pump_storage_events(&*conn, &watermark);
                 let eviction_events =
@@ -909,6 +915,7 @@ async fn pump_rpc_dispatch<H: TunnelHandle>(
     webrtc: &Arc<crate::webrtc_bridge::WebRtcBridge>,
     remote_shell: &Arc<crate::remote_shell::RemoteShellManager>,
     liveness: &crate::cloud_liveness::TunnelLiveness,
+    plate_key: &crate::plate_key::PlateKeyStore,
 ) {
     let Some(mut rx) = inbound else {
         debug!(core_id = %core_id, "no inbound channel on this connection; pump idle");
@@ -1102,6 +1109,11 @@ async fn pump_rpc_dispatch<H: TunnelHandle>(
             EnvelopeBody::ShellSessionClose(payload) => {
                 remote_shell.on_close(payload);
             }
+            // Never log the payload: it holds the key.
+            EnvelopeBody::PlateKeyUpdate(p) => match plate_key.install(p) {
+                Ok(()) => info!(core_id = %core_id, version = p.key_version, "plate key installed"),
+                Err(e) => warn!(core_id = %core_id, error = %e, "plate key update refused"),
+            },
             other => {
                 if let EnvelopeBody::HeartbeatAck(ack) = other {
                     // The only proof the cloud is still on the other end of
@@ -1405,6 +1417,7 @@ pub fn set_capability_profile(profile: String) {
     let _ = CAPABILITY_PROFILE.set(profile);
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn pump_heartbeats<H: TunnelHandle>(
     handle: &H,
     _core_id: &str,
@@ -1413,6 +1426,8 @@ async fn pump_heartbeats<H: TunnelHandle>(
     frame_stats: &nexus_pipeline::FrameStatsRegistry,
     engine_health: &EngineHealth,
     webrtc: &crate::webrtc_bridge::WebRtcBridge,
+    outbox: &nexus_cloud_client::TunnelOutbox,
+    plate_key: &crate::plate_key::PlateKeyStore,
 ) {
     // Reaching this function at all means the WSS handshake and the mTLS
     // client-certificate check both succeeded.
@@ -1462,6 +1477,17 @@ async fn pump_heartbeats<H: TunnelHandle>(
             .values()
             .filter(|s| s.is_online(now))
             .count() as u64;
+        let cloud_takes_plates =
+            outbox.supports(nexus_cloud_client::outbox::caps::PLATE_SIGHTING_BATCH);
+        let alpr_modes: Vec<nexus_config::AlprMode> = if cloud_takes_plates {
+            store
+                .list_cameras()
+                .await
+                .map(|cams| cams.iter().map(|c| c.behavior.alpr_mode).collect())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         // Durable outbox depth — rows still pending delivery, not the
         // count ever enqueued. A query failure is logged and reported
         // as 0 rather than blocking the heartbeat; a transient DB hiccup
@@ -1492,8 +1518,11 @@ async fn pump_heartbeats<H: TunnelHandle>(
                     ALPR_AVAILABLE.load(std::sync::atomic::Ordering::Relaxed),
                 )),
                 online_cameras,
-                // Reported only once the key file exists (SPEC-253).
-                plate_key_version: None,
+                plate_key_version: heartbeat_plate_key_version(
+                    cloud_takes_plates,
+                    &alpr_modes,
+                    plate_key.version(),
+                ),
                 queued_alerts,
                 release,
                 health,
@@ -1515,6 +1544,18 @@ async fn pump_heartbeats<H: TunnelHandle>(
         // forever; only an inbound `heartbeat_ack` proves the cloud is
         // there, and `pump_rpc_dispatch` records that (BUG-133).
     }
+}
+
+/// `plate_key_version` for the heartbeat (SPEC-253): sent only to a cloud
+/// that advertised `plate_sighting_batch` while a camera is in live mode;
+/// `Some(0)` there means "send me the key".
+fn heartbeat_plate_key_version(
+    cloud_takes_plates: bool,
+    alpr_modes: &[nexus_config::AlprMode],
+    key_version: u32,
+) -> Option<u64> {
+    (cloud_takes_plates && alpr_modes.contains(&nexus_config::AlprMode::Live))
+        .then_some(u64::from(key_version))
 }
 
 /// ADR-075 Tier 2 — publish the edge's storage watermark level over the new
@@ -4486,6 +4527,10 @@ mod heartbeat_ack_tests {
         (Arc::new(store), dir)
     }
 
+    fn no_plate_key() -> crate::plate_key::PlateKeyStore {
+        crate::plate_key::PlateKeyStore::load(std::path::Path::new("/nonexistent-state-dir"))
+    }
+
     fn live_view_manager() -> Arc<LiveViewManager> {
         LiveViewManager::new(
             Arc::new(LatestFrameCache::new()),
@@ -4541,6 +4586,8 @@ mod heartbeat_ack_tests {
             &FrameStatsRegistry::new(),
             &health,
             webrtc,
+            &TunnelOutbox::new(),
+            &no_plate_key(),
         )
         .await;
         let sent = tunnel.sent.lock();
@@ -4579,6 +4626,8 @@ mod heartbeat_ack_tests {
             &FrameStatsRegistry::new(),
             &health,
             &crate::webrtc_bridge::WebRtcBridge::disabled(),
+            &TunnelOutbox::new(),
+            &no_plate_key(),
         )
         .await;
         let sent = tunnel.sent.lock();
@@ -4613,6 +4662,8 @@ mod heartbeat_ack_tests {
             &FrameStatsRegistry::new(),
             &health,
             &crate::webrtc_bridge::WebRtcBridge::disabled(),
+            &TunnelOutbox::new(),
+            &no_plate_key(),
         )
         .await;
         let sent = tunnel.sent.lock();
@@ -4671,6 +4722,8 @@ mod heartbeat_ack_tests {
             &FrameStatsRegistry::new(),
             &health,
             &crate::webrtc_bridge::WebRtcBridge::disabled(),
+            &TunnelOutbox::new(),
+            &no_plate_key(),
         )
         .await;
         let sent = tunnel.sent.lock();
@@ -4958,6 +5011,8 @@ mod heartbeat_ack_tests {
         let tunnel = HalfOpenTunnel::default();
         let webrtc = crate::webrtc_bridge::WebRtcBridge::disabled();
 
+        let outbox = TunnelOutbox::new();
+        let plate_key = no_plate_key();
         let pump = pump_heartbeats(
             &tunnel,
             "core-1",
@@ -4966,6 +5021,8 @@ mod heartbeat_ack_tests {
             &frame_stats,
             &health,
             &webrtc,
+            &outbox,
+            &plate_key,
         );
         tokio::pin!(pump);
         // Poll for the condition rather than paying a fixed wait: the pump
@@ -5064,6 +5121,8 @@ mod heartbeat_ack_tests {
             let tunnel = CapturingTunnel::default();
             let webrtc = crate::webrtc_bridge::WebRtcBridge::disabled();
 
+            let outbox = TunnelOutbox::new();
+            let plate_key = no_plate_key();
             let pump = pump_heartbeats(
                 &tunnel,
                 "core-1",
@@ -5072,6 +5131,8 @@ mod heartbeat_ack_tests {
                 &frame_stats,
                 &health,
                 &webrtc,
+                &outbox,
+                &plate_key,
             );
             tokio::pin!(pump);
             let sent = tokio::time::timeout(Duration::from_secs(5), async {
@@ -5191,6 +5252,7 @@ mod heartbeat_ack_tests {
             &webrtc,
             &remote_shell,
             &liveness,
+            &no_plate_key(),
         )
         .await;
 
@@ -5261,6 +5323,7 @@ mod heartbeat_ack_tests {
                 &crate::webrtc_bridge::WebRtcBridge::disabled(),
                 &remote_shell,
                 &TunnelLiveness::new(),
+                &no_plate_key(),
             )
             .await;
             assert_eq!(outbox.roster_acked(), acked, "{status} ack for {revision}");
@@ -5389,6 +5452,7 @@ mod heartbeat_ack_tests {
             &crate::webrtc_bridge::WebRtcBridge::disabled(),
             &remote_shell,
             &TunnelLiveness::new(),
+            &no_plate_key(),
         )
         .await;
         tunnel.sent.load(Ordering::SeqCst)
@@ -5602,6 +5666,140 @@ mod heartbeat_ack_tests {
             .expect("the resend reaches its handler");
         let body: serde_json::Value = serde_json::from_slice(&response).unwrap();
         assert_eq!(body["unknown"], serde_json::json!([7]));
+    }
+
+    fn plate_key_update(
+        version: u64,
+        hmac: &[u8],
+    ) -> nexus_cloud_protocol::v1::PlateKeyUpdatePayload {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let mut seal_public = vec![0x04];
+        seal_public.extend(1..=64u8);
+        nexus_cloud_protocol::v1::PlateKeyUpdatePayload {
+            key_version: version,
+            hmac_key_b64: b64.encode(hmac),
+            seal_public_key_b64: b64.encode(seal_public),
+        }
+    }
+
+    /// SPEC-253 — `plate_key_version` goes only to a cloud that takes plate
+    /// batches, and only while a camera is live; `Some(0)` asks for the key.
+    #[test]
+    fn the_heartbeat_reports_the_plate_key_version_only_to_a_plate_cloud_with_a_live_camera() {
+        use nexus_config::AlprMode::{Live, Off, Shadow};
+        assert_eq!(heartbeat_plate_key_version(false, &[Live], 0), None);
+        assert_eq!(heartbeat_plate_key_version(true, &[Off, Shadow], 0), None);
+        let dir = tempfile::tempdir().unwrap();
+        let plate_key = crate::plate_key::PlateKeyStore::load(dir.path());
+        assert_eq!(
+            heartbeat_plate_key_version(true, &[Shadow, Live], plate_key.version()),
+            Some(0)
+        );
+        let hmac: Vec<u8> = (0..32).collect();
+        plate_key.install(&plate_key_update(5, &hmac)).unwrap();
+        assert_eq!(
+            heartbeat_plate_key_version(true, &[Live], plate_key.version()),
+            Some(5)
+        );
+    }
+
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<parking_lot::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// SPEC-253 — a received plate key is installed, and no log line at any
+    /// level, for a good update or a refused one, carries the HMAC key.
+    #[tokio::test]
+    async fn a_plate_key_update_is_installed_and_never_logged() {
+        let logs = LogBuffer::default();
+        let writer = logs.clone();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+        let hmac: Vec<u8> = (0..32).map(|i| i * 7 + 3).collect();
+        let good = plate_key_update(2, &hmac);
+        let mut bad = plate_key_update(3, &hmac[..31]);
+        bad.seal_public_key_b64 = good.seal_public_key_b64.clone();
+        let secrets = [
+            good.hmac_key_b64.clone(),
+            bad.hmac_key_b64.clone(),
+            hmac.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            hmac.iter().map(|b| format!("{b:02X}")).collect::<String>(),
+        ];
+
+        let (store, dir) = test_store().await;
+        let plate_key = crate::plate_key::PlateKeyStore::load(dir.path());
+        let outbox = Arc::new(TunnelOutbox::new());
+        let remote_shell = Arc::new(crate::remote_shell::RemoteShellManager::new(
+            Arc::new(crate::remote_shell::RemoteAccess::new(
+                nexus_config::RemoteAccessConfig::default(),
+                false,
+            )),
+            nexus_cloud_client::tunnel::TunnelClient::new(
+                "wss://cloud.invalid/v1/tunnel",
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
+            None,
+            Arc::clone(&outbox),
+        ));
+        let (tx, rx) = mpsc::channel(2);
+        for payload in [good, bad] {
+            tx.send(Envelope {
+                meta: EnvelopeMeta {
+                    id: uuid::Uuid::now_v7().to_string(),
+                    in_reply_to: None,
+                    seq: None,
+                    trace: None,
+                    ts: Utc::now().to_rfc3339(),
+                    v: 1,
+                },
+                body: EnvelopeBody::PlateKeyUpdate(payload),
+            })
+            .await
+            .unwrap();
+        }
+        drop(tx);
+        pump_rpc_dispatch(
+            &HalfOpenTunnel::default(),
+            Some(rx),
+            None,
+            "core-1",
+            &outbox,
+            &Arc::new(nexus_cloud_client::entitlements::EntitlementCache::new()),
+            &Arc::new(crate::cloud_alert_sink::PendingAckRegistry::new()),
+            &store,
+            &live_view_manager(),
+            &crate::webrtc_bridge::WebRtcBridge::disabled(),
+            &remote_shell,
+            &TunnelLiveness::new(),
+            &plate_key,
+        )
+        .await;
+
+        let key = plate_key.current().expect("the good update is installed");
+        assert_eq!(key.version, 2);
+        assert_eq!(key.hmac.to_vec(), hmac);
+        let logs = String::from_utf8(logs.0.lock().clone()).unwrap();
+        assert!(!logs.is_empty(), "the subscriber captured nothing");
+        for secret in secrets {
+            assert!(!logs.contains(&secret), "{logs}");
+        }
     }
 }
 

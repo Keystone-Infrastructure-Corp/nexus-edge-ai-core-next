@@ -52,6 +52,9 @@ pub mod caps {
     pub const EMBEDDING_DTYPE_F16: &str = "embedding_dtype_f16";
     /// Cloud accepts `CameraRosterEntry.alpr` (SPEC-252).
     pub const CAMERA_ROSTER_ALPR: &str = "camera_roster_alpr";
+    /// Cloud accepts plate sighting batches, sends the plate key and reads
+    /// `plate_key_version` (SPEC-253).
+    pub const PLATE_SIGHTING_BATCH: &str = "plate_sighting_batch";
 }
 
 /// Shared, swappable tunnel handle slot. See module docs.

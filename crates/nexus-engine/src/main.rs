@@ -58,6 +58,7 @@ mod oauth_sessions;
 // Only an engine that can build ORT sessions has any to prewarm.
 #[cfg(feature = "ort")]
 mod ov_prewarm;
+mod plate_key;
 mod proc_metrics;
 mod reconciler;
 mod remote_shell;
@@ -1729,6 +1730,7 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
             panic_watermark_pct: effective_panic_pct,
         },
         alpr_handle.clone(),
+        std::sync::Arc::new(plate_key::PlateKeyStore::load(&state_dir)),
     );
 
     // Phase 9 (M_OTA) — boot-time finalize of any update that was

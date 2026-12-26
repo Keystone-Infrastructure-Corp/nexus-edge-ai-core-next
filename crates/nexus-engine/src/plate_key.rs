@@ -1,0 +1,308 @@
+//! The org's plate key on the box (SPEC-253): one 0600 file in the state
+//! folder, never the database, a config file, a log line or the bundle.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use nexus_alpr::PlateKey;
+use nexus_cloud_protocol::v1::PlateKeyUpdatePayload;
+use parking_lot::Mutex;
+use tracing::warn;
+
+/// Why an install was refused. Carries no key material.
+#[derive(Debug, thiserror::Error)]
+pub enum PlateKeyError {
+    #[error("key version must be 1 or more and fit u32")]
+    Version,
+    #[error("hmac key is not 32 bytes of standard base64")]
+    HmacKey,
+    #[error("seal public key is not 65 bytes of uncompressed SEC1 in standard base64")]
+    SealKey,
+    #[error("key file write failed: {0}")]
+    Io(std::io::ErrorKind),
+}
+
+const FILE: &str = "plate-key.json";
+/// Never read as the key; removed before each install so a crashed one
+/// cannot block the next.
+const TMP: &str = "plate-key.json.tmp";
+
+/// The file's content. Base64 as the cloud sent it.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct KeyFile<'a> {
+    version: u32,
+    hmac_key_b64: &'a str,
+    seal_public_key_b64: &'a str,
+}
+
+/// Shared (`Arc<PlateKeyStore>`): the tunnel installs, the plate worker and
+/// the un-enrolment paths read and remove.
+pub struct PlateKeyStore {
+    dir: PathBuf,
+    /// Held across a whole install so two installs never share the temp file.
+    key: Mutex<Option<Arc<PlateKey>>>,
+}
+
+impl PlateKeyStore {
+    /// Never fails: no readable, well-formed file means no key.
+    pub fn load(state_dir: &Path) -> Self {
+        let path = state_dir.join(FILE);
+        let key = match std::fs::read(&path) {
+            Ok(bytes) => {
+                let key = serde_json::from_slice::<KeyFile>(&bytes)
+                    .ok()
+                    .and_then(|f| {
+                        decode(f.version.into(), f.hmac_key_b64, f.seal_public_key_b64).ok()
+                    });
+                if key.is_none() {
+                    // Never the parse error: it can quote the content.
+                    warn!(file = %path.display(), "plate key file is malformed; holding no plate key");
+                }
+                key
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                warn!(file = %path.display(), error = %e.kind(), "plate key file is unreadable; holding no plate key");
+                None
+            }
+        };
+        Self {
+            dir: state_dir.to_path_buf(),
+            key: Mutex::new(key.map(Arc::new)),
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))] // the plate worker reads it (SPEC-253)
+    pub fn current(&self) -> Option<Arc<PlateKey>> {
+        self.key.lock().clone()
+    }
+
+    /// 0 for no key.
+    pub fn version(&self) -> u32 {
+        self.key.lock().as_ref().map_or(0, |k| k.version)
+    }
+
+    /// Validates, writes the file (0600 from creation), then swaps the key
+    /// in memory. A refused or failed install keeps the old key.
+    pub fn install(&self, update: &PlateKeyUpdatePayload) -> Result<(), PlateKeyError> {
+        let key = decode(
+            update.key_version,
+            &update.hmac_key_b64,
+            &update.seal_public_key_b64,
+        )?;
+        let mut held = self.key.lock();
+        let tmp = self.dir.join(TMP);
+        let io = |e: std::io::Error| PlateKeyError::Io(e.kind());
+        match std::fs::remove_file(&tmp) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io(e)),
+            _ => {}
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&tmp).map_err(io)?;
+        let content = KeyFile {
+            version: key.version,
+            hmac_key_b64: &update.hmac_key_b64,
+            seal_public_key_b64: &update.seal_public_key_b64,
+        };
+        serde_json::to_writer(&mut file, &content).map_err(|e| {
+            PlateKeyError::Io(e.io_error_kind().unwrap_or(std::io::ErrorKind::Other))
+        })?;
+        file.sync_all().map_err(io)?;
+        drop(file);
+        std::fs::rename(&tmp, self.dir.join(FILE)).map_err(io)?;
+        *held = Some(Arc::new(key));
+        Ok(())
+    }
+
+    /// Deletes the file and forgets the key; no file is not an error.
+    #[cfg_attr(not(test), allow(dead_code))] // the un-enrolment paths call it (SPEC-253)
+    pub fn remove(&self) -> std::io::Result<()> {
+        let mut held = self.key.lock();
+        *held = None;
+        match std::fs::remove_file(self.dir.join(FILE)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn decode(version: u64, hmac_b64: &str, seal_public_b64: &str) -> Result<PlateKey, PlateKeyError> {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let version = u32::try_from(version)
+        .ok()
+        .filter(|v| *v >= 1)
+        .ok_or(PlateKeyError::Version)?;
+    let seal_public: [u8; 65] = b64
+        .decode(seal_public_b64)
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .filter(|bytes: &[u8; 65]| bytes[0] == 0x04)
+        .ok_or(PlateKeyError::SealKey)?;
+    let mut key = PlateKey::new(version, [0; 32], seal_public);
+    // Decoded straight into the zeroizing buffer, so no other copy exists.
+    match b64.decode_slice(hmac_b64, &mut key.hmac[..]) {
+        Ok(32) => Ok(key),
+        _ => Err(PlateKeyError::HmacKey),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine;
+
+    fn b64(bytes: &[u8]) -> String {
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    fn hmac(seed: u8) -> Vec<u8> {
+        (0..32).map(|i| i + seed).collect()
+    }
+
+    fn seal_public(seed: u8) -> Vec<u8> {
+        let mut key = vec![0x04];
+        key.extend((0..64).map(|i| i + seed));
+        key
+    }
+
+    fn update(version: u64, hmac: &[u8], seal_public: &[u8]) -> PlateKeyUpdatePayload {
+        PlateKeyUpdatePayload {
+            key_version: version,
+            hmac_key_b64: b64(hmac),
+            seal_public_key_b64: b64(seal_public),
+        }
+    }
+
+    fn files(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn assert_key(store: &PlateKeyStore, version: u32, seed: u8) {
+        let key = store.current().expect("a key is held");
+        assert_eq!(key.version, version);
+        assert_eq!(store.version(), version);
+        assert_eq!(key.hmac.to_vec(), hmac(seed));
+        assert_eq!(key.seal_public.to_vec(), seal_public(seed));
+    }
+
+    #[test]
+    fn an_installed_key_loads_back_from_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PlateKeyStore::load(dir.path());
+        store
+            .install(&update(3, &hmac(1), &seal_public(1)))
+            .unwrap();
+        assert_key(&store, 3, 1);
+        assert_key(&PlateKeyStore::load(dir.path()), 3, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_key_file_is_0600_and_alone_in_the_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = PlateKeyStore::load(dir.path());
+        store
+            .install(&update(1, &hmac(0), &seal_public(0)))
+            .unwrap();
+        store
+            .install(&update(2, &hmac(5), &seal_public(5)))
+            .unwrap();
+        let mode = std::fs::metadata(dir.path().join(FILE))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(files(dir.path()), vec![FILE.to_string()]);
+    }
+
+    #[test]
+    fn a_bad_update_is_refused_and_the_old_key_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PlateKeyStore::load(dir.path());
+        store
+            .install(&update(4, &hmac(2), &seal_public(2)))
+            .unwrap();
+        let mut not_uncompressed = seal_public(9);
+        not_uncompressed[0] = 0x02;
+        let bad_b64 = PlateKeyUpdatePayload {
+            hmac_key_b64: "not base64!".into(),
+            ..update(5, &hmac(9), &seal_public(9))
+        };
+        for (name, bad) in [
+            ("short hmac", update(5, &hmac(9)[..31], &seal_public(9))),
+            (
+                "long hmac",
+                update(5, &[hmac(9), vec![0]].concat(), &seal_public(9)),
+            ),
+            (
+                "short public key",
+                update(5, &hmac(9), &seal_public(9)[..64]),
+            ),
+            ("not 0x04", update(5, &hmac(9), &not_uncompressed)),
+            ("bad base64", bad_b64.clone()),
+            ("version 0", update(0, &hmac(9), &seal_public(9))),
+            (
+                "version over u32",
+                update(1 << 32, &hmac(9), &seal_public(9)),
+            ),
+        ] {
+            assert!(store.install(&bad).is_err(), "{name} was accepted");
+            assert_key(&store, 4, 2);
+            assert_key(&PlateKeyStore::load(dir.path()), 4, 2);
+        }
+    }
+
+    #[test]
+    fn a_leftover_temporary_file_is_not_the_key_and_does_not_block_an_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PlateKeyStore::load(dir.path());
+        store
+            .install(&update(6, &hmac(3), &seal_public(3)))
+            .unwrap();
+        let stray = serde_json::json!({
+            "version": 9,
+            "hmac_key_b64": b64(&hmac(7)),
+            "seal_public_key_b64": b64(&seal_public(7)),
+        });
+        std::fs::write(dir.path().join(format!("{FILE}.tmp")), stray.to_string()).unwrap();
+        let reloaded = PlateKeyStore::load(dir.path());
+        assert_key(&reloaded, 6, 3);
+        reloaded
+            .install(&update(7, &hmac(4), &seal_public(4)))
+            .unwrap();
+        assert_key(&PlateKeyStore::load(dir.path()), 7, 4);
+    }
+
+    #[test]
+    fn remove_deletes_the_file_and_a_malformed_file_is_no_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PlateKeyStore::load(dir.path());
+        store
+            .install(&update(2, &hmac(1), &seal_public(1)))
+            .unwrap();
+        assert_eq!(files(dir.path()), vec![FILE.to_string()]);
+        store.remove().unwrap();
+        assert!(store.current().is_none());
+        assert_eq!(files(dir.path()), Vec::<String>::new());
+        store.remove().unwrap();
+
+        std::fs::write(
+            dir.path().join(FILE),
+            "{\"version\": 3, \"hmac_key_b64\": 1}",
+        )
+        .unwrap();
+        let store = PlateKeyStore::load(dir.path());
+        assert_eq!(store.version(), 0);
+        assert!(store.current().is_none());
+    }
+}
