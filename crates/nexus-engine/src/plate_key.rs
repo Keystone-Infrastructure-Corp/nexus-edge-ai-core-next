@@ -170,7 +170,7 @@ mod tests {
     /// A valid P-256 point: the base point G for an even seed, the golden
     /// vectors' recipient key for an odd one.
     fn seal_public(seed: u8) -> Vec<u8> {
-        hex::decode(if seed % 2 == 0 {
+        hex::decode(if seed.is_multiple_of(2) {
             P256_G
         } else {
             VECTORS_RECIPIENT
