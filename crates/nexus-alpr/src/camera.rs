@@ -66,6 +66,8 @@ struct TrackState {
     entry: RingEntry,
     /// The last detected box.
     last_box: BBox,
+    /// The track's `age_frames` on its last detection.
+    last_age: u32,
 }
 
 /// A track that ended less than [`MERGE_WINDOW`] ago.
@@ -125,7 +127,12 @@ impl AlprCamera {
         let gone: Vec<TrackId> = self
             .live
             .keys()
-            .filter(|id| !vehicles.iter().any(|t| t.track_id == **id))
+            // Ages only grow, so a younger track under a live id is a restarted tracker's.
+            .filter(|id| {
+                !vehicles
+                    .iter()
+                    .any(|t| t.track_id == **id && t.age_frames >= self.live[*id].last_age)
+            })
             .copied()
             .collect();
         let outcomes = gone
@@ -161,6 +168,7 @@ impl AlprCamera {
                 continue;
             };
             state.last_box = bbox;
+            state.last_age = t.age_frames;
             state.stable |= t.age_frames >= STABLE_AGE_FRAMES;
             if let (Some(rgb), true) = (&rgb, t.age_frames >= STABLE_AGE_FRAMES) {
                 let job = Job {
@@ -213,6 +221,7 @@ impl AlprCamera {
             gate_check: None,
             entry: RingEntry::default(),
             last_box,
+            last_age: 0,
         }
     }
 
@@ -307,7 +316,11 @@ impl Job<'_> {
         let gate_over = state
             .gate_check
             .is_some_and(|(_, t)| self.now.saturating_duration_since(t) >= BACKOFF_MAX);
-        if self.frame_no < state.gate_next && !gate_over {
+        // The gate wait holds only while the vehicle has not moved.
+        let moved = state
+            .gate_check
+            .is_some_and(|(b, _)| b.iou(&self.bbox) < PARKED_IOU);
+        if self.frame_no < state.gate_next && !gate_over && !moved {
             return Ok(());
         }
         let (fw, fh) = (self.frame.width, self.frame.height);
@@ -869,7 +882,8 @@ mod tests {
         let mut sim = Sim::new(1536, false, 300.0, plate());
         sim.localised_on(1000, |age| vehicle(1, age, VEHICLE));
         sim.frame = frame(1536, true);
-        let outcome = sim.track(1, VEHICLE, 400);
+        sim.localised_on(400, |age| vehicle(1, 1000 + age, VEHICLE));
+        let outcome = sim.step(&[]).remove(0);
         assert!(outcome.read);
     }
 
@@ -929,6 +943,58 @@ mod tests {
         sim.step(&[]);
         assert_eq!(sim.localiser_calls(), 0);
         assert_eq!(sim.cam.readiness().tracks, 0);
+    }
+
+    /// Id 1 reads to consensus, then a restarted tracker hands out id 1 again
+    /// at age 1 on `second`; the new track runs until stable and ends. The
+    /// recogniser calls and the outcomes of the restarted part.
+    fn restarted_id(second: BBox) -> (Sim, usize) {
+        let reads = vec![
+            read("7ABC123", 0.99),
+            read("7ABC123", 0.99),
+            read("8XYZ999", 0.99),
+        ];
+        let mut sim = Sim::new(1536, true, 300.0, reads);
+        for age in 0..50 {
+            sim.step(&[vehicle(1, age, VEHICLE)]);
+        }
+        assert_eq!(sim.calls(), 2);
+        let mut outcomes = 0;
+        for age in 1..50 {
+            outcomes += sim.step(&[vehicle(1, age, second)]).len();
+        }
+        outcomes += sim.step(&[]).len();
+        (sim, outcomes)
+    }
+
+    #[test]
+    fn a_reused_track_id_on_another_box_is_worked_from_scratch() {
+        let (sim, outcomes) = restarted_id(OTHER_VEHICLE);
+        assert_eq!(outcomes, 2);
+        assert_eq!(sim.calls(), 4);
+        assert_eq!(sim.cam.readiness().tracks, 2);
+    }
+
+    #[test]
+    fn a_reused_track_id_on_the_same_box_stays_one_sighting() {
+        let (sim, _) = restarted_id(VEHICLE);
+        assert_eq!(sim.calls(), 2);
+        assert_eq!(sim.cam.readiness().tracks, 1);
+    }
+
+    #[test]
+    fn a_parked_vehicle_that_moves_is_localised_on_that_frame() {
+        let mut sim = Sim::new(1536, true, 100.0, plate());
+        // Checks at 0, 1, 3 ... 255 frames: the gate wait is now 256 frames.
+        sim.localised_on(300, |age| vehicle(1, age, VEHICLE));
+        let moved = BBox {
+            x1: 200.0,
+            x2: 800.0,
+            ..VEHICLE
+        };
+        let before = sim.localiser_calls();
+        sim.step(&[vehicle(1, 305, moved)]);
+        assert_eq!(sim.localiser_calls(), before + 1);
     }
 
     #[test]
