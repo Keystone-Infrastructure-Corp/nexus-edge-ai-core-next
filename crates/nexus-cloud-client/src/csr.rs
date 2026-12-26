@@ -79,15 +79,32 @@ pub enum CsrError {
 /// or when CSR serialisation fails.
 pub fn generate_keypair_and_csr(common_name: &str) -> Result<CsrBundle, CsrError> {
     let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+    Ok(CsrBundle {
+        csr_pem: csr_for(&key_pair, common_name)?,
+        private_key_pem: key_pair.serialize_pem(),
+    })
+}
+
+/// Prove that this box still holds `private_key_pem`, the key of its previous
+/// enrollment (BUG-424): a CSR signed by that key whose Common Name is `code`.
+///
+/// Enrollment-svc checks the signature and issues nothing from it. The code is
+/// single use, so the proof is worthless once the code is spent.
+///
+/// # Errors
+///
+/// Returns [`CsrError::Rcgen`] when the key cannot be parsed or the CSR cannot
+/// be serialised.
+pub fn prove_key(private_key_pem: &str, code: &str) -> Result<String, CsrError> {
+    csr_for(&KeyPair::from_pem(private_key_pem)?, code)
+}
+
+fn csr_for(key_pair: &KeyPair, common_name: &str) -> Result<String, CsrError> {
     let mut params = CertificateParams::new(Vec::<String>::new())?;
     let mut dn = DistinguishedName::new();
     dn.push(DnType::CommonName, common_name.to_string());
     params.distinguished_name = dn;
-    let csr = params.serialize_request(&key_pair)?;
-    Ok(CsrBundle {
-        csr_pem: csr.pem()?,
-        private_key_pem: key_pair.serialize_pem(),
-    })
+    Ok(params.serialize_request(key_pair)?.pem()?)
 }
 
 /// v0.1.36 (M-HTTPS Phase 3) — generate a fresh ECDSA P-256 keypair +
