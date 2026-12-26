@@ -28,23 +28,28 @@ const TRACK_IDLE: Duration = Duration::from_secs(10);
 pub struct AlprWorker;
 
 impl AlprWorker {
-    /// Starts the worker. Without models, or on a Hailo profile, it starts
-    /// nothing: the feed drops every frame and [`AlprHandle::available`]
-    /// says why.
-    pub fn spawn(models: Option<PlateModels>, profile: &str) -> (Arc<dyn AlprFeed>, AlprHandle) {
+    /// Starts the worker. Without models, on a Hailo profile, or with no
+    /// profile (the probe did not answer in time), it starts nothing: the
+    /// feed drops every frame and [`AlprHandle::available`] says why.
+    pub fn spawn(
+        models: Option<PlateModels>,
+        profile: Option<&str>,
+    ) -> (Arc<dyn AlprFeed>, AlprHandle) {
         Self::spawn_with(models, profile, TRACK_IDLE, QUEUE_FRAMES)
     }
 
     fn spawn_with(
         models: Option<PlateModels>,
-        profile: &str,
+        profile: Option<&str>,
         idle: Duration,
         queue: usize,
     ) -> (Arc<dyn AlprFeed>, AlprHandle) {
         let unavailable = match (profile, &models) {
+            // An unknown profile may be a Hailo one.
+            (None, _) => Some("profile_unknown"),
             // The plate models run on ONNX Runtime, which a Hailo box keeps
             // for its detector.
-            ("hailo", _) => Some("hailo"),
+            (Some("hailo"), _) => Some("hailo"),
             (_, None) => Some("models_missing"),
             _ => None,
         };
@@ -91,22 +96,19 @@ pub struct AlprHandle {
 }
 
 impl AlprHandle {
-    /// `Err("hailo")` or `Err("models_missing")` when the worker does not run.
+    /// `Err("hailo")`, `Err("models_missing")` or `Err("profile_unknown")`
+    /// when the worker does not run.
     pub fn available(&self) -> Result<(), &'static str> {
         self.unavailable.map_or(Ok(()), Err)
     }
 
     /// The camera's counts, kept from its first frame until it is forgotten.
-    // Read by the RPC handler, roster, heartbeat and stats of later SPEC-252 units.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn readiness(&self, camera_id: CameraId) -> Option<ReadinessCounts> {
         lock(&self.shared).counts.get(&camera_id).cloned()
     }
 
     /// Drops the camera's counts and track state, for a camera whose mode
     /// went back to off. Frames it queued before are dropped too.
-    // Called by the later SPEC-252 unit that applies a mode change.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn forget(&self, camera_id: CameraId) {
         let mut shared = lock(&self.shared);
         shared.counts.remove(&camera_id);
@@ -220,7 +222,7 @@ fn publish(shared: &Mutex<Shared>, camera_id: CameraId, camera: &Camera, ended: 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Instant;
 
@@ -231,7 +233,7 @@ mod tests {
     use super::*;
 
     /// What the recogniser reads; it must never leave the worker.
-    const MARKER: &str = "QZ7MARKER9";
+    pub(crate) const MARKER: &str = "QZ7MARKER9";
     const VEHICLE: BBox = BBox {
         x1: 100.0,
         y1: 20.0,
@@ -361,10 +363,21 @@ mod tests {
         handle.readiness(1).unwrap()
     }
 
+    /// A running worker whose recogniser read [`MARKER`] on one finished
+    /// track of camera 1, for the tests of what reads its handle. Needs a
+    /// multi-threaded runtime.
+    pub(crate) async fn handle_after_a_marker_pass() -> AlprHandle {
+        let mocks = Mocks::new(true);
+        let (feed, handle) = AlprWorker::spawn_with(mocks.models(), Some("cpu"), WAIT, 64);
+        pass(&*feed, true);
+        assert_eq!(counted_pass(&handle).await.tracks_read, 1);
+        handle
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn readiness_has_the_counts_after_a_run_reaches_consensus() {
         let mocks = Mocks::new(true);
-        let (feed, handle) = AlprWorker::spawn_with(mocks.models(), "cpu", WAIT, 64);
+        let (feed, handle) = AlprWorker::spawn_with(mocks.models(), Some("cpu"), WAIT, 64);
         assert_eq!(handle.available(), Ok(()));
         pass(&*feed, true);
         let counts = counted_pass(&handle).await;
@@ -385,7 +398,7 @@ mod tests {
     async fn a_pass_stays_counted_however_long_the_scene_stays_empty() {
         let mocks = Mocks::new(true);
         let idle = Duration::from_millis(50);
-        let (feed, handle) = AlprWorker::spawn_with(mocks.models(), "cpu", idle, 64);
+        let (feed, handle) = AlprWorker::spawn_with(mocks.models(), Some("cpu"), idle, 64);
         // No trailing frame: the worker ends the track on its own.
         pass(&*feed, false);
         assert_eq!(counted_pass(&handle).await.tracks_read, 1);
@@ -396,7 +409,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn forget_drops_the_counts_and_the_track_state() {
         let mocks = Mocks::new(true);
-        let (feed, handle) = AlprWorker::spawn_with(mocks.models(), "cpu", WAIT, 64);
+        let (feed, handle) = AlprWorker::spawn_with(mocks.models(), Some("cpu"), WAIT, 64);
         pass(&*feed, true);
         counted_pass(&handle).await;
         handle.forget(1);
@@ -415,13 +428,26 @@ mod tests {
         {
             let mocks = Mocks::new(true);
             let models = mocks.models().filter(|_| with_models);
-            let (feed, handle) = AlprWorker::spawn_with(models, profile, WAIT, 64);
+            let (feed, handle) = AlprWorker::spawn_with(models, Some(profile), WAIT, 64);
             assert_eq!(handle.available(), Err(reason));
             pass(&*feed, true);
             tokio::time::sleep(Duration::from_millis(200)).await;
             assert_eq!(mocks.calls(), 0, "{profile}");
             assert_eq!(handle.readiness(1), None, "{profile}");
         }
+    }
+
+    /// A probe that never answered leaves the profile unknown: the box may be
+    /// a Hailo one, so the worker does not run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unknown_profile_starts_nothing() {
+        let mocks = Mocks::new(true);
+        let (feed, handle) = AlprWorker::spawn_with(mocks.models(), None, WAIT, 64);
+        assert_eq!(handle.available(), Err("profile_unknown"));
+        pass(&*feed, true);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(mocks.calls(), 0);
+        assert_eq!(handle.readiness(1), None);
     }
 
     /// Parks its first call until the test lets it go, and counts calls.
@@ -451,7 +477,7 @@ mod tests {
             calls: AtomicU32::new(0),
         });
         let models: PlateModels = (localiser.clone(), Arc::new(Recogniser::default()));
-        let (feed, _handle) = AlprWorker::spawn_with(Some(models), "cpu", WAIT, 2);
+        let (feed, _handle) = AlprWorker::spawn_with(Some(models), Some("cpu"), WAIT, 2);
         let frame = frame();
         feed.submit(1, frame.clone(), vehicle(10));
         entered
@@ -552,7 +578,7 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let mocks = Mocks::new(true);
-            let (feed, handle) = AlprWorker::spawn_with(mocks.models(), "cpu", WAIT, 64);
+            let (feed, handle) = AlprWorker::spawn_with(mocks.models(), Some("cpu"), WAIT, 64);
             pass(&*feed, true);
             let counts = counted_pass(&handle).await;
             // The marker was read, so there was something to leak.

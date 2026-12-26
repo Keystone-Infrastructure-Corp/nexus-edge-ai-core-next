@@ -33,6 +33,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
+use nexus_bus::BusExt;
 use nexus_cloud_client::{
     AuditSink, DispatchError, EnvelopeContext, Handler, RejectReason, RpcDispatcher, VerifiedActor,
 };
@@ -88,6 +89,13 @@ pub struct EngineRpcHandler {
     /// manager and `ApiState`. Only [`Self::handle_put_remote_access`]
     /// writes it.
     pub remote_access: Arc<crate::remote_shell::RemoteAccess>,
+    /// SPEC-252 — the plate pipeline, for whether a mode other than off can
+    /// run and to forget a camera set back to off.
+    pub alpr: crate::alpr_worker::AlprHandle,
+    /// Where a camera row this handler stores is announced.
+    pub bus: Arc<dyn nexus_bus::Bus>,
+    /// Holds the camera save lock (SPEC-088) a camera row write takes.
+    pub frame_stats: Arc<nexus_pipeline::FrameStatsRegistry>,
 }
 
 /// Refusal when the cloud tries to switch remote access on for a box
@@ -221,6 +229,16 @@ impl Handler for EngineRpcHandler {
                 .await
                 .map_err(EngineRpcError::into_wire_json);
         }
+        // SPEC-252 — a camera's ALPR mode is set only here: the local admin
+        // API has no route that changes it.
+        if envelope.method.eq_ignore_ascii_case("POST") {
+            if let Some(camera) = alpr_mode_target(envelope.path) {
+                return self
+                    .handle_alpr_modes(camera, actor, body)
+                    .await
+                    .map_err(EngineRpcError::into_wire_json);
+            }
+        }
         // Phase A Step 5: every other `/admin/*` path is forwarded
         // verbatim to the engine's own local admin API. This unblocks
         // the full cloud-side administration & troubleshooting
@@ -315,6 +333,154 @@ impl EngineRpcHandler {
             "remote access switched by the cloud",
         );
         Ok(serde_json::to_vec(&self.remote_access.state()).unwrap_or_default())
+    }
+
+    /// SPEC-252 — `POST /admin/cameras/{id}/alpr-mode` `{"mode": m}` (one
+    /// camera, `camera` is `Some`) and `POST /admin/alpr/modes`
+    /// `{"modes": [{"edge_camera_id": id, "mode": m}]}` (`camera` is `None`).
+    /// `live` is a bad request and a mode other than off while the plate
+    /// pipeline cannot run a conflict naming why; either refuses the whole
+    /// request. An unknown camera is listed in the reply and skipped (the
+    /// one-camera path answers 404). Replies `{"changed": [ids], "unknown":
+    /// [ids]}`; an unchanged mode writes nothing.
+    async fn handle_alpr_modes(
+        &self,
+        camera: Option<nexus_types::CameraId>,
+        actor: &VerifiedActor,
+        body: Option<&[u8]>,
+    ) -> Result<Vec<u8>, EngineRpcError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct One {
+            mode: nexus_config::AlprMode,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Item {
+            edge_camera_id: nexus_types::CameraId,
+            mode: nexus_config::AlprMode,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Bulk {
+            modes: Vec<Item>,
+        }
+        if !actor
+            .perm
+            .as_deref()
+            .map_or(is_priviledged_role(&actor.role), |permission| {
+                permission == "settings.write"
+            })
+        {
+            return Err(EngineRpcError::NotFound(
+                "no handler for this path".to_string(),
+            ));
+        }
+        let body = body.unwrap_or_default();
+        let items: Vec<_> = match camera {
+            Some(id) => serde_json::from_slice::<One>(body)
+                .map(|one| vec![(id, one.mode)])
+                .map_err(|_| {
+                    EngineRpcError::BadRequest(
+                        "body must be {\"mode\": \"off\" | \"shadow\"}".to_string(),
+                    )
+                })?,
+            None => serde_json::from_slice::<Bulk>(body)
+                .map(|bulk| {
+                    bulk.modes
+                        .into_iter()
+                        .map(|item| (item.edge_camera_id, item.mode))
+                        .collect()
+                })
+                .map_err(|_| {
+                    EngineRpcError::BadRequest(
+                        "body must be {\"modes\": [{\"edge_camera_id\": n, \"mode\": m}]}"
+                            .to_string(),
+                    )
+                })?,
+        };
+        if items
+            .iter()
+            .any(|(_, mode)| *mode == nexus_config::AlprMode::Live)
+        {
+            return Err(EngineRpcError::BadRequest(
+                "mode live is not supported".to_string(),
+            ));
+        }
+        if items.iter().any(|(_, mode)| !mode.is_off()) {
+            if let Err(reason) = self.alpr.available() {
+                return Err(EngineRpcError::Conflict(format!(
+                    "the plate pipeline cannot run on this appliance: {reason}"
+                ))
+                .because(reason));
+            }
+        }
+        // SPEC-088 — read and written under the camera save lock, so no other
+        // camera save lands between the read and the write and is set back.
+        // Zones and the enabled flag are unchanged, so there is nothing to
+        // request from the zone registry.
+        let saving = self.frame_stats.zone_application().saves().write().await;
+        let mut cameras = self
+            .store
+            .list_cameras()
+            .await
+            .map_err(|e| EngineRpcError::Internal(format!("list_cameras: {e}")))?;
+        let (mut changed, mut unknown) = (Vec::new(), Vec::new());
+        for (id, mode) in items {
+            match cameras.iter_mut().find(|c| c.id == id) {
+                None => unknown.push(id),
+                Some(cam) if cam.behavior.alpr_mode == mode => {}
+                Some(cam) => {
+                    cam.behavior.alpr_mode = mode;
+                    if !changed.contains(&id) {
+                        changed.push(id);
+                    }
+                }
+            }
+        }
+        if let (Some(id), false) = (camera, unknown.is_empty()) {
+            return Err(EngineRpcError::NotFound(format!("camera {id} not found"))
+                .because("camera_not_found"));
+        }
+        let changed_cameras: Vec<_> = cameras.iter().filter(|c| changed.contains(&c.id)).collect();
+        if !changed_cameras.is_empty() {
+            let mut tx = self
+                .store
+                .begin_tx()
+                .await
+                .map_err(|e| EngineRpcError::Internal(format!("begin_tx: {e}")))?;
+            for cam in &changed_cameras {
+                self.store
+                    .upsert_camera_tx(&mut tx, cam)
+                    .await
+                    .map_err(|e| EngineRpcError::Internal(format!("upsert_camera: {e}")))?;
+            }
+            Store::commit_tx(tx)
+                .await
+                .map_err(|e| EngineRpcError::Internal(format!("commit: {e}")))?;
+        }
+        drop(saving);
+        if !changed_cameras.is_empty() {
+            for cam in changed_cameras
+                .iter()
+                .filter(|c| c.behavior.alpr_mode.is_off())
+            {
+                self.alpr.forget(cam.id);
+            }
+            // The reconciler applies the stored rows; the roster reports them.
+            let _ = self
+                .bus
+                .publish(
+                    nexus_bus::topic::CONFIG_CHANGED,
+                    &json!({ "kind": "camera", "action": "upsert" }),
+                )
+                .await;
+            info!(cameras = ?changed, actor_sub = %actor.sub, "alpr modes set by the cloud");
+        }
+        Ok(
+            serde_json::to_vec(&json!({ "changed": changed, "unknown": unknown }))
+                .unwrap_or_default(),
+        )
     }
 
     async fn handle_expedite(
@@ -897,6 +1063,19 @@ fn is_remote_access_path(path: &str) -> bool {
     path.strip_suffix('/').unwrap_or(path) == "/admin/remote_access"
 }
 
+/// SPEC-252 — `Some(None)` for `/admin/alpr/modes`, `Some(Some(id))` for
+/// `/admin/cameras/{id}/alpr-mode`, tolerating one trailing slash.
+fn alpr_mode_target(path: &str) -> Option<Option<nexus_types::CameraId>> {
+    let path = path.strip_suffix('/').unwrap_or(path);
+    if path == "/admin/alpr/modes" {
+        return Some(None);
+    }
+    let id = path
+        .strip_prefix("/admin/cameras/")?
+        .strip_suffix("/alpr-mode")?;
+    id.parse().ok().map(Some)
+}
+
 fn is_expedite_path(path: &str) -> bool {
     parse_expedite_clip_id(path).is_some()
 }
@@ -1477,6 +1656,9 @@ mod tests {
                 nexus_config::RemoteAccessConfig::default(),
                 false,
             )),
+            alpr: crate::alpr_worker::AlprWorker::spawn(None, Some("cpu")).1,
+            bus: Arc::new(nexus_bus::BroadcastBus::new(16)),
+            frame_stats: Arc::new(nexus_pipeline::FrameStatsRegistry::new()),
         };
         let actor = VerifiedActor {
             sub: "0190f7be-7c6a-7d4f-8f01-d9b1f0c0c100".into(),
@@ -1543,6 +1725,9 @@ mod tests {
             http_client: reqwest::Client::new(),
             admin_secret: None,
             remote_access: Arc::clone(&access),
+            alpr: crate::alpr_worker::AlprWorker::spawn(None, Some("cpu")).1,
+            bus: Arc::new(nexus_bus::BroadcastBus::new(16)),
+            frame_stats: Arc::new(nexus_pipeline::FrameStatsRegistry::new()),
         };
         (handler, access, dir)
     }
@@ -2244,5 +2429,276 @@ mod tests {
             let resp = expedite_refusal(&handler, &actor, 999).await;
             assert_refusal(&resp, 404, None);
         }
+    }
+
+    // ── SPEC-252: POST /admin/cameras/{id}/alpr-mode and /admin/alpr/modes ──
+
+    use crate::alpr_worker::{AlprHandle, AlprWorker};
+    use futures::StreamExt;
+    use nexus_config::AlprMode;
+
+    /// A handler over cameras `ids`, stored off, and a subscription to
+    /// `config.changed` taken before any call.
+    async fn alpr_handler(
+        alpr: AlprHandle,
+        ids: &[i64],
+    ) -> (EngineRpcHandler, nexus_bus::DynStream, tempfile::TempDir) {
+        let (handler, _access, dir) = remote_access_handler(false, false).await;
+        let bus: Arc<dyn nexus_bus::Bus> = Arc::new(nexus_bus::BroadcastBus::new(16));
+        let changes = bus
+            .subscribe_raw(nexus_bus::topic::CONFIG_CHANGED)
+            .await
+            .unwrap();
+        for id in ids {
+            handler
+                .store
+                .upsert_camera(&nexus_config::CameraConfig {
+                    id: *id,
+                    name: format!("cam-{id}"),
+                    ingest: nexus_config::CameraIngest {
+                        url: url::Url::parse("rtsp://127.0.0.1/stream").unwrap(),
+                        analysis_url: None,
+                        enabled: true,
+                        max_fps: 0,
+                        codec: None,
+                    },
+                    detector: nexus_config::CameraDetector {
+                        prompts: vec![],
+                        visual_prompts: vec![],
+                        model_override: None,
+                    },
+                    behavior: nexus_config::CameraBehavior::default(),
+                    onvif: nexus_config::CameraOnvif::default(),
+                    talk_down: nexus_config::CameraTalkDown::default(),
+                    zones: vec![],
+                })
+                .await
+                .unwrap();
+        }
+        let handler = EngineRpcHandler {
+            alpr,
+            bus,
+            ..handler
+        };
+        (handler, changes, dir)
+    }
+
+    /// A worker that runs (no frames fed).
+    fn running_alpr() -> AlprHandle {
+        struct NoPlates;
+        impl nexus_alpr::PlateLocaliser for NoPlates {
+            fn locate(
+                &self,
+                _: &[u8],
+                _: u32,
+                _: u32,
+            ) -> Result<Vec<nexus_alpr::PlateBox>, nexus_alpr::AlprError> {
+                Ok(Vec::new())
+            }
+        }
+        impl nexus_alpr::PlateRecogniser for NoPlates {
+            fn read(
+                &self,
+                _: &[u8],
+                _: u32,
+                _: u32,
+            ) -> Result<nexus_alpr::RawRead, nexus_alpr::AlprError> {
+                Ok(nexus_alpr::RawRead { chars: Vec::new() })
+            }
+        }
+        let models: crate::alpr_worker::PlateModels = (Arc::new(NoPlates), Arc::new(NoPlates));
+        AlprWorker::spawn(Some(models), Some("cpu")).1
+    }
+
+    fn hailo_alpr() -> AlprHandle {
+        AlprWorker::spawn(None, Some("hailo")).1
+    }
+
+    fn settings_writer() -> VerifiedActor {
+        VerifiedActor {
+            perm: Some("settings.write".into()),
+            ..actor_with_role("owner")
+        }
+    }
+
+    async fn post_alpr(
+        handler: &EngineRpcHandler,
+        path: &str,
+        body: Value,
+    ) -> Result<Value, RpcResponsePayload> {
+        handler
+            .handle(
+                "POST",
+                EnvelopeContext {
+                    method: "POST",
+                    path,
+                },
+                &settings_writer(),
+                Some(&serde_json::to_vec(&body).unwrap()),
+            )
+            .await
+            .map(|b| serde_json::from_slice(&b).unwrap())
+            .map_err(|e| parse_handler_error(&e))
+    }
+
+    async fn stored_mode(handler: &EngineRpcHandler, id: i64) -> AlprMode {
+        handler
+            .store
+            .list_cameras()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == id)
+            .unwrap()
+            .behavior
+            .alpr_mode
+    }
+
+    async fn published(changes: &mut nexus_bus::DynStream) -> bool {
+        tokio::time::timeout(std::time::Duration::from_millis(200), changes.next())
+            .await
+            .is_ok()
+    }
+
+    #[tokio::test]
+    async fn setting_shadow_stores_it_and_publishes_the_camera_change() {
+        let (handler, mut changes, _dir) = alpr_handler(running_alpr(), &[1, 2]).await;
+        post_alpr(
+            &handler,
+            "/admin/cameras/1/alpr-mode",
+            json!({"mode":"shadow"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stored_mode(&handler, 1).await, AlprMode::Shadow);
+        assert_eq!(stored_mode(&handler, 2).await, AlprMode::Off);
+        assert!(published(&mut changes).await, "no config.changed");
+
+        post_alpr(
+            &handler,
+            "/admin/alpr/modes",
+            json!({"modes":[{"edge_camera_id":2,"mode":"shadow"}]}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stored_mode(&handler, 2).await, AlprMode::Shadow);
+        assert!(published(&mut changes).await, "no config.changed");
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_mode_writes_nothing() {
+        let (handler, mut changes, _dir) = alpr_handler(running_alpr(), &[1]).await;
+        let path = "/admin/cameras/1/alpr-mode";
+        post_alpr(&handler, path, json!({"mode":"shadow"}))
+            .await
+            .unwrap();
+        assert!(published(&mut changes).await);
+        let reply = post_alpr(&handler, path, json!({"mode":"shadow"}))
+            .await
+            .unwrap();
+        assert_eq!(reply["changed"], json!([]));
+        assert!(!published(&mut changes).await, "a no-op published a change");
+        let reply = post_alpr(
+            &handler,
+            "/admin/alpr/modes",
+            json!({"modes":[{"edge_camera_id":1,"mode":"shadow"}]}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply["changed"], json!([]));
+        assert!(!published(&mut changes).await, "a no-op published a change");
+    }
+
+    #[tokio::test]
+    async fn on_hailo_shadow_is_a_conflict_naming_hailo_and_stores_nothing() {
+        let (handler, mut changes, _dir) = alpr_handler(hailo_alpr(), &[1]).await;
+        for (path, body) in [
+            ("/admin/cameras/1/alpr-mode", json!({"mode":"shadow"})),
+            (
+                "/admin/alpr/modes",
+                json!({"modes":[{"edge_camera_id":1,"mode":"shadow"}]}),
+            ),
+        ] {
+            let refusal = post_alpr(&handler, path, body).await.unwrap_err();
+            assert_refusal(&refusal, 409, Some("hailo"));
+        }
+        assert_eq!(stored_mode(&handler, 1).await, AlprMode::Off);
+        assert!(!published(&mut changes).await);
+    }
+
+    #[tokio::test]
+    async fn off_works_on_hailo() {
+        let (handler, mut changes, _dir) = alpr_handler(hailo_alpr(), &[1]).await;
+        let mut cam = handler.store.list_cameras().await.unwrap().remove(0);
+        cam.behavior.alpr_mode = AlprMode::Shadow;
+        handler.store.upsert_camera(&cam).await.unwrap();
+        post_alpr(
+            &handler,
+            "/admin/cameras/1/alpr-mode",
+            json!({"mode":"off"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stored_mode(&handler, 1).await, AlprMode::Off);
+        assert!(published(&mut changes).await);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_camera_is_reported() {
+        let (handler, _changes, _dir) = alpr_handler(running_alpr(), &[1]).await;
+        let reply = post_alpr(
+            &handler,
+            "/admin/alpr/modes",
+            json!({"modes":[
+                {"edge_camera_id":99,"mode":"shadow"},
+                {"edge_camera_id":1,"mode":"shadow"}
+            ]}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply["unknown"], json!([99]));
+        assert_eq!(reply["changed"], json!([1]));
+        assert_eq!(stored_mode(&handler, 1).await, AlprMode::Shadow);
+
+        let refusal = post_alpr(
+            &handler,
+            "/admin/cameras/99/alpr-mode",
+            json!({"mode":"off"}),
+        )
+        .await
+        .unwrap_err();
+        assert_refusal(&refusal, 404, Some("camera_not_found"));
+    }
+
+    #[tokio::test]
+    async fn live_is_refused() {
+        let (handler, mut changes, _dir) = alpr_handler(running_alpr(), &[1]).await;
+        for (path, body) in [
+            ("/admin/cameras/1/alpr-mode", json!({"mode":"live"})),
+            (
+                "/admin/alpr/modes",
+                json!({"modes":[{"edge_camera_id":1,"mode":"live"}]}),
+            ),
+        ] {
+            let refusal = post_alpr(&handler, path, body).await.unwrap_err();
+            assert_eq!(refusal.status, 400, "{refusal:?}");
+        }
+        assert_eq!(stored_mode(&handler, 1).await, AlprMode::Off);
+        assert!(!published(&mut changes).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn setting_off_forgets_the_cameras_counts() {
+        let alpr = crate::alpr_worker::tests::handle_after_a_marker_pass().await;
+        let (handler, _changes, _dir) = alpr_handler(alpr.clone(), &[1]).await;
+        let path = "/admin/cameras/1/alpr-mode";
+        post_alpr(&handler, path, json!({"mode":"shadow"}))
+            .await
+            .unwrap();
+        assert!(alpr.readiness(1).is_some());
+        post_alpr(&handler, path, json!({"mode":"off"}))
+            .await
+            .unwrap();
+        assert_eq!(alpr.readiness(1), None);
     }
 }

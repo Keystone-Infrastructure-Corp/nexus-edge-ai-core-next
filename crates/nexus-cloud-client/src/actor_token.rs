@@ -142,10 +142,15 @@ impl VerifiedActor {
                 "system:update-orchestrator" => {
                     UPDATE_ORCHESTRATOR_ACTIONS.contains(&envelope.path)
                 }
-                "system:api-gateway" => envelope
-                    .path
-                    .strip_prefix("/admin/fleet/")
-                    .is_some_and(|category| FLEET_CATEGORIES.contains(&category)),
+                "system:api-gateway" => {
+                    envelope
+                        .path
+                        .strip_prefix("/admin/fleet/")
+                        .is_some_and(|category| FLEET_CATEGORIES.contains(&category))
+                        // SPEC-252 — the gateway's resend of every camera's mode.
+                        || rpc_path_parts(envelope.path).as_deref()
+                            == Some(&["admin", "alpr", "modes"][..])
+                }
                 _ => false,
             }
     }
@@ -263,7 +268,9 @@ fn rpc_permissions(envelope: EnvelopeContext<'_>) -> &'static [&'static str] {
         | ("POST", ["admin", "speakers"])
         | ("PUT" | "DELETE", ["admin", "speakers", _])
         | ("PUT", ["admin", "speakers", _, "cameras" | "output"])
-        | ("POST", ["admin", "speakers", _, "test"]) => &["settings.write"],
+        | ("POST", ["admin", "speakers", _, "test"])
+        // SPEC-252 — the cloud's resend of every camera's ALPR mode.
+        | ("POST", ["admin", "alpr", "modes"]) => &["settings.write"],
         // Renders a TTS preview to the cloud's write SAS, for whoever may write
         // the library (a station: manage_fleet_settings), or read it: the cloud
         // sends a reader's preview only with a saved item's own text. The local
@@ -332,7 +339,9 @@ fn camera_rpc_permissions(method: &str, tail: &[&str]) -> &'static [&'static str
         | ("POST", ["device"])
         | ("POST", ["imaging", "focus"])
         | ("POST", ["deviceio", "osd"])
-        | ("POST" | "DELETE", ["visual-prompts", _]) => &["settings.write"],
+        | ("POST" | "DELETE", ["visual-prompts", _])
+        // SPEC-252 — one camera's ALPR mode.
+        | ("POST", ["alpr-mode"]) => &["settings.write"],
         (
             "GET",
             ["stats" | "imaging" | "encoder" | "snapshot" | "network" | "speakers" | "device"

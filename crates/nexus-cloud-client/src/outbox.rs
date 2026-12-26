@@ -50,6 +50,8 @@ pub mod caps {
     pub const ENTITY_SIGHTING_BATCH: &str = "entity_sighting_batch";
     /// Cloud decodes IEEE-754 binary16 (`f16`) embedding payloads.
     pub const EMBEDDING_DTYPE_F16: &str = "embedding_dtype_f16";
+    /// Cloud accepts `CameraRosterEntry.alpr` (SPEC-252).
+    pub const CAMERA_ROSTER_ALPR: &str = "camera_roster_alpr";
 }
 
 /// Shared, swappable tunnel handle slot. See module docs.

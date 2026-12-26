@@ -90,6 +90,10 @@ mod visual_prompts_admin;
 /// (see the systemd unit).
 const DEFAULT_CONFIG: &str = "config/single-camera.toml";
 
+/// How long start-up waits for the capability probe before the plate
+/// pipeline starts without a profile (SPEC-252).
+const PROFILE_PROBE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 #[derive(Debug, Parser)]
 #[command(
     name = "nexus-engine",
@@ -1115,18 +1119,26 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
         ));
 
     // BUG-340 — probe the capability profile once, off the runtime (it shells
-    // out to lspci / nvidia-smi), for every heartbeat to report. SPEC-252
-    // reads it too: the plate pipeline does not run on a Hailo profile.
-    let capability_profile =
-        tokio::task::spawn_blocking(|| nexus_probe::build_manifest().recommended_profile)
-            .await
-            .unwrap_or_default();
+    // out to lspci / nvidia-smi, with no timeout), for every heartbeat to
+    // report. SPEC-252 reads it too: the plate pipeline does not run on a
+    // Hailo profile. Start-up waits for it at most PROFILE_PROBE_WAIT; a probe
+    // still running then leaves the plate pipeline unavailable.
+    let (profile_tx, profile_rx) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let profile = nexus_probe::build_manifest().recommended_profile;
+        cloud_tunnel::set_capability_profile(profile.clone());
+        let _ = profile_tx.send(profile);
+    });
+    let capability_profile = tokio::time::timeout(PROFILE_PROBE_WAIT, profile_rx)
+        .await
+        .ok()
+        .and_then(Result::ok);
     // SPEC-252 — the plate pipeline worker, fed by the supervisors of cameras
     // whose ALPR mode is not off. Its handle is what the RPC handler, the
     // roster, the heartbeat and the camera stats read.
     let (alpr_feed, alpr_handle) = alpr_worker::AlprWorker::spawn(
         plate_models(cfg.inference.model.pack_path.as_deref()),
-        &capability_profile,
+        capability_profile.as_deref(),
     );
     match alpr_handle.available() {
         Ok(()) => info!("alpr: plate pipeline running in shadow mode"),
@@ -1620,9 +1632,9 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
         cloud_outbox.clone(),
         cfg.inference.model.kind.clone(),
         frame_stats.clone(),
+        alpr_handle.clone(),
     );
 
-    cloud_tunnel::set_capability_profile(capability_profile);
     // Phase 7.5.5 — fleet-state-hash publisher. Subscribes to
     // `topic::CONFIG_CHANGED` + `topic::DELIVERY_SETTINGS_CHANGED` and
     // pushes a `core_state_hashes` envelope (one canonical SHA-256 per
@@ -1716,6 +1728,7 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
             low_watermark_pct: effective_low_pct,
             panic_watermark_pct: effective_panic_pct,
         },
+        alpr_handle.clone(),
     );
 
     // Phase 9 (M_OTA) — boot-time finalize of any update that was
