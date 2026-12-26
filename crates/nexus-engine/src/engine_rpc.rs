@@ -448,6 +448,12 @@ impl EngineRpcHandler {
         }
         drop(saving);
         if !changed_cameras.is_empty() {
+            for cam in &changed_cameras {
+                self.alpr.set_live(
+                    cam.id,
+                    cam.behavior.alpr_mode == nexus_config::AlprMode::Live,
+                );
+            }
             for cam in changed_cameras
                 .iter()
                 .filter(|c| c.behavior.alpr_mode.is_off())
@@ -2734,6 +2740,23 @@ mod tests {
         }
         assert_eq!(stored_mode(&handler, 1).await, AlprMode::Off);
         assert!(!published(&mut changes).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn setting_live_makes_the_camera_spool() {
+        use crate::alpr_worker::tests::{keys, live_worker, pass, until_rows, MARKER};
+        let (handler, _changes, dir) = alpr_handler(hailo_alpr(), &[1]).await;
+        let (feed, alpr) = live_worker(handler.store.clone(), keys(dir.path(), true), MARKER);
+        let handler = EngineRpcHandler { alpr, ..handler };
+        post_alpr(
+            &handler,
+            "/admin/cameras/1/alpr-mode",
+            json!({"mode":"live"}),
+        )
+        .await
+        .unwrap();
+        pass(&*feed, true);
+        until_rows(&handler.store, "a spooled row", |r| r.len() == 1).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

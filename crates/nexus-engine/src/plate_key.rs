@@ -72,7 +72,6 @@ impl PlateKeyStore {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // the plate worker reads it (SPEC-253)
     pub fn current(&self) -> Option<Arc<PlateKey>> {
         self.key.lock().clone()
     }
@@ -152,7 +151,7 @@ fn decode(version: u64, hmac_b64: &str, seal_public_b64: &str) -> Result<PlateKe
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use base64::Engine;
 
@@ -163,13 +162,13 @@ mod tests {
         base64::engine::general_purpose::STANDARD.encode(bytes)
     }
 
-    fn hmac(seed: u8) -> Vec<u8> {
+    pub(crate) fn hmac(seed: u8) -> Vec<u8> {
         (0..32).map(|i| i + seed).collect()
     }
 
     /// A valid P-256 point: the base point G for an even seed, the golden
     /// vectors' recipient key for an odd one.
-    fn seal_public(seed: u8) -> Vec<u8> {
+    pub(crate) fn seal_public(seed: u8) -> Vec<u8> {
         hex::decode(if seed.is_multiple_of(2) {
             P256_G
         } else {
@@ -178,7 +177,7 @@ mod tests {
         .unwrap()
     }
 
-    fn update(version: u64, hmac: &[u8], seal_public: &[u8]) -> PlateKeyUpdatePayload {
+    pub(crate) fn update(version: u64, hmac: &[u8], seal_public: &[u8]) -> PlateKeyUpdatePayload {
         PlateKeyUpdatePayload {
             key_version: version,
             hmac_key_b64: b64(hmac),

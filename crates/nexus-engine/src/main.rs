@@ -1136,14 +1136,34 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
         .and_then(Result::ok);
     // SPEC-252 — the plate pipeline worker, fed by the supervisors of cameras
     // whose ALPR mode is not off. Its handle is what the RPC handler, the
-    // roster, the heartbeat and the camera stats read.
-    let (alpr_feed, alpr_handle) = alpr_worker::AlprWorker::spawn(
-        plate_models(cfg.inference.model.pack_path.as_deref()),
+    // roster, the heartbeat and the camera stats read. SPEC-253 — it spools
+    // the sightings of live cameras, under the plate key the tunnel installs.
+    let plate_keys = Arc::new(plate_key::PlateKeyStore::load(&state_dir));
+    let (models, recogniser_model) = plate_models(cfg.inference.model.pack_path.as_deref()).unzip();
+    let (alpr_feed, alpr_handle) = alpr_worker::AlprWorker::spawn_live(
+        models,
         capability_profile.as_deref(),
+        alpr_worker::Spool {
+            store: store.clone(),
+            keys: plate_keys.clone(),
+            recogniser_model: recogniser_model.unwrap_or_default(),
+        },
     );
     match alpr_handle.available() {
-        Ok(()) => info!("alpr: plate pipeline running in shadow mode"),
+        Ok(()) => info!("alpr: plate pipeline running"),
         Err(reason) => info!(reason, "alpr: plate pipeline unavailable"),
+    }
+    // The stored modes; the mode calls keep the worker told after this.
+    match store.list_cameras().await {
+        Ok(cameras) => {
+            for cam in cameras
+                .iter()
+                .filter(|c| c.behavior.alpr_mode == nexus_config::AlprMode::Live)
+            {
+                alpr_handle.set_live(cam.id, true);
+            }
+        }
+        Err(e) => warn!(error = %e, "alpr: stored modes unreadable; no camera spools"),
     }
 
     // Built before the boot loop so each boot entry comes from the
@@ -1730,7 +1750,7 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
             panic_watermark_pct: effective_panic_pct,
         },
         alpr_handle.clone(),
-        std::sync::Arc::new(plate_key::PlateKeyStore::load(&state_dir)),
+        plate_keys,
     );
 
     // Phase 9 (M_OTA) — boot-time finalize of any update that was
@@ -2493,9 +2513,10 @@ fn log_inference_summary(cfg: &InferenceConfig, has_pool: bool, router: &Inferen
     );
 }
 
-/// SPEC-252 — the plate models of the model pack, loaded once at start. Logs
-/// which case it is in, naming no folder.
-fn plate_models(pack: Option<&std::path::Path>) -> Option<alpr_worker::PlateModels> {
+/// SPEC-252 — the plate models of the model pack, loaded once at start, with
+/// the recogniser's short public name (its file name without extension, at
+/// most 64 characters; SPEC-253). Logs which case it is in, naming no folder.
+fn plate_models(pack: Option<&std::path::Path>) -> Option<(alpr_worker::PlateModels, String)> {
     let Some(pack) = pack else {
         info!("alpr: no model pack folder configured");
         return None;
@@ -2515,7 +2536,19 @@ fn plate_models(pack: Option<&std::path::Path>) -> Option<alpr_worker::PlateMode
     match nexus_alpr::ort_models::load(&files) {
         Ok(models) => {
             info!("alpr: plate models loaded");
-            Some(models)
+            let stem = std::path::Path::new(&files.recogniser.file)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            let name: String = stem.chars().take(64).collect();
+            Some((
+                models,
+                if name.is_empty() {
+                    "plate_ocr".into()
+                } else {
+                    name
+                },
+            ))
         }
         Err(e) => {
             warn!(error = %e, "alpr: plate models failed to load");
