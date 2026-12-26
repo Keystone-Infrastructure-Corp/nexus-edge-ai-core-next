@@ -180,6 +180,37 @@ pub fn estimate_decode_ceiling_fps(binding_engine_pct: f32, observed_fps: f32) -
     Some(observed_fps * (100.0 / binding_engine_pct))
 }
 
+/// SPEC-252 — the binding engine's percent if `camera` decoded its main
+/// stream instead of what it decodes now, at its current frame rate. Each
+/// camera's load is width x height x `decoder_output_fps`; the percent scales
+/// with the box's total. `cameras` is every camera on the box, `camera`
+/// included. `None` when the percent, the total or the camera's peak geometry
+/// is not known. Information only: nothing is refused on it.
+pub fn project_alpr_binding_pct(
+    binding_pct: Option<f32>,
+    cameras: &[DecodeHealth],
+    camera: &DecodeHealth,
+) -> Option<f32> {
+    fn load(width: u32, height: u32, fps: f32) -> f64 {
+        f64::from(width) * f64::from(height) * f64::from(fps)
+    }
+    let binding_pct = binding_pct?;
+    if camera.peak_width == 0 || camera.peak_height == 0 {
+        return None;
+    }
+    let total: f64 = cameras
+        .iter()
+        .map(|c| load(c.decoder_width, c.decoder_height, c.decoder_output_fps))
+        .sum();
+    if total <= 0.0 {
+        return None;
+    }
+    let fps = camera.decoder_output_fps;
+    let current = load(camera.decoder_width, camera.decoder_height, fps);
+    let main = load(camera.peak_width, camera.peak_height, fps);
+    Some((f64::from(binding_pct) * (total - current + main) / total) as f32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -399,6 +430,50 @@ mod tests {
         };
         let (v, _) = compute_decode_verdict(Some(&c), &health, None);
         assert_eq!(v, DecodeVerdict::Healthy);
+    }
+
+    fn decoding(width: u32, height: u32, fps: f32, peak: (u32, u32)) -> DecodeHealth {
+        DecodeHealth {
+            decoder_width: width,
+            decoder_height: height,
+            decoder_output_fps: fps,
+            peak_width: peak.0,
+            peak_height: peak.1,
+            ..Default::default()
+        }
+    }
+
+    /// A substream camera at 640x360 beside a 1080p one, both at 10 fps, on
+    /// a box at 50%: its main stream would add 1920x1080 - 640x360 per frame,
+    /// and the total goes from 23,040,000 to 41,472,000 pixels a second.
+    #[test]
+    fn a_substream_camera_projects_its_main_stream_load() {
+        let sub = decoding(640, 360, 10.0, (1920, 1080));
+        let main = decoding(1920, 1080, 10.0, (1920, 1080));
+        let pct = project_alpr_binding_pct(Some(50.0), &[sub, main], &sub).unwrap();
+        assert!((pct - 90.0).abs() < 0.01, "projected {pct}");
+    }
+
+    #[test]
+    fn a_camera_already_on_its_main_stream_projects_the_current_percent() {
+        let main = decoding(1920, 1080, 10.0, (1920, 1080));
+        let other = decoding(640, 360, 15.0, (640, 360));
+        let pct = project_alpr_binding_pct(Some(50.0), &[main, other], &main).unwrap();
+        assert!((pct - 50.0).abs() < 0.01, "projected {pct}");
+    }
+
+    #[test]
+    fn a_projection_with_an_unknown_input_is_none() {
+        let sub = decoding(640, 360, 10.0, (1920, 1080));
+        assert_eq!(project_alpr_binding_pct(None, &[sub], &sub), None);
+        let idle = decoding(640, 360, 0.0, (1920, 1080));
+        assert_eq!(project_alpr_binding_pct(Some(50.0), &[idle], &idle), None);
+        assert_eq!(project_alpr_binding_pct(Some(50.0), &[], &sub), None);
+        let no_peak = decoding(640, 360, 10.0, (0, 0));
+        assert_eq!(
+            project_alpr_binding_pct(Some(50.0), &[no_peak], &no_peak),
+            None
+        );
     }
 
     #[test]

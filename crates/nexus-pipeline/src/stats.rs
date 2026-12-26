@@ -614,6 +614,9 @@ struct DecodeHealthMap {
     /// probes can still fire after the clear, and each would bring the camera
     /// back into the census as a live decode chain.
     retired: HashSet<CameraId>,
+    /// SPEC-252 — the peak geometry of a camera [`DecodeHealthRegistry::reset`]
+    /// dropped the slot of, seeded into its next slot. A clear forgets it.
+    peaks: HashMap<CameraId, (u32, u32)>,
 }
 
 /// One camera's counters and the SPEC-069 Phase 1 windowed-rate side-state
@@ -683,6 +686,12 @@ pub struct DecodeHealth {
     /// sits downstream). Zero until the first buffer with caps arrives.
     pub decoder_width: u32,
     pub decoder_height: u32,
+    /// SPEC-252 — the largest decoder geometry seen for the camera since it
+    /// started, kept across [`DecodeHealthRegistry::reset`]. Every camera
+    /// begins analysis on its main stream, so once it has run this is the
+    /// main-stream size. Zero until the first buffer with caps arrives.
+    pub peak_width: u32,
+    pub peak_height: u32,
 }
 
 impl DecodeHealth {
@@ -767,7 +776,18 @@ impl DecodeHealthRegistry {
         if g.retired.contains(&camera_id) {
             return None;
         }
-        Some(g.slots.entry(camera_id).or_default().clone())
+        let (peak_width, peak_height) = g.peaks.get(&camera_id).copied().unwrap_or_default();
+        let slot = g.slots.entry(camera_id).or_insert_with(|| {
+            Arc::new(Mutex::new(DecodeSlot {
+                health: DecodeHealth {
+                    peak_width,
+                    peak_height,
+                    ..DecodeHealth::default()
+                },
+                rates: RateState::default(),
+            }))
+        });
+        Some(slot.clone())
     }
 
     /// Claim the camera for a newly built ingester, so a camera that was
@@ -805,6 +825,11 @@ impl DecodeHealthRegistry {
         let mut s = slot.lock();
         s.health.decoder_width = width;
         s.health.decoder_height = height;
+        let peak = u64::from(s.health.peak_width) * u64::from(s.health.peak_height);
+        if u64::from(width) * u64::from(height) > peak {
+            s.health.peak_width = width;
+            s.health.peak_height = height;
+        }
     }
 
     /// Publish the loop detector's running totals. Absolute, not deltas, so
@@ -830,14 +855,22 @@ impl DecodeHealthRegistry {
     pub fn clear(&self, camera_id: CameraId) {
         let mut g = self.inner.write();
         g.slots.remove(&camera_id);
+        g.peaks.remove(&camera_id);
         g.retired.insert(camera_id);
     }
 
     /// Zero one camera's counters without retiring it, so its live ingesters
     /// keep recording. For a change of which session feeds analysis, whose
-    /// counters would otherwise blend two geometries.
+    /// counters would otherwise blend two geometries. The peak geometry is
+    /// kept: it describes the camera, not the session.
     pub fn reset(&self, camera_id: CameraId) {
-        self.inner.write().slots.remove(&camera_id);
+        let mut g = self.inner.write();
+        if let Some(slot) = g.slots.remove(&camera_id) {
+            let h = slot.lock().health;
+            if h.peak_width > 0 {
+                g.peaks.insert(camera_id, (h.peak_width, h.peak_height));
+            }
+        }
     }
 
     #[must_use]
@@ -886,8 +919,10 @@ pub struct AnalysisStreamStatus {
     /// judged yet), or `"unavailable"` (a configured substream was tried
     /// and rejected; analysis fell back to the main stream).
     pub state: String,
-    /// Present only when `state == "unavailable"`: `"refused"`,
-    /// `"no_frames"`, or `"unhealthy"` — see [`crate::source::FallbackReason`].
+    /// When `state == "unavailable"`: `"refused"`, `"no_frames"`, or
+    /// `"unhealthy"` — see [`crate::source::FallbackReason`]. SPEC-252 — also
+    /// `"alpr"` while the camera analyses its main stream because its ALPR
+    /// mode is not off. Absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub reason: Option<String>,
     /// Geometry of the currently-active stream (from the frame source
@@ -1416,6 +1451,30 @@ mod tests {
             s.sampled_fps
         );
         assert_eq!(s.sampled_frames, 20);
+    }
+
+    /// SPEC-252 — the peak geometry is the largest seen, so a camera moved
+    /// from its main stream to its substream still reports its main-stream
+    /// size, also after the reset that move makes. A stop forgets it.
+    #[test]
+    fn peak_geometry_keeps_the_largest_seen_until_the_camera_stops() {
+        let reg = DecodeHealthRegistry::new();
+        reg.observe_decoder_geometry(1, 1920, 1080);
+        reg.observe_decoder_geometry(1, 640, 360);
+        let s = reg.snapshot(1).unwrap();
+        assert_eq!((s.decoder_width, s.decoder_height), (640, 360));
+        assert_eq!((s.peak_width, s.peak_height), (1920, 1080));
+
+        reg.reset(1);
+        reg.observe_decoder_geometry(1, 640, 360);
+        let s = reg.snapshot(1).unwrap();
+        assert_eq!((s.peak_width, s.peak_height), (1920, 1080), "reset lost it");
+
+        reg.clear(1);
+        reg.begin_session(1);
+        reg.observe_decoder_geometry(1, 640, 360);
+        let s = reg.snapshot(1).unwrap();
+        assert_eq!((s.peak_width, s.peak_height), (640, 360), "a stop kept it");
     }
 
     /// SPEC-069 Phase 1 — geometry read off the decoder's own src pad.

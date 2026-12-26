@@ -331,6 +331,9 @@ pub struct ApiState {
     /// the talk-down GET (`busy`) and driven by its start/stop and the
     /// speaker test in `crate::speakers_admin`.
     pub talkdown: crate::talkdown::session::TalkdownSessions,
+    /// SPEC-252 — the plate pipeline worker, read by the camera stats for
+    /// whether it runs and why not.
+    pub alpr_handle: crate::alpr_worker::AlprHandle,
 }
 
 pub fn router(state: ApiState) -> Router {
@@ -3369,6 +3372,39 @@ struct CameraFrameStatsView {
     /// SPEC-093 — always present: its presence tells a reader this build
     /// honours `long_distance_mode`.
     long_distance: LongDistanceView,
+    /// SPEC-252 — the camera's ALPR mode, whether the plate worker runs, and
+    /// the projected decode load of its main stream. Information only.
+    alpr: AlprStatsView,
+}
+
+/// SPEC-252 — a camera's ALPR mode and the worker's availability, with the
+/// binding engine's percent projected for the camera decoding its main
+/// stream. Information only: nothing is refused on it.
+#[derive(Debug, serde::Serialize)]
+struct AlprStatsView {
+    mode: nexus_config::AlprMode,
+    available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unavailable_reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    projected_binding_pct: Option<f32>,
+    /// At or above `OVERSUBSCRIBED_PCT`; false when the projection is unknown.
+    over_ceiling: bool,
+}
+
+fn alpr_stats_view(
+    mode: nexus_config::AlprMode,
+    available: Result<(), &'static str>,
+    projected_binding_pct: Option<f32>,
+) -> AlprStatsView {
+    AlprStatsView {
+        mode,
+        available: available.is_ok(),
+        unavailable_reason: available.err(),
+        projected_binding_pct,
+        over_ceiling: projected_binding_pct
+            .is_some_and(|pct| pct >= crate::system_metrics::OVERSUBSCRIBED_PCT),
+    }
 }
 
 /// SPEC-093 — a camera's long-distance detector as its stats report it. The
@@ -3498,7 +3534,12 @@ const ZONES_READ_ERROR: ZonesReceipt = ZonesReceipt::ReadError {
 
 /// A camera's (`zones_runtime`, `parking_runtime`, `long_distance`, ALPR mode
 /// not off), all from one read of its saved row.
-type SavedRow = (ZonesReceipt, ZonesReceipt, LongDistanceView, bool);
+type SavedRow = (
+    ZonesReceipt,
+    ZonesReceipt,
+    LongDistanceView,
+    nexus_config::AlprMode,
+);
 
 /// The [`SavedRow`] of a camera whose saved row could not be read.
 fn saved_row_read_error(s: &ApiState) -> SavedRow {
@@ -3506,7 +3547,7 @@ fn saved_row_read_error(s: &ApiState) -> SavedRow {
         ZONES_READ_ERROR,
         ZONES_READ_ERROR,
         long_distance_view(&s.current_inference_model, &s.inference_router, None),
-        false,
+        nexus_config::AlprMode::Off,
     )
 }
 
@@ -3544,7 +3585,7 @@ async fn saved_rows(
                 ZonesReceipt::Read(receipt),
                 ZonesReceipt::Read(parking),
                 long_distance_view(&s.current_inference_model, &s.inference_router, Some(cam)),
-                !cam.behavior.alpr_mode.is_off(),
+                cam.behavior.alpr_mode,
             ),
         )
     });
@@ -3609,7 +3650,7 @@ fn build_camera_stats_view(
             None,
             None,
             long_distance_view(&s.current_inference_model, &s.inference_router, None),
-            false,
+            nexus_config::AlprMode::Off,
         ),
     };
     // Absent (camera has no RGB tap, or none of its frames have reached the
@@ -3628,7 +3669,7 @@ fn build_camera_stats_view(
     );
     // SPEC-252 — the main stream is read on purpose, for plates.
     let analysis = analysis.map(|mut a| {
-        if alpr && a.mode == "mainstream" {
+        if !alpr.is_off() && a.mode == "mainstream" {
             a.reason = Some("alpr".into());
         }
         a
@@ -3639,6 +3680,17 @@ fn build_camera_stats_view(
             decode.decoder_output_fps,
         )
     });
+    let cameras: Vec<nexus_pipeline::DecodeHealth> =
+        s.decode_health.snapshot_all().into_values().collect();
+    let alpr = alpr_stats_view(
+        alpr,
+        s.alpr_handle.available(),
+        crate::decode_verdict::project_alpr_binding_pct(
+            capacity.as_ref().map(|c| c.binding_engine_pct),
+            &cameras,
+            &decode,
+        ),
+    );
     CameraFrameStatsView {
         camera_id: id,
         last_frame_at: snap.last_frame_at,
@@ -3673,6 +3725,7 @@ fn build_camera_stats_view(
         parking_runtime,
         recording_activity,
         long_distance,
+        alpr,
     }
 }
 
@@ -6821,6 +6874,7 @@ mod tests {
             )),
             reid_stats: Arc::new(crate::cloud_sighting::ReidStatsRegistry::new()),
             talkdown: Default::default(),
+            alpr_handle: crate::alpr_worker::AlprWorker::spawn(None, Some("cpu")).1,
         };
         (state, store, dir, sink_registry, bus)
     }
@@ -11625,6 +11679,119 @@ mod tests {
             assert_eq!(read["state"], "active", "{read}");
             assert_eq!(read["reason"], "alpr", "{read}");
         }
+    }
+
+    /// SPEC-252 — both stats reads carry the camera's ALPR mode and why the
+    /// worker does not run. With no decode geometry recorded the projection
+    /// is unknown: absent, and not over the ceiling.
+    #[tokio::test]
+    async fn camera_stats_report_the_alpr_mode_and_availability() {
+        let (state, store, _dir, _reg, _bus) = build_test_state(None).await;
+        store_default_camera(&store, true).await;
+        let mut cam = store.list_cameras().await.unwrap()[0].clone();
+        cam.behavior.alpr_mode = nexus_config::AlprMode::Shadow;
+        store.upsert_camera(&cam).await.unwrap();
+        let app = super::router(state);
+        for uri in [
+            format!("/api/v1/cameras/{}/stats", cam.id),
+            "/api/v1/cameras/stats".into(),
+        ] {
+            let mut req = Request::builder()
+                .method(Method::GET)
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(loopback_peer()));
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(res.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            let row = match body.as_array() {
+                Some(rows) => rows
+                    .iter()
+                    .find(|r| r["camera_id"] == cam.id)
+                    .cloned()
+                    .unwrap(),
+                None => body,
+            };
+            assert_eq!(
+                row["alpr"],
+                serde_json::json!({
+                    "mode": "shadow",
+                    "available": false,
+                    "unavailable_reason": "models_missing",
+                    "over_ceiling": false,
+                }),
+                "{row}"
+            );
+        }
+    }
+
+    /// SPEC-252 — `over_ceiling` is true from `OVERSUBSCRIBED_PCT` up, and
+    /// false below it or when the projection is unknown.
+    #[test]
+    fn alpr_stats_are_over_the_ceiling_at_the_oversubscribed_percent() {
+        use crate::system_metrics::OVERSUBSCRIBED_PCT;
+        use nexus_config::AlprMode;
+        let over = |pct| super::alpr_stats_view(AlprMode::Shadow, Ok(()), pct).over_ceiling;
+        assert!(over(Some(OVERSUBSCRIBED_PCT)));
+        assert!(over(Some(OVERSUBSCRIBED_PCT + 5.0)));
+        assert!(!over(Some(OVERSUBSCRIBED_PCT - 0.1)));
+        assert!(!over(None));
+        let view = super::alpr_stats_view(AlprMode::Live, Ok(()), Some(42.0));
+        assert_eq!(
+            serde_json::to_value(&view).unwrap(),
+            serde_json::json!({
+                "mode": "live",
+                "available": true,
+                "projected_binding_pct": 42.0,
+                "over_ceiling": false,
+            })
+        );
+    }
+
+    /// SPEC-252 — the local admin API has no route that changes a camera's
+    /// ALPR mode: an authenticated admin's attempts are not routed, and the
+    /// stored mode stays.
+    #[tokio::test]
+    async fn the_local_admin_api_cannot_change_the_alpr_mode() {
+        const ADMIN_SECRET: &[u8] = b"alpr-mode-no-local-route-secret";
+        let (state, store, _dir, _reg, _bus) = build_test_state(Some(ADMIN_SECRET)).await;
+        store_default_camera(&store, true).await;
+        let mut cam = store.list_cameras().await.unwrap()[0].clone();
+        cam.behavior.alpr_mode = nexus_config::AlprMode::Shadow;
+        store.upsert_camera(&cam).await.unwrap();
+        let app = super::router(state);
+        let token = sign_admin_jwt(ADMIN_SECRET);
+        for (uri, body) in [
+            (
+                format!("/api/v1/admin/cameras/{}/alpr-mode", cam.id),
+                serde_json::json!({ "mode": "off" }),
+            ),
+            (
+                "/api/v1/admin/alpr/modes".into(),
+                serde_json::json!({ "modes": [{ "edge_camera_id": cam.id, "mode": "off" }] }),
+            ),
+        ] {
+            let mut req = Request::builder()
+                .method(Method::POST)
+                .uri(&uri)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(loopback_peer()));
+            let status = app.clone().oneshot(req).await.unwrap().status();
+            assert!(
+                status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED,
+                "{uri} answered {status}"
+            );
+        }
+        assert_eq!(
+            store.list_cameras().await.unwrap()[0].behavior.alpr_mode,
+            nexus_config::AlprMode::Shadow
+        );
     }
 
     /// SPEC-252 — only the cloud sets a camera's ALPR mode: a local save

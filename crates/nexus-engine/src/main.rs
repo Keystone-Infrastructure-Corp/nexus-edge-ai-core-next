@@ -1936,6 +1936,7 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
         remote_access,
         reid_stats: reid_stats.clone(),
         talkdown: talkdown::session::TalkdownSessions::with_library(talkdown_library),
+        alpr_handle: alpr_handle.clone(),
     };
 
     // M-Admin Phase 1B — start the registry eviction sweep. Holds
