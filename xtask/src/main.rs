@@ -60,6 +60,8 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use serde::Deserialize;
 
+#[cfg(feature = "ort")]
+mod alpr_replay;
 mod detector_eval;
 mod span_cardinality;
 
@@ -83,6 +85,10 @@ enum Cmd {
     /// Precision and recall of the detector over a labelled frame set
     /// (SPEC-226). See xtask/README.md.
     DetectorEval(detector_eval::Args),
+    /// Replay folders of frames through the detector, the tracker and the
+    /// plate pipeline; one CSV row per pass (SPEC-252). Test-only.
+    #[cfg(feature = "ort")]
+    AlprReplay(alpr_replay::Args),
 }
 
 #[derive(Debug, clap::Args)]
@@ -111,6 +117,8 @@ fn main() -> Result<()> {
     match cli.cmd {
         Cmd::CheckModels(args) => check_models(args),
         Cmd::DetectorEval(args) => detector_eval::run(args),
+        #[cfg(feature = "ort")]
+        Cmd::AlprReplay(args) => alpr_replay::run(args),
         Cmd::CheckSpanCardinality => {
             let root = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .parent()
