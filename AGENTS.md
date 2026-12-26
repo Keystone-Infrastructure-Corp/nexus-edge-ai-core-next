@@ -70,7 +70,10 @@ is not in the standard sibling layout.
    tagged with a per-core opaque `entity_local_id`; the cloud assigns identity, and the
    edge never calls an identity-resolution API. Local SQLite never stores `name`,
    `email`, `phone` or any personal identifier with `entity_local_id`; M6 operator labels
-   live in a separate table that never replicates.
+   live in a separate table that never replicates. A plate token made with the org's
+   plate key, and plate text sealed to the org's public key, are not personal identifiers
+   for this rule and may be stored with `entity_local_id` in the plate spool. Plate text
+   itself is never written to disk, a log or the diagnostics bundle.
 8. **One `nexus-engine` process; privileged work is sudoers-gated (R8).** The engine runs
    as the unprivileged `nexus` user under `nexus-engine.service`: no Docker, no sidecar
    updater, no shared socket. OTA privileged work goes only through the root-owned
