@@ -14,7 +14,7 @@ const FORMAT: u8 = 1;
 const INFO: &[u8] = b"nexus-plate-seal-v1";
 
 /// Seals a normalized text with a fresh ephemeral key from the OS generator.
-pub fn seal(key: &PlateKey, normalized: &str) -> Result<[u8; 98], AlprError> {
+pub(crate) fn seal(key: &PlateKey, normalized: &str) -> Result<[u8; 98], AlprError> {
     seal_with(key, normalized, &SecretKey::random(&mut rand_core::OsRng))
 }
 

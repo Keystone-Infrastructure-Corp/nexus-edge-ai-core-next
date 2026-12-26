@@ -33,7 +33,7 @@ pub fn fold(s: &str) -> String {
 
 /// `(plate_token, plate_token_folded)` for a normalized text, lower-case hex.
 #[expect(clippy::expect_used, reason = "HMAC takes a key of any length")]
-pub fn tokens(key: &PlateKey, normalized: &str) -> (String, String) {
+pub(crate) fn tokens(key: &PlateKey, normalized: &str) -> (String, String) {
     let mac = |label: &str, text: &str| {
         let mut m = Hmac::<Sha256>::new_from_slice(key.hmac.as_slice())
             .expect("HMAC takes a key of any length");
@@ -78,6 +78,14 @@ mod tests {
         assert_eq!(
             normalize("abcdefghijklmnop").as_deref(),
             Some("ABCDEFGHIJKLMNOP")
+        );
+        // Non-ASCII letters and full-width digits are dropped, not folded.
+        assert_eq!(
+            (
+                normalize("éb\u{FF11}\u{FF12}3-Ä").as_deref(),
+                normalize("Ä\u{FF11}")
+            ),
+            (Some("B3"), None)
         );
     }
 }
