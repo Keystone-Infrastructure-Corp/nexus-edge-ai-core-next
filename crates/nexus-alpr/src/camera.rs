@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
+use chrono::{DateTime, Utc};
 use nexus_reid::{crop_and_resize, frame_to_rgb_borrowed_or_owned};
 use nexus_types::{BBox, Frame, TrackId, TrackedObject};
 
@@ -12,8 +13,9 @@ use crate::consensus::{consensus, consensus_kept};
 use crate::gates::{frame_is_wide_enough, rung_px, sharpness};
 use crate::readiness::{ReadinessCounts, Ring, RingEntry};
 use crate::{
-    AlprError, PlateLocaliser, PlateRecogniser, PlateText, BACKOFF_MAX, MAX_ATTEMPTS, MERGE_WINDOW,
-    MIN_CONSENSUS_CONFIDENCE, MIN_PLATE_PX, MIN_READS_TO_FINISH, MIN_SHARPNESS, STABLE_AGE_FRAMES,
+    AlprError, PlateLocaliser, PlateRecogniser, PlateText, BACKOFF_MAX, FINAL_TIMEOUT,
+    MAX_ATTEMPTS, MERGE_WINDOW, MIN_CONSENSUS_CONFIDENCE, MIN_PLATE_PX, MIN_READS_TO_FINISH,
+    MIN_SHARPNESS, STABLE_AGE_FRAMES,
 };
 
 /// IoU at which a new track's first box takes over an ended track.
@@ -37,6 +39,31 @@ pub struct TrackOutcome {
     pub finished: bool,
     /// The consensus passed, over however many reads.
     pub read: bool,
+}
+
+/// One report of a sighting: when a track's consensus first passes, when its
+/// passing text changes, and once more as its final. Its `Debug` does not
+/// print the text.
+#[derive(Debug, Clone)]
+pub struct SightingEvent {
+    /// UUIDv7, the same for every revision of one sighting.
+    pub sighting_id: uuid::Uuid,
+    pub track_id: TrackId,
+    pub text: PlateText,
+    pub confidence: f32,
+    /// The plate's width in frame pixels.
+    pub plate_px: u32,
+    /// x, y, w, h in the analysis frame.
+    pub plate_box: [u32; 4],
+    pub frame_w: u32,
+    pub frame_h: u32,
+    /// The wall time of the sighting's first report.
+    pub started_at: DateTime<Utc>,
+    /// The wall time this report stands for.
+    pub at: DateTime<Utc>,
+    /// From 1, rising with each report of the sighting.
+    pub revision: u64,
+    pub is_final: bool,
 }
 
 /// The state of one track, carried over to a track that takes it over.
@@ -68,6 +95,57 @@ struct TrackState {
     last_box: BBox,
     /// The track's `age_frames` on its last detection.
     last_age: u32,
+    /// The wall time of the last detection.
+    seen_at: DateTime<Utc>,
+    /// The last plate sent to the recogniser.
+    plate: Option<PlateSeen>,
+    /// The sighting this track reports, from its first passing consensus.
+    report: Option<Report>,
+}
+
+/// Where a plate was read, in the analysis frame.
+#[derive(Clone, Copy)]
+struct PlateSeen {
+    px: u32,
+    bbox: [u32; 4],
+    frame_w: u32,
+    frame_h: u32,
+}
+
+/// What the wire knows of a track's sighting. The revision lives here, so a
+/// take-over or a same-text adoption carries it on.
+struct Report {
+    id: uuid::Uuid,
+    revision: u64,
+    /// The last reported text and its confidence.
+    text: PlateText,
+    confidence: f32,
+    started_at: DateTime<Utc>,
+    /// The monotonic time of the first report, for [`FINAL_TIMEOUT`].
+    first: Instant,
+    /// The final went out; nothing more until the sighting is reopened.
+    closed: bool,
+    /// Closed by [`FINAL_TIMEOUT`]: never reopened.
+    timed_out: bool,
+}
+
+impl Report {
+    fn event(&self, track_id: TrackId, plate: PlateSeen, at: DateTime<Utc>) -> SightingEvent {
+        SightingEvent {
+            sighting_id: self.id,
+            track_id,
+            text: self.text.clone(),
+            confidence: self.confidence,
+            plate_px: plate.px,
+            plate_box: plate.bbox,
+            frame_w: plate.frame_w,
+            frame_h: plate.frame_h,
+            started_at: self.started_at,
+            at,
+            revision: self.revision,
+            is_final: self.closed,
+        }
+    }
 }
 
 /// A track that ended less than [`MERGE_WINDOW`] ago.
@@ -87,6 +165,7 @@ pub struct AlprCamera {
     ring: Ring,
     frame_no: u64,
     next_sighting: u64,
+    events: Vec<SightingEvent>,
 }
 
 impl AlprCamera {
@@ -99,6 +178,7 @@ impl AlprCamera {
             ring: Ring::default(),
             frame_no: 0,
             next_sighting: 0,
+            events: Vec::new(),
         }
     }
 
@@ -114,6 +194,7 @@ impl AlprCamera {
     ) -> Vec<TrackOutcome> {
         // The text of an ended track goes with its state, narrow frames or not.
         self.expire(now);
+        self.time_out(frame.captured_at, now);
         if !frame_is_wide_enough(frame.width) {
             return Vec::new();
         }
@@ -159,7 +240,7 @@ impl AlprCamera {
             if !self.live.contains_key(&t.track_id) {
                 let state = self
                     .take_over(bbox, &coasting)
-                    .unwrap_or_else(|| self.fresh(bbox));
+                    .unwrap_or_else(|| self.fresh(bbox, frame.captured_at));
                 self.live.insert(t.track_id, state);
             }
             let (frame_no, localiser, recogniser) =
@@ -169,6 +250,7 @@ impl AlprCamera {
             };
             state.last_box = bbox;
             state.last_age = t.age_frames;
+            state.seen_at = frame.captured_at;
             state.stable |= t.age_frames >= STABLE_AGE_FRAMES;
             if let (Some(rgb), true) = (&rgb, t.age_frames >= STABLE_AGE_FRAMES) {
                 let job = Job {
@@ -178,8 +260,12 @@ impl AlprCamera {
                     frame_no,
                     now,
                 };
+                let reads = state.reads.len();
                 // A failed crop or model run skips this frame for the track.
                 let _ = job.run(state, localiser, recogniser);
+                if state.reads.len() > reads {
+                    report_read(state, t.track_id, &mut self.ended, &mut self.events, now);
+                }
             }
         }
         outcomes
@@ -200,11 +286,32 @@ impl AlprCamera {
             .retain(|e| now.saturating_duration_since(e.at) < MERGE_WINDOW);
     }
 
+    /// The sighting events since the last call, oldest first.
+    pub fn take_events(&mut self) -> Vec<SightingEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    /// Sends the final of each live track's sighting that first reported
+    /// [`FINAL_TIMEOUT`] or more before `now`.
+    fn time_out(&mut self, at: DateTime<Utc>, now: Instant) {
+        for (id, state) in &mut self.live {
+            let (Some(report), Some(plate)) = (&mut state.report, state.plate) else {
+                continue;
+            };
+            if !report.closed && now.saturating_duration_since(report.first) >= FINAL_TIMEOUT {
+                report.revision += 1;
+                report.closed = true;
+                report.timed_out = true;
+                self.events.push(report.event(*id, plate, at));
+            }
+        }
+    }
+
     pub fn readiness(&self) -> ReadinessCounts {
         self.ring.counts()
     }
 
-    fn fresh(&mut self, last_box: BBox) -> TrackState {
+    fn fresh(&mut self, last_box: BBox, seen_at: DateTime<Utc>) -> TrackState {
         self.next_sighting += 1;
         TrackState {
             sighting: self.next_sighting,
@@ -222,6 +329,9 @@ impl AlprCamera {
             entry: RingEntry::default(),
             last_box,
             last_age: 0,
+            seen_at,
+            plate: None,
+            report: None,
         }
     }
 
@@ -244,7 +354,12 @@ impl AlprCamera {
             .enumerate()
             .filter(|(_, iou)| *iou >= MERGE_IOU)
             .max_by(|a, b| a.1.total_cmp(&b.1))?;
-        Some(self.ended.swap_remove(i).state)
+        let mut state = self.ended.swap_remove(i).state;
+        // The same vehicle split by the tracker: its sighting goes on.
+        if let Some(report) = state.report.as_mut().filter(|r| !r.timed_out) {
+            report.closed = false;
+        }
+        Some(state)
     }
 
     fn end(&mut self, id: TrackId, mut state: TrackState, now: Instant) -> TrackOutcome {
@@ -253,6 +368,17 @@ impl AlprCamera {
         let read = confidence >= MIN_CONSENSUS_CONFIDENCE;
         state.entry.read |= read;
         let passing = text.clone().filter(|_| read);
+        if let (Some(report), Some(plate)) = (&mut state.report, state.plate) {
+            if !report.closed {
+                report.revision += 1;
+                report.closed = true;
+                if let Some(text) = &passing {
+                    report.text = text.clone();
+                    report.confidence = confidence;
+                }
+                self.events.push(report.event(id, plate, state.seen_at));
+            }
+        }
         if let Some(i) = self
             .ended
             .iter()
@@ -286,6 +412,50 @@ impl AlprCamera {
         });
         outcome
     }
+}
+
+/// Reports a track's new read when its consensus passes for the first time
+/// or with a changed text. A first text that an ended sighting on this camera
+/// passed with reopens that sighting.
+fn report_read(
+    state: &mut TrackState,
+    track_id: TrackId,
+    ended: &mut [Ended],
+    events: &mut Vec<SightingEvent>,
+    now: Instant,
+) {
+    let (Some((text, confidence)), Some(plate)) = (consensus(&state.reads), state.plate) else {
+        return;
+    };
+    if confidence < MIN_CONSENSUS_CONFIDENCE {
+        return;
+    }
+    let report = match &mut state.report {
+        Some(r) if r.closed || r.text == text => return,
+        Some(r) => r,
+        None => {
+            let earlier = ended
+                .iter_mut()
+                .filter(|e| e.text.as_ref() == Some(&text))
+                .filter(|e| e.state.report.as_ref().is_some_and(|r| !r.timed_out))
+                .find_map(|e| e.state.report.take());
+            state.report.insert(earlier.unwrap_or_else(|| Report {
+                id: uuid::Uuid::now_v7(),
+                revision: 0,
+                text: text.clone(),
+                confidence,
+                started_at: state.seen_at,
+                first: now,
+                closed: false,
+                timed_out: false,
+            }))
+        }
+    };
+    report.revision += 1;
+    report.closed = false;
+    report.text = text;
+    report.confidence = confidence;
+    events.push(report.event(track_id, plate, state.seen_at));
 }
 
 /// One frame's work on one track.
@@ -342,12 +512,23 @@ impl Job<'_> {
             return Ok(());
         }
         let (plate, pw, ph) = crop(&vehicle, vw, vh, &best.bbox)?;
+        // The vehicle crop starts at the box's corner, clamped into the frame.
+        let (ox, oy) = (self.bbox.x1.max(0.0), self.bbox.y1.max(0.0));
+        let b = &best.bbox;
+        let px = |v: f32| v.round().max(0.0) as u32;
+        let plate_seen = PlateSeen {
+            px: px(b.width()),
+            bbox: [px(ox + b.x1), px(oy + b.y1), px(b.width()), px(b.y2 - b.y1)],
+            frame_w: fw,
+            frame_h: fh,
+        };
         let sharp = sharpness(&plate, pw, ph) >= MIN_SHARPNESS;
         self.gate_checked(state, sharp);
         if !sharp {
             return Ok(());
         }
         state.entry.crops_sharp += 1;
+        state.plate = Some(plate_seen);
         state.attempts += 1;
         state.last_attempt = Some(self.now);
         let read = recogniser.read(&plate, pw, ph);
@@ -398,7 +579,6 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
 
-    use chrono::Utc;
     use nexus_types::{BBox, PixelFormat};
 
     use super::*;
@@ -1021,5 +1201,177 @@ mod tests {
             sim.step(&[moto]);
         }
         assert!(sim.localiser_calls() > 0);
+    }
+
+    // ── SPEC-253: sighting events ──
+
+    const A: &str = "QZ7MARKER9";
+    const B: &str = "QZ7MARKER8";
+
+    impl Sim {
+        /// The events so far, as (id, revision, final, text).
+        fn events(&mut self) -> Vec<(uuid::Uuid, u64, bool, String)> {
+            self.cam
+                .take_events()
+                .into_iter()
+                .map(|e| {
+                    (
+                        e.sighting_id,
+                        e.revision,
+                        e.is_final,
+                        e.text.expose().to_string(),
+                    )
+                })
+                .collect()
+        }
+    }
+
+    /// (revision, final, text) of each event; panics unless all share one id.
+    fn one_sighting(events: &[(uuid::Uuid, u64, bool, String)]) -> Vec<(u64, bool, &str)> {
+        assert!(events.iter().all(|e| e.0 == events[0].0), "{events:?}");
+        events.iter().map(|e| (e.1, e.2, e.3.as_str())).collect()
+    }
+
+    #[test]
+    fn a_track_that_never_reads_reports_nothing() {
+        let mut sim = Sim::new(1536, true, 300.0, vec![read(A, 0.3)]);
+        sim.track(1, VEHICLE, 100);
+        assert_eq!(sim.events(), Vec::new());
+    }
+
+    #[test]
+    fn a_read_track_reports_once_on_its_first_pass_and_once_at_its_end() {
+        let mut sim = Sim::new(1536, true, 300.0, vec![read(A, 0.99)]);
+        for age in 0..20 {
+            sim.step(&[vehicle(1, age, VEHICLE)]);
+        }
+        let first = sim.cam.take_events();
+        assert_eq!(first.len(), 1, "{first:?}");
+        let e = &first[0];
+        assert_eq!(e.sighting_id.get_version_num(), 7);
+        assert_eq!((e.track_id, e.revision, e.is_final), (1, 1, false));
+        assert_eq!(e.text.expose(), A);
+        assert!((e.confidence - 0.99).abs() < 1e-5);
+        // The plate at x 100..400, y 50..110 of the crop at (100, 20).
+        assert_eq!(e.plate_box, [200, 70, 300, 60]);
+        assert_eq!((e.plate_px, e.frame_w, e.frame_h), (300, 1536, 240));
+        assert_eq!(e.started_at, sim.frame.captured_at);
+        let shown = format!("{e:?}");
+        assert!(!shown.contains(A), "{shown}");
+
+        sim.step(&[]);
+        let last = sim.cam.take_events();
+        assert_eq!(last.len(), 1);
+        assert_eq!(
+            (last[0].sighting_id, last[0].revision, last[0].is_final),
+            (e.sighting_id, 2, true)
+        );
+        assert_eq!(sim.cam.take_events().len(), 0);
+    }
+
+    #[test]
+    fn a_changed_passing_text_gives_a_new_revision() {
+        let mut sim = Sim::new(1536, true, 300.0, vec![read(A, 0.95), read(B, 0.99)]);
+        sim.track(1, VEHICLE, 20);
+        let events = sim.events();
+        assert_eq!(
+            one_sighting(&events),
+            [(1, false, A), (2, false, B), (3, true, B)]
+        );
+    }
+
+    #[test]
+    fn a_final_after_the_consensus_stopped_passing_carries_the_last_reported_text() {
+        let reads = vec![read(A, 0.95), read(B, 0.5)];
+        let mut sim = Sim::new(1536, true, 300.0, reads);
+        let outcome = sim.track(1, VEHICLE, 100);
+        assert!(!outcome.read);
+        let events = sim.cam.take_events();
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            (
+                events[1].revision,
+                events[1].is_final,
+                events[1].text.expose()
+            ),
+            (2, true, A)
+        );
+        assert!((events[1].confidence - 0.95).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_take_over_keeps_the_sighting_id_and_its_revisions() {
+        let mut sim = Sim::new(1536, true, 300.0, vec![read(A, 0.99)]);
+        for age in 0..20 {
+            sim.step(&[vehicle(1, age, VEHICLE)]);
+        }
+        // Id 2 is born while id 1 coasts on the same box.
+        for age in 0..20 {
+            let mut tracked = vec![vehicle(2, age, VEHICLE)];
+            if age < 10 {
+                tracked.push(coasting(1, 20 + age, VEHICLE));
+            }
+            sim.step(&tracked);
+        }
+        sim.step(&[]);
+        let events = sim.events();
+        assert_eq!(one_sighting(&events), [(1, false, A), (2, true, A)]);
+    }
+
+    #[test]
+    fn the_same_first_text_inside_the_merge_window_reopens_the_earlier_sighting() {
+        let mut sim = Sim::new(1536, true, 300.0, vec![read(A, 0.99)]);
+        sim.track(1, VEHICLE, 20);
+        sim.idle(100);
+        sim.track(2, OTHER_VEHICLE, 20);
+        let events = sim.events();
+        assert_eq!(
+            one_sighting(&events),
+            [(1, false, A), (2, true, A), (3, false, A), (4, true, A)]
+        );
+    }
+
+    #[test]
+    fn a_merge_found_only_at_the_end_leaves_two_finished_sightings() {
+        let reads = vec![read(A, 0.99), read(A, 0.99), read(B, 0.95), read(A, 0.99)];
+        let mut sim = Sim::new(1536, true, 300.0, reads);
+        sim.track(1, VEHICLE, 20);
+        sim.idle(100);
+        sim.track(2, OTHER_VEHICLE, 20);
+        // The ring counts one sighting; the wire keeps both ids.
+        assert_eq!(sim.cam.readiness().tracks, 1);
+        let events = sim.events();
+        assert_eq!(one_sighting(&events[..2]), [(1, false, A), (2, true, A)]);
+        assert_ne!(events[2].0, events[0].0);
+        assert_eq!(
+            one_sighting(&events[2..]),
+            [(1, false, B), (2, false, A), (3, true, A)]
+        );
+    }
+
+    #[test]
+    fn a_track_that_never_ends_is_finalised_after_the_final_timeout_once() {
+        let mut sim = Sim::new(1536, true, 300.0, vec![read(A, 0.99)]);
+        for age in 0..20 {
+            sim.step(&[vehicle(1, age, VEHICLE)]);
+        }
+        let first_report = sim.t0 + FRAME_DT * 6;
+        assert_eq!(sim.events().len(), 1);
+        // The camera's clock just short of the timeout, then at it.
+        sim.n = 4 + (FINAL_TIMEOUT.as_millis() / FRAME_DT.as_millis()) as u32;
+        sim.step(&[vehicle(1, 20, VEHICLE)]);
+        assert_eq!(sim.events(), Vec::new());
+        sim.step(&[vehicle(1, 21, VEHICLE)]);
+        assert_eq!(sim.t0 + FRAME_DT * sim.n, first_report + FINAL_TIMEOUT);
+        let events = sim.events();
+        assert_eq!(
+            events.iter().map(|e| (e.1, e.2)).collect::<Vec<_>>(),
+            [(2, true)]
+        );
+        for age in 22..40 {
+            sim.step(&[vehicle(1, age, VEHICLE)]);
+        }
+        sim.step(&[]);
+        assert_eq!(sim.events(), Vec::new());
     }
 }

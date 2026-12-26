@@ -25,7 +25,7 @@ pub mod seal;
 pub mod sighting;
 pub mod token;
 
-pub use camera::{AlprCamera, TrackOutcome};
+pub use camera::{AlprCamera, SightingEvent, TrackOutcome};
 pub use consensus::consensus;
 pub use readiness::ReadinessCounts;
 pub use sighting::{SealedSighting, SightingMeta};
@@ -47,6 +47,9 @@ pub const MAX_ATTEMPTS: u32 = 12;
 pub const BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// How long an ended track's state is kept to merge a new track into it.
 pub const MERGE_WINDOW: Duration = Duration::from_secs(60);
+/// How long after its first report a sighting on a track that does not end
+/// gets its final; the track reports nothing more after it.
+pub const FINAL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// The frame width the pipeline works at: narrower frames are skipped, and
 /// widths from wider frames are scaled to it.
 pub const RUNG_WIDTH: u32 = 1536;
