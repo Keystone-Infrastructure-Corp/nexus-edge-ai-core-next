@@ -123,6 +123,8 @@ async fn build_envelope(
                 enabled: c.ingest.enabled,
                 tags: None,
                 resolution: None,
+                // Omitted on the wire: the engine makes no ALPR statement yet.
+                alpr: None,
                 codec,
                 model_kind,
                 // Edge-observed liveness in the last frame-source pass —

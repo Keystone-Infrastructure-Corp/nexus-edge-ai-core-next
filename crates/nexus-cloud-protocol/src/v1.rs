@@ -104,6 +104,32 @@ pub struct BusEventPayload {
     pub topic: String,
 }
 
+/// Additive on v=1. Edge-held ALPR mode of one camera and, while the mode is not off, readiness counts over the camera's most recent vehicle tracks. Counts and one median only: never plate text, a token, a crop or a per-vehicle value.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CameraAlprStatus {
+    /// Plate crops localised in the window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crops: Option<u64>,
+    /// Of `crops`, those that passed the sharpness gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crops_sharp: Option<u64>,
+    /// Median over `tracks` of the widest plate seen on the track, in pixels of the 1536-wide analysis frame. Omitted when no plate was seen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub median_plate_px: Option<u64>,
+    /// Plate width gate the edge applies, in pixels of the 1536-wide analysis frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_plate_px: Option<u64>,
+    /// The mode the edge has stored and is running.
+    pub mode: String,
+    /// Stable vehicle tracks finished in the window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracks: Option<u64>,
+    /// Of `tracks`, those that reached a consensus read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracks_read: Option<u64>,
+}
+
 /// One camera's decode counters inside a `CameraDecodeHealthPayload` window. Identifiers and counts only — the camera's RTSP URL and ONVIF credentials never leave the edge (AGENTS.md rule 6).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -143,6 +169,9 @@ pub struct CameraRosterAckPayload {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CameraRosterEntry {
+    /// Additive on v=1. Sent only to a cloud whose heartbeat_ack lists `camera_roster_alpr`. Omitted means the edge makes no statement: the cloud changes nothing for that camera.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpr: Option<CameraAlprStatus>,
     /// Source video codec. Optional.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codec: Option<String>,
@@ -434,7 +463,7 @@ pub struct EvidenceClipRef {
 pub struct HeartbeatAckPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cert_rotate: Option<HeartbeatAckPayloadCertRotate>,
-    /// Phase M_PERF_CROWD A: advertised gateway capabilities. Edge enables a feature only if the corresponding tag is present. Defined tags so far: `entity_sighting_batch` (gateway routes batched envelopes), `embedding_dtype_f16` (gateway decodes FP16 embeddings). Unknown tags are ignored; missing field is treated identically to an empty array (pre-Phase-A gateway).
+    /// Phase M_PERF_CROWD A: advertised gateway capabilities. Edge enables a feature only if the corresponding tag is present. Defined tags so far: `entity_sighting_batch` (gateway routes batched envelopes), `embedding_dtype_f16` (gateway decodes FP16 embeddings), `camera_roster_alpr` (gateway accepts the `alpr` property of a `CameraRosterEntry`; the edge sends it only after seeing this tag). Unknown tags are ignored; missing field is treated identically to an empty array (pre-Phase-A gateway).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_capabilities: Option<Vec<String>>,
     pub server_ts: Timestamp,
@@ -456,7 +485,7 @@ pub struct HeartbeatPayload {
     /// Optional. Inference capability profile the edge probed (nexus-probe HardwareProfile), e.g. "hailo" or "intel-npu"; "dev" on unprovisioned/dev builds. Omitted by pre-capability-profile edges. Replaces the former required hardware-tier field (t10..t64) in place on v=1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capability_profile: Option<String>,
-    /// Phase 10 (additive on v=1). Edge-advertised live-view capabilities. Defined tags: `live_view` (the always-on LBR snapshot pump is available) and `webrtc` (the gstreamer-webrtc HD sub-pipeline is compiled in). The cloud greys the HD control / hides the live wall for cores that do not advertise the matching tag (an N-1 edge, or a build without the gstreamer-webrtc feature). Talk-down tags (additive on v=1): `talkdown_stored` (the engine stores the org talk-down library and plays items by `audio_uid`; the cloud syncs the library only to cores advertising it), `talkdown_tts` (the engine renders text-to-speech items locally), `talkdown_rules` (the engine plays a rule's talk-down audio automatically and reads `HeartbeatAckPayload.talkdown_auto_allowed`), `talkdown_hw_volume` (at least one speaker's volume is set on the speaker itself through ONVIF rather than as a core-side gain). The cloud stores the latest list in `cores.edge_caps`, replaced on every heartbeat. Unknown tags ignored; missing field is treated identically to an empty array (pre-Phase-10 edge).
+    /// Phase 10 (additive on v=1). Edge-advertised live-view capabilities. Defined tags: `live_view` (the always-on LBR snapshot pump is available) and `webrtc` (the gstreamer-webrtc HD sub-pipeline is compiled in). The cloud greys the HD control / hides the live wall for cores that do not advertise the matching tag (an N-1 edge, or a build without the gstreamer-webrtc feature). Talk-down tags (additive on v=1): `talkdown_stored` (the engine stores the org talk-down library and plays items by `audio_uid`; the cloud syncs the library only to cores advertising it), `talkdown_tts` (the engine renders text-to-speech items locally), `talkdown_rules` (the engine plays a rule's talk-down audio automatically and reads `HeartbeatAckPayload.talkdown_auto_allowed`), `talkdown_hw_volume` (at least one speaker's volume is set on the speaker itself through ONVIF rather than as a core-side gain). ALPR tag (additive on v=1): `alpr` (the engine has both plate models loaded and is not on the Hailo profile; the cloud lets a camera be set to shadow only on a core advertising it). The cloud stores the latest list in `cores.edge_caps`, replaced on every heartbeat. Unknown tags ignored; missing field is treated identically to an empty array (pre-Phase-10 edge).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caps: Option<Vec<String>>,
     /// Phase 1.15: edge wall-clock for skew tracking (gateway writes EMA to cores.last_skew_ms).
