@@ -21,10 +21,14 @@ pub mod gates;
 pub mod manifest;
 pub mod ort_models;
 pub mod readiness;
+pub mod seal;
+pub mod sighting;
+pub mod token;
 
 pub use camera::{AlprCamera, TrackOutcome};
 pub use consensus::consensus;
 pub use readiness::ReadinessCounts;
+pub use sighting::{SealedSighting, SightingMeta};
 
 /// Narrowest plate, in pixels at the [`RUNG_WIDTH`] rung, worth a sharpness
 /// check and a read.
@@ -60,6 +64,25 @@ pub enum AlprError {
     /// lists it wrongly. Names files relative to the models folder only.
     #[error("model manifest: {0}")]
     Manifest(String),
+    /// Plate text could not be sealed: a bad sealing key, or text that is not
+    /// a normalized read. The reason is a fixed string, never key or text.
+    #[error("seal failed: {0}")]
+    Seal(&'static str),
+}
+
+/// The org's plate key: the HMAC key for plate tokens and the public key
+/// plate text is sealed to. Its `Debug` prints the version only.
+pub struct PlateKey {
+    pub version: u32,
+    pub hmac: zeroize::Zeroizing<[u8; 32]>,
+    /// Uncompressed SEC1 P-256 public key.
+    pub seal_public: [u8; 65],
+}
+
+impl std::fmt::Debug for PlateKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PlateKey(version {})", self.version)
+    }
 }
 
 /// One plate found by the localiser, in the coordinates of the crop it was
@@ -126,11 +149,63 @@ mod tests {
     }
 
     #[test]
+    fn plate_key_debug_hides_the_hmac_key() {
+        use base64::Engine as _;
+        let hmac: [u8; 32] = std::array::from_fn(|i| 0xa0 + i as u8);
+        let key = PlateKey {
+            version: 7,
+            hmac: zeroize::Zeroizing::new(hmac),
+            seal_public: [4; 65],
+        };
+        let shown = format!("{key:?}");
+        assert!(shown.contains('7'), "{shown}");
+        for secret in [
+            hex::encode(hmac),
+            hex::encode_upper(hmac),
+            base64::engine::general_purpose::STANDARD.encode(hmac),
+            format!("{hmac:?}"),
+            format!("{:?}", &hmac[..4])
+                .trim_end_matches(']')
+                .to_string(),
+        ] {
+            assert!(!shown.contains(&secret), "{shown}");
+        }
+    }
+
+    #[test]
     fn raw_read_debug_hides_the_characters() {
         let read = RawRead {
             chars: vec![('7', 0.9), ('Q', 0.8)],
         };
         let shown = format!("{read:?}");
         assert!(!shown.contains('7') && !shown.contains('Q'), "{shown}");
+    }
+}
+
+/// The golden vectors the cloud also checks itself against.
+#[cfg(test)]
+pub(crate) mod vectors {
+    pub fn file() -> serde_json::Value {
+        serde_json::from_str(include_str!(
+            "../../nexus-cloud-protocol/src/plate-vectors.v1.json"
+        ))
+        .unwrap()
+    }
+
+    pub fn hex_field<const N: usize>(v: &serde_json::Value) -> [u8; N] {
+        hex::decode(v.as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap()
+    }
+
+    /// The file's HMAC key and recipient public key, as version 3.
+    pub fn key() -> super::PlateKey {
+        let f = file();
+        super::PlateKey {
+            version: 3,
+            hmac: zeroize::Zeroizing::new(hex_field(&f["hmac_key_hex"])),
+            seal_public: hex_field(&f["seal"]["recipient_public_key_hex"]),
+        }
     }
 }

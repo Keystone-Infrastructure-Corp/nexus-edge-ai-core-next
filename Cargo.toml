@@ -192,6 +192,11 @@ aes-gcm = "0.10"
 hkdf = "0.12"
 base64 = "0.22"
 zeroize = { version = "1", features = ["derive"] }
+# SPEC-253 plate tokens (HMAC-SHA256) and the sealed box (P-256 ECDH);
+# same `digest 0.10` family as the crates above.
+hmac = "0.12"
+sha2 = "0.10"
+p256 = { version = "0.13", default-features = false, features = ["ecdh"] }
 
 # HS256 JWT verifier for the admin → engine bearer (M2.2 Phase 2
 # step 12). nexus-admin signs the token with `admin-auth.json:secret`

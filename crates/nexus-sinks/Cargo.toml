@@ -54,7 +54,7 @@ arc-swap = { workspace = true }
 # signature header), and hex (sig encoding). Operators that don't
 # need HTTP egress can compile nexus-sinks without these.
 reqwest = { workspace = true, optional = true }
-hmac = { version = "0.12", optional = true }
+hmac = { workspace = true, optional = true }
 sha2 = { version = "0.10", optional = true }
 hex = { workspace = true, optional = true }
 # url::Url is exposed in WebhookSink's struct field; reqwest already
