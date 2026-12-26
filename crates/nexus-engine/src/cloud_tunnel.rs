@@ -1492,6 +1492,8 @@ async fn pump_heartbeats<H: TunnelHandle>(
                     ALPR_AVAILABLE.load(std::sync::atomic::Ordering::Relaxed),
                 )),
                 online_cameras,
+                // Reported only once the key file exists (SPEC-253).
+                plate_key_version: None,
                 queued_alerts,
                 release,
                 health,

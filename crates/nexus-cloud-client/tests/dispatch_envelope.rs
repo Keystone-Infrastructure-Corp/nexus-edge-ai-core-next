@@ -221,6 +221,7 @@ async fn dispatch_envelope_rejects_non_rpc_call() {
             caps: None,
             health: None,
             online_cameras: 0,
+            plate_key_version: None,
             queued_alerts: 0,
             release: None,
             capability_profile: Some("hailo".into()),
