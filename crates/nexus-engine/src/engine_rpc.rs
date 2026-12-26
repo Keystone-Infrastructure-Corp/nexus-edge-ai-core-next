@@ -338,11 +338,13 @@ impl EngineRpcHandler {
     /// SPEC-252 — `POST /admin/cameras/{id}/alpr-mode` `{"mode": m}` (one
     /// camera, `camera` is `Some`) and `POST /admin/alpr/modes`
     /// `{"modes": [{"edge_camera_id": id, "mode": m}]}` (`camera` is `None`).
-    /// `live` is a bad request and a mode other than off while the plate
-    /// pipeline cannot run a conflict naming why; either refuses the whole
-    /// request. An unknown camera is listed in the reply and skipped (the
-    /// one-camera path answers 404). Replies `{"changed": [ids], "unknown":
-    /// [ids]}`; an unchanged mode writes nothing.
+    /// `live` is a bad request and refuses the whole request. Otherwise each
+    /// item stands alone: an unknown camera is listed and skipped (the
+    /// one-camera path answers 404), a mode other than off while the plate
+    /// pipeline cannot run is refused, an unchanged mode writes nothing, and
+    /// the rest are stored. Replies `{"changed": [ids], "unknown": [ids]}`, or
+    /// a 409 naming why and the refused, changed and unknown ids when any
+    /// item was refused.
     async fn handle_alpr_modes(
         &self,
         camera: Option<nexus_types::CameraId>,
@@ -407,14 +409,7 @@ impl EngineRpcHandler {
                 "mode live is not supported".to_string(),
             ));
         }
-        if items.iter().any(|(_, mode)| !mode.is_off()) {
-            if let Err(reason) = self.alpr.available() {
-                return Err(EngineRpcError::Conflict(format!(
-                    "the plate pipeline cannot run on this appliance: {reason}"
-                ))
-                .because(reason));
-            }
-        }
+        let unavailable = self.alpr.available().err();
         // SPEC-088 — read and written under the camera save lock, so no other
         // camera save lands between the read and the write and is set back.
         // Zones and the enabled flag are unchanged, so there is nothing to
@@ -425,10 +420,11 @@ impl EngineRpcHandler {
             .list_cameras()
             .await
             .map_err(|e| EngineRpcError::Internal(format!("list_cameras: {e}")))?;
-        let (mut changed, mut unknown) = (Vec::new(), Vec::new());
+        let (mut changed, mut unknown, mut refused) = (Vec::new(), Vec::new(), Vec::new());
         for (id, mode) in items {
             match cameras.iter_mut().find(|c| c.id == id) {
                 None => unknown.push(id),
+                Some(_) if !mode.is_off() && unavailable.is_some() => refused.push(id),
                 Some(cam) if cam.behavior.alpr_mode == mode => {}
                 Some(cam) => {
                     cam.behavior.alpr_mode = mode;
@@ -476,6 +472,15 @@ impl EngineRpcHandler {
                 )
                 .await;
             info!(cameras = ?changed, actor_sub = %actor.sub, "alpr modes set by the cloud");
+        }
+        // The applied items stay applied; a refused one leaves the request
+        // not applied, so the cloud sends it again.
+        if let Some(reason) = unavailable.filter(|_| !refused.is_empty()) {
+            return Err(EngineRpcError::Conflict(format!(
+                "the plate pipeline cannot run on this appliance: {reason}; \
+                 refused {refused:?}, changed {changed:?}, unknown {unknown:?}"
+            ))
+            .because(reason));
         }
         Ok(
             serde_json::to_vec(&json!({ "changed": changed, "unknown": unknown }))
@@ -2624,6 +2629,37 @@ mod tests {
         }
         assert_eq!(stored_mode(&handler, 1).await, AlprMode::Off);
         assert!(!published(&mut changes).await);
+    }
+
+    /// Each item of a bulk request stands alone: an off item is applied even
+    /// when another item is refused, and the reply says which were refused.
+    #[tokio::test]
+    async fn a_bulk_off_applies_beside_a_refused_shadow() {
+        let missing = AlprWorker::spawn(None, Some("cpu")).1;
+        let (handler, mut changes, _dir) = alpr_handler(missing, &[1, 2]).await;
+        let mut cam = handler.store.list_cameras().await.unwrap().remove(0);
+        cam.behavior.alpr_mode = AlprMode::Shadow;
+        handler.store.upsert_camera(&cam).await.unwrap();
+        let refusal = post_alpr(
+            &handler,
+            "/admin/alpr/modes",
+            json!({"modes":[
+                {"edge_camera_id":1,"mode":"off"},
+                {"edge_camera_id":2,"mode":"shadow"}
+            ]}),
+        )
+        .await
+        .unwrap_err();
+        assert_refusal(&refusal, 409, Some("models_missing"));
+        let message = refusal.body["message"].as_str().unwrap();
+        assert!(message.contains("refused [2]"), "{message}");
+        assert!(message.contains("changed [1]"), "{message}");
+        assert_eq!(stored_mode(&handler, 1).await, AlprMode::Off);
+        assert_eq!(stored_mode(&handler, 2).await, AlprMode::Off);
+        assert!(
+            published(&mut changes).await,
+            "the applied off was not published"
+        );
     }
 
     #[tokio::test]

@@ -323,12 +323,31 @@ pub(crate) mod tests {
     }
 
     fn vehicle(age_frames: u32) -> Arc<Vec<TrackedObject>> {
+        vehicle_at(age_frames, VEHICLE)
+    }
+
+    /// The vehicle 300 px further right on each of three frames in turn, so
+    /// two consecutive boxes overlap at an IoU of at most a third: a moving
+    /// vehicle, which no localiser back-off for a parked one may skip.
+    fn moving_vehicle(age_frames: u32) -> Arc<Vec<TrackedObject>> {
+        let dx = 300.0 * (age_frames % 3) as f32;
+        vehicle_at(
+            age_frames,
+            BBox {
+                x1: VEHICLE.x1 + dx,
+                x2: VEHICLE.x2 + dx,
+                ..VEHICLE
+            },
+        )
+    }
+
+    fn vehicle_at(age_frames: u32, bbox: BBox) -> Arc<Vec<TrackedObject>> {
         Arc::new(vec![TrackedObject {
             track_id: 1,
             label: "vehicle.car".to_string(),
             confidence: 0.9,
-            bbox: VEHICLE,
-            detection_bbox: Some(VEHICLE),
+            bbox,
+            detection_bbox: Some(bbox),
             age_frames,
             age_ms: u64::from(age_frames) * 100,
             attributes: Default::default(),
@@ -479,13 +498,13 @@ pub(crate) mod tests {
         let models: PlateModels = (localiser.clone(), Arc::new(Recogniser::default()));
         let (feed, _handle) = AlprWorker::spawn_with(Some(models), Some("cpu"), WAIT, 2);
         let frame = frame();
-        feed.submit(1, frame.clone(), vehicle(10));
+        feed.submit(1, frame.clone(), moving_vehicle(10));
         entered
             .recv_timeout(WAIT)
             .expect("the worker took the first frame");
         let start = Instant::now();
         for age in 11..61 {
-            feed.submit(1, frame.clone(), vehicle(age));
+            feed.submit(1, frame.clone(), moving_vehicle(age));
         }
         assert!(start.elapsed() < Duration::from_secs(1), "submit blocked");
         drop(release);
