@@ -316,10 +316,10 @@ impl Job<'_> {
         let gate_over = state
             .gate_check
             .is_some_and(|(_, t)| self.now.saturating_duration_since(t) >= BACKOFF_MAX);
-        // The gate wait holds only while the vehicle has not moved.
+        // A real move ends the gate wait; box jitter on a parked vehicle does not.
         let moved = state
             .gate_check
-            .is_some_and(|(b, _)| b.iou(&self.bbox) < PARKED_IOU);
+            .is_some_and(|(b, _)| b.iou(&self.bbox) < MERGE_IOU);
         if self.frame_no < state.gate_next && !gate_over && !moved {
             return Ok(());
         }
@@ -988,13 +988,28 @@ mod tests {
         // Checks at 0, 1, 3 ... 255 frames: the gate wait is now 256 frames.
         sim.localised_on(300, |age| vehicle(1, age, VEHICLE));
         let moved = BBox {
-            x1: 200.0,
-            x2: 800.0,
+            x1: 500.0,
+            x2: 1100.0,
             ..VEHICLE
         };
         let before = sim.localiser_calls();
         sim.step(&[vehicle(1, 305, moved)]);
         assert_eq!(sim.localiser_calls(), before + 1);
+    }
+
+    #[test]
+    fn a_parked_vehicle_whose_box_jitters_keeps_its_gate_wait() {
+        let mut sim = Sim::new(1536, true, 100.0, plate());
+        sim.localised_on(300, |age| vehicle(1, age, VEHICLE));
+        // Overlap about 0.85: under the parked overlap, far above a real move.
+        let jitter = BBox {
+            x1: 150.0,
+            x2: 750.0,
+            ..VEHICLE
+        };
+        let before = sim.localiser_calls();
+        sim.step(&[vehicle(1, 305, jitter)]);
+        assert_eq!(sim.localiser_calls(), before);
     }
 
     #[test]
