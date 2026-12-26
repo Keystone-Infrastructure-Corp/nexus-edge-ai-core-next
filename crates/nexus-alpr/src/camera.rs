@@ -297,6 +297,8 @@ impl Job<'_> {
             .iter()
             .max_by(|a, b| a.confidence.total_cmp(&b.confidence))
         else {
+            // No plate found backs off like a failed gate.
+            self.gate_checked(state, false);
             return Ok(());
         };
         state.entry.crops += 1;
@@ -333,7 +335,8 @@ impl Job<'_> {
         read.map(|_| ())
     }
 
-    /// Records a gate check: a failure on a box that has not moved since the
+    /// Records a gate check (no plate found counts as a failure): a failure on
+    /// a box that has not moved since the
     /// last check doubles the wait before the next localiser run; a moved box
     /// or a pass resets it to one frame. It spends no attempt.
     fn gate_checked(&self, state: &mut TrackState, passed: bool) {
@@ -390,6 +393,10 @@ mod tests {
     impl PlateLocaliser for Localiser {
         fn locate(&self, _rgb: &[u8], _w: u32, _h: u32) -> Result<Vec<PlateBox>, AlprError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            // A plate width of 0 stands for a vehicle that shows no plate.
+            if self.plate_w == 0.0 {
+                return Ok(Vec::new());
+            }
             let plate = |x1: f32, w: f32, confidence: f32| PlateBox {
                 bbox: BBox {
                     x1,
@@ -808,6 +815,29 @@ mod tests {
             ..VEHICLE
         };
         let mut sim = Sim::new(1536, true, 100.0, plate());
+        let at = sim.localised_on(200, |age| {
+            vehicle(1, age, if age % 2 == 0 { VEHICLE } else { moved })
+        });
+        assert_eq!(at.len(), 200);
+    }
+
+    #[test]
+    fn a_parked_vehicle_that_shows_no_plate_is_localised_less_and_less_often() {
+        let mut sim = Sim::new(1536, true, 0.0, plate());
+        let at = sim.localised_on(6000, |age| vehicle(1, age, VEHICLE));
+        assert_eq!(at.len(), 28);
+        assert_eq!(gaps(&at), parked_gaps(27));
+        assert_eq!(sim.cam.readiness().crops, 0);
+    }
+
+    #[test]
+    fn a_moving_vehicle_that_shows_no_plate_is_localised_every_frame() {
+        let moved = BBox {
+            x1: 200.0,
+            x2: 800.0,
+            ..VEHICLE
+        };
+        let mut sim = Sim::new(1536, true, 0.0, plate());
         let at = sim.localised_on(200, |age| {
             vehicle(1, age, if age % 2 == 0 { VEHICLE } else { moved })
         });
