@@ -35,6 +35,10 @@ def frames(data, rows, fps, out):
     import plate_eval as pe
     import plate_models as pm
 
+    for row in rows:
+        folder = out / row["pass_id"]
+        if folder.is_dir() and any(folder.iterdir()):
+            raise SystemExit(f"pass {row['pass_id']} already has frames in {out}: use an empty output folder")
     total = 0
     for row in rows:
         cap = cv2.VideoCapture(str(data / "clips" / row["clip"]))

@@ -67,6 +67,20 @@ class Frames(Folder):
         img = cv2.imread(str(out / "p1" / "0.png"))
         self.assertEqual(img.shape[:2], (864, 1536))
 
+    def test_a_second_run_into_a_folder_holding_a_pass_is_refused_and_writes_nothing(self):
+        out = self.root / "out"
+        out.mkdir()  # an empty output folder is fine
+        self.passes([a_pass("p1")])
+        argv = ["frames", "--data", str(self.data), "--part", "dev", "--fps", "5", "--out", str(out)]
+        plate_replay.main(argv)
+        before = {p: p.stat().st_mtime_ns for p in out.rglob("*")}
+        # p0 comes first: a refused run must not write it either.
+        self.passes([a_pass("p0"), a_pass("p1")])
+        with self.assertRaises(SystemExit) as e:
+            plate_replay.main(argv)
+        self.assertIn("p1", str(e.exception))
+        self.assertEqual({p: p.stat().st_mtime_ns for p in out.rglob("*")}, before)
+
     def test_a_pass_with_no_readable_frame_is_an_error(self):
         self.passes([a_pass("p1", start_s="50", end_s="51")])
         with self.assertRaises(SystemExit):
