@@ -18,6 +18,8 @@ use nexus_types::BBox;
 pub mod camera;
 pub mod consensus;
 pub mod gates;
+pub mod manifest;
+pub mod ort_models;
 pub mod readiness;
 
 pub use camera::{AlprCamera, TrackOutcome};
@@ -54,6 +56,10 @@ pub enum AlprError {
     /// The model failed to run.
     #[error("inference failed: {0}")]
     Inference(String),
+    /// The model pack's manifest lists a plate model it does not hold, or
+    /// lists it wrongly. Names files relative to the models folder only.
+    #[error("model manifest: {0}")]
+    Manifest(String),
 }
 
 /// One plate found by the localiser, in the coordinates of the crop it was
