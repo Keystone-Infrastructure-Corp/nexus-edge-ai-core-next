@@ -13,8 +13,8 @@ use chrono::{DateTime, Utc};
 use nexus_cloud_protocol::v1::{
     AlertPayload, ClipHeldPayload, ClipReplicatedPayload, DiagReadyPayload,
     EntitySightingBatchPayload, EntitySightingPayload, Envelope, EnvelopeBody, EnvelopeMeta,
-    HeldCameraState, HeldClipsStatePayload, LbrFramePayload, TraceContext, UploadSelection,
-    VerificationState,
+    HeldCameraState, HeldClipsStatePayload, LbrFramePayload, PlateSighting,
+    PlateSightingBatchPayload, TraceContext, UploadSelection, VerificationState,
 };
 use uuid::Uuid;
 
@@ -577,6 +577,26 @@ pub fn build_entity_sighting_batch_envelope(
     }
 }
 
+/// Bundle 1..=32 plate sightings into one `plate_sighting_batch` envelope
+/// (SPEC-253). Callers MUST gate emission on the cloud advertising
+/// [`crate::cloud_capabilities::PLATE_SIGHTING_BATCH`].
+///
+/// # Panics
+///
+/// Debug-only assert that `1..=32` items are passed, as in
+/// [`build_entity_sighting_batch_envelope`].
+#[must_use]
+pub fn build_plate_sighting_batch_envelope(items: Vec<PlateSighting>) -> Envelope {
+    debug_assert!(
+        !items.is_empty() && items.len() <= 32,
+        "plate_sighting_batch requires 1..=32 items, got {}",
+        items.len()
+    );
+    envelope(EnvelopeBody::PlateSightingBatch(
+        PlateSightingBatchPayload { items },
+    ))
+}
+
 fn build_entity_sighting_payload(
     sighting: EntitySightingProjection,
     use_f16: bool,
@@ -744,6 +764,37 @@ mod tests {
             }
             other => panic!("expected ClipReplicated, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn plate_sighting_batch_envelope_carries_the_items() {
+        let item = PlateSighting {
+            bbox: vec![1, 2, 3, 4],
+            camera_id: 1,
+            confidence: 0.5,
+            entity_local_id: "e1".into(),
+            frame_h: 720,
+            frame_w: 1280,
+            is_final: true,
+            plate_px_width: 90,
+            plate_text_sealed_b64: "RkFLRQ==".into(),
+            plate_token: "1".repeat(64),
+            plate_token_folded: "2".repeat(64),
+            recogniser_model: "test-model".into(),
+            revision: 3,
+            sighting_id: "s1".into(),
+            started_ts: "2026-01-01T00:00:00Z".into(),
+            token_key_version: 1,
+            ts: "2026-01-01T00:00:01Z".into(),
+        };
+        let env = build_plate_sighting_batch_envelope(vec![item.clone()]);
+        assert_eq!(env.meta.v, 1);
+        assert_eq!(env.meta.in_reply_to, None);
+        assert!(!env.meta.id.is_empty());
+        let EnvelopeBody::PlateSightingBatch(batch) = env.body else {
+            panic!("expected a plate_sighting_batch");
+        };
+        assert_eq!(batch.items, vec![item]);
     }
 
     /// SPEC-203 — a held clip goes up as `clip_held`, stills omitted when unset.

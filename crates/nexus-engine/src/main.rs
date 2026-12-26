@@ -59,6 +59,7 @@ mod oauth_sessions;
 #[cfg(feature = "ort")]
 mod ov_prewarm;
 mod plate_key;
+mod plate_uplink;
 mod proc_metrics;
 mod reconciler;
 mod remote_shell;
@@ -1723,6 +1724,15 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
         admin_runtime::resolve_persisted_remote_access_enabled(&store, &cfg.remote_access).await,
     ));
 
+    // SPEC-253 — sends the plate spool to the cloud. It runs whether or not
+    // the plate pipeline can: rows an earlier run left must still drain.
+    let plate_uplink = Arc::new(plate_uplink::PlateUplink::default());
+    tokio::spawn(
+        plate_uplink
+            .clone()
+            .run(store.clone(), cloud_outbox.clone()),
+    );
+
     let (cloud_tunnel_shutdown_tx, cloud_tunnel_handle) = cloud_tunnel::spawn_tunnel(
         store.clone(),
         registry.clone(),
@@ -1751,6 +1761,7 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
         },
         alpr_handle.clone(),
         plate_keys,
+        plate_uplink,
     );
 
     // Phase 9 (M_OTA) — boot-time finalize of any update that was

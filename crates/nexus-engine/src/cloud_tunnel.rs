@@ -149,6 +149,7 @@ pub fn spawn_tunnel(
     watermark: StorageWatermarkHandle,
     alpr: crate::alpr_worker::AlprHandle,
     plate_key: Arc<crate::plate_key::PlateKeyStore>,
+    plate_uplink: Arc<crate::plate_uplink::PlateUplink>,
 ) -> (oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
     ALPR_AVAILABLE.store(
         alpr.available().is_ok(),
@@ -233,6 +234,7 @@ pub fn spawn_tunnel(
             liveness,
             watermark,
             plate_key,
+            plate_uplink,
             rx,
         )
         .await;
@@ -641,6 +643,7 @@ async fn run(
     liveness: Arc<crate::cloud_liveness::TunnelLiveness>,
     watermark: StorageWatermarkHandle,
     plate_key: Arc<crate::plate_key::PlateKeyStore>,
+    plate_uplink: Arc<crate::plate_uplink::PlateUplink>,
     mut shutdown: oneshot::Receiver<()>,
 ) {
     let client = TunnelClient::new(
@@ -724,6 +727,7 @@ async fn run(
                     &remote_shell,
                     &liveness,
                     &plate_key,
+                    &plate_uplink,
                 );
                 let storage_events = pump_storage_events(&*conn, &watermark);
                 let eviction_events =
@@ -916,6 +920,7 @@ async fn pump_rpc_dispatch<H: TunnelHandle>(
     remote_shell: &Arc<crate::remote_shell::RemoteShellManager>,
     liveness: &crate::cloud_liveness::TunnelLiveness,
     plate_key: &crate::plate_key::PlateKeyStore,
+    plate_uplink: &crate::plate_uplink::PlateUplink,
 ) {
     let Some(mut rx) = inbound else {
         debug!(core_id = %core_id, "no inbound channel on this connection; pump idle");
@@ -1114,6 +1119,16 @@ async fn pump_rpc_dispatch<H: TunnelHandle>(
                 Ok(()) => info!(core_id = %core_id, version = p.key_version, "plate key installed"),
                 Err(e) => warn!(core_id = %core_id, error = %e, "plate key update refused"),
             },
+            EnvelopeBody::PlateSightingBatchAck(ack) => {
+                let matched = env
+                    .meta
+                    .in_reply_to
+                    .as_deref()
+                    .is_some_and(|id| plate_uplink.ack(id, ack.clone()));
+                if !matched {
+                    debug!(core_id = %core_id, "plate_sighting_batch_ack: no batch waits for it; dropped");
+                }
+            }
             other => {
                 if let EnvelopeBody::HeartbeatAck(ack) = other {
                     // The only proof the cloud is still on the other end of
@@ -4545,6 +4560,10 @@ mod heartbeat_ack_tests {
         crate::plate_key::PlateKeyStore::load(std::path::Path::new("/nonexistent-state-dir"))
     }
 
+    fn no_plate_uplink() -> crate::plate_uplink::PlateUplink {
+        crate::plate_uplink::PlateUplink::default()
+    }
+
     fn live_view_manager() -> Arc<LiveViewManager> {
         LiveViewManager::new(
             Arc::new(LatestFrameCache::new()),
@@ -5267,6 +5286,7 @@ mod heartbeat_ack_tests {
             &remote_shell,
             &liveness,
             &no_plate_key(),
+            &no_plate_uplink(),
         )
         .await;
 
@@ -5338,6 +5358,7 @@ mod heartbeat_ack_tests {
                 &remote_shell,
                 &TunnelLiveness::new(),
                 &no_plate_key(),
+                &no_plate_uplink(),
             )
             .await;
             assert_eq!(outbox.roster_acked(), acked, "{status} ack for {revision}");
@@ -5467,6 +5488,7 @@ mod heartbeat_ack_tests {
             &remote_shell,
             &TunnelLiveness::new(),
             &no_plate_key(),
+            &no_plate_uplink(),
         )
         .await;
         tunnel.sent.load(Ordering::SeqCst)
@@ -5803,6 +5825,7 @@ mod heartbeat_ack_tests {
             &remote_shell,
             &TunnelLiveness::new(),
             &plate_key,
+            &no_plate_uplink(),
         )
         .await;
 
@@ -5814,6 +5837,96 @@ mod heartbeat_ack_tests {
         for secret in secrets {
             assert!(!logs.contains(&secret), "{logs}");
         }
+    }
+
+    /// SPEC-253 — a `plate_sighting_batch_ack` reaches the uplink waiting for
+    /// it. One that names no envelope, or one nobody waits for, is dropped.
+    #[tokio::test]
+    async fn a_plate_batch_ack_reaches_the_uplink_by_in_reply_to() {
+        use crate::plate_uplink::tests::{item, FakeCloud};
+        use nexus_cloud_protocol::v1::PlateSightingBatchAckPayload;
+
+        let (store, _dir) = test_store().await;
+        store.plate_spool_upsert(&item("s1", 1)).await.unwrap();
+        let cloud = Arc::new(FakeCloud::default());
+        let outbox = Arc::new(TunnelOutbox::new());
+        outbox.set_handle(Some(cloud.clone()));
+        outbox.update_caps(Some(&["plate_sighting_batch".to_string()]));
+        let uplink = Arc::new(crate::plate_uplink::PlateUplink::default());
+        let task = tokio::spawn(uplink.clone().run(store.clone(), outbox.clone()));
+        let sent = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(batch) = cloud.sent().first() {
+                    return batch.id.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the uplink sent its batch");
+
+        let remote_shell = Arc::new(crate::remote_shell::RemoteShellManager::new(
+            Arc::new(crate::remote_shell::RemoteAccess::new(
+                nexus_config::RemoteAccessConfig::default(),
+                false,
+            )),
+            nexus_cloud_client::tunnel::TunnelClient::new(
+                "wss://cloud.invalid/v1/tunnel",
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
+            None,
+            Arc::clone(&outbox),
+        ));
+        let (tx, rx) = mpsc::channel(3);
+        for in_reply_to in [None, Some("no-such-envelope".to_string()), Some(sent)] {
+            tx.send(Envelope {
+                meta: EnvelopeMeta {
+                    id: uuid::Uuid::now_v7().to_string(),
+                    in_reply_to,
+                    seq: None,
+                    trace: None,
+                    ts: Utc::now().to_rfc3339(),
+                    v: 1,
+                },
+                body: EnvelopeBody::PlateSightingBatchAck(PlateSightingBatchAckPayload {
+                    refused: None,
+                    rejected: None,
+                    stored: vec!["s1".into()],
+                }),
+            })
+            .await
+            .unwrap();
+        }
+        drop(tx);
+        pump_rpc_dispatch(
+            &HalfOpenTunnel::default(),
+            Some(rx),
+            None,
+            "core-1",
+            &outbox,
+            &Arc::new(nexus_cloud_client::entitlements::EntitlementCache::new()),
+            &Arc::new(crate::cloud_alert_sink::PendingAckRegistry::new()),
+            &store,
+            &live_view_manager(),
+            &crate::webrtc_bridge::WebRtcBridge::disabled(),
+            &remote_shell,
+            &TunnelLiveness::new(),
+            &no_plate_key(),
+            &uplink,
+        )
+        .await;
+
+        // Well under the uplink's own ack timeout.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !store.plate_spool_oldest(1).await.unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the acked row left the spool");
+        task.abort();
     }
 }
 

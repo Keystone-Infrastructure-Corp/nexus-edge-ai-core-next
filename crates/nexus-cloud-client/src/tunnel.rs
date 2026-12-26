@@ -70,7 +70,8 @@ pub(crate) enum Tier {
     /// dropped (the edge outbox reconciles on disconnect), but ranked
     /// below control so an alert storm cannot delay heartbeats.
     Alert,
-    /// Best-effort telemetry: appearance sightings + live-view frames.
+    /// Best-effort telemetry: appearance sightings + live-view frames, and
+    /// plate batches, whose durable spool sends a dropped one again.
     /// Dropped on a full channel rather than blocking the writer.
     Bulk,
 }
@@ -83,6 +84,7 @@ pub(crate) fn tier_of(body: &EnvelopeBody) -> Tier {
     match body {
         EnvelopeBody::EntitySighting(_)
         | EnvelopeBody::EntitySightingBatch(_)
+        | EnvelopeBody::PlateSightingBatch(_)
         | EnvelopeBody::LbrFrame(_) => Tier::Bulk,
         EnvelopeBody::Alert(_) | EnvelopeBody::ClipReplicated(_) => Tier::Alert,
         _ => Tier::Control,
@@ -142,6 +144,9 @@ pub enum TunnelError {
     /// should retry.
     #[error("tunnel send queue full for {0:?}; writer not draining")]
     SendTimeout(Duration),
+    /// The best-effort queue is full, so the frame was dropped.
+    #[error("tunnel bulk queue full; envelope dropped")]
+    BulkQueueFull,
 }
 
 /// How long an uplink enqueue waits for queue capacity before giving up.
@@ -519,7 +524,7 @@ impl TunnelHandle for Connection {
                 Ok(()) => Ok(()),
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     warn!("tunnel bulk queue full; dropping best-effort envelope");
-                    Ok(())
+                    Err(TunnelError::BulkQueueFull)
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => Err(TunnelError::SendChannelClosed),
             },
@@ -756,6 +761,42 @@ mod tests {
             matches!(err, TunnelError::SendChannelClosed),
             "expected SendChannelClosed, got {err:?}",
         );
+    }
+
+    /// SPEC-253 — a plate batch waits behind control and alert frames, and
+    /// its durable sender hears of a drop at once, not from a missing ack.
+    #[tokio::test(start_paused = true)]
+    async fn a_plate_batch_rides_the_bulk_queue_and_a_full_queue_refuses_it() {
+        let batch = || Envelope {
+            meta: nexus_cloud_protocol::v1::EnvelopeMeta {
+                v: 1,
+                id: "00000000-0000-7000-8000-000000000001".into(),
+                ts: "2026-01-01T00:00:00Z".into(),
+                in_reply_to: None,
+                seq: None,
+                trace: None,
+            },
+            body: EnvelopeBody::PlateSightingBatch(
+                nexus_cloud_protocol::v1::PlateSightingBatchPayload { items: Vec::new() },
+            ),
+        };
+        assert_eq!(tier_of(&batch().body), Tier::Bulk);
+
+        let (ctl_tx, _ctl_rx) = mpsc::channel(1);
+        let (alert_tx, _alert_rx) = mpsc::channel(1);
+        let (out_tx, _out_rx) = mpsc::channel(1);
+        let (close_tx, _close_rx) = tokio::sync::oneshot::channel();
+        let conn = Connection {
+            ctl_tx,
+            alert_tx,
+            out_tx,
+            in_rx: None,
+            _close_tx: close_tx,
+            _join: tokio::spawn(async {}),
+        };
+        conn.send(batch()).await.expect("the queue has room");
+        let err = conn.send(batch()).await.expect_err("the queue is full");
+        assert!(matches!(err, TunnelError::BulkQueueFull), "{err:?}");
     }
 
     /// BUG-133 — without this the kernel retransmits into a black hole
