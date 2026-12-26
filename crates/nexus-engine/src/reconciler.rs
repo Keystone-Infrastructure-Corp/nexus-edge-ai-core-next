@@ -52,8 +52,8 @@ use nexus_config::{
 };
 use nexus_inference::InferenceRouter;
 use nexus_pipeline::{
-    spawn_camera, ClipRecorder, DecodeHealthRegistry, FrameStatsRegistry, LatestFrameCache,
-    StaticAnchorClearRegistry,
+    spawn_camera_with_alpr_feed, ClipRecorder, DecodeHealthRegistry, FrameStatsRegistry,
+    LatestFrameCache, StaticAnchorClearRegistry,
 };
 use nexus_rules::RuleEvaluator;
 use nexus_store::Store;
@@ -552,6 +552,9 @@ pub struct ReconcilerArgs {
     /// call so the reconciler picks up a freshly-spawned camera
     /// with the same emit fan-out as the boot-time ones.
     pub sighting_hook: Arc<dyn nexus_pipeline::SightingHook>,
+    /// SPEC-252 — the plate pipeline worker's feed, cloned into every
+    /// supervisor; each feeds it only while its camera's `alpr_mode` is not off.
+    pub alpr_feed: Arc<dyn nexus_pipeline::AlprFeed>,
     /// Tunables for the per-camera [`nexus_pipeline::SightingScheduler`].
     pub sighting_cfg: nexus_pipeline::supervisor::SightingSchedulerConfig,
     /// Phase 5.6 · R4 — shared persistence sink for the
@@ -1477,7 +1480,7 @@ pub(crate) fn spawn_supervisor(
     // Fresh per-camera tracker — see `ReconcilerArgs::tracker_cfg`
     // for why this CANNOT be shared across cameras.
     let tracker: Arc<dyn Tracker> = Arc::from(nexus_tracker::build_tracker(&args.tracker_cfg));
-    let handle = spawn_camera(
+    let handle = spawn_camera_with_alpr_feed(
         cam,
         detector,
         detector_low_res,
@@ -1504,6 +1507,7 @@ pub(crate) fn spawn_supervisor(
         effective_top_k,
         args.sink_router.clone(),
         args.alert_clip_schedule_gate.clone(),
+        args.alpr_feed.clone(),
     );
     RunningCameraEntry {
         task: Arc::new(handle.task),
@@ -2086,6 +2090,7 @@ mod tests {
             default_detector_width: 512,
             default_top_k: None,
             sighting_hook: Arc::new(nexus_pipeline::NoopSightingHook),
+            alpr_feed: Arc::new(nexus_pipeline::NoopAlprFeed),
             sighting_cfg: nexus_pipeline::supervisor::SightingSchedulerConfig::default(),
             sighting_persist: Arc::new(nexus_pipeline::NoopEntityLocalPersist),
             sighting_hydration_window_secs: 0,
@@ -5024,7 +5029,7 @@ mod tests {
         args: &ReconcilerArgs,
         detector: Arc<dyn nexus_inference::Detector>,
     ) -> nexus_pipeline::CameraHandle {
-        spawn_camera(
+        nexus_pipeline::spawn_camera(
             cam(None),
             detector,
             None,

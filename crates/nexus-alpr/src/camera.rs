@@ -148,6 +148,14 @@ impl AlprCamera {
         outcomes
     }
 
+    /// Ends every live track at `now`, as if each had left the frame then.
+    pub fn end_tracks(&mut self, now: Instant) -> Vec<TrackOutcome> {
+        let live: Vec<(TrackId, TrackState)> = self.live.drain().collect();
+        live.into_iter()
+            .map(|(id, state)| self.end(id, state, now))
+            .collect()
+    }
+
     pub fn readiness(&self) -> ReadinessCounts {
         self.ring.counts()
     }
@@ -610,6 +618,22 @@ mod tests {
             (counts.crops, counts.crops_sharp, counts.tracks_read),
             (15, 0, 0)
         );
+    }
+
+    #[test]
+    fn end_tracks_ends_every_live_track_once() {
+        let mut sim = Sim::new(1536, true, 300.0, plate());
+        for age in 0..20 {
+            sim.step(&[vehicle(1, age, VEHICLE), vehicle(2, age, OTHER_VEHICLE)]);
+        }
+        let now = sim.t0 + FRAME_DT * (sim.n + 100);
+        let mut ended: Vec<TrackId> = sim.cam.end_tracks(now).iter().map(|o| o.track_id).collect();
+        ended.sort_unstable();
+        assert_eq!(ended, [1, 2]);
+        // Both read the same text, so they count as one sighting.
+        assert_eq!(sim.cam.readiness().tracks, 1);
+        assert!(sim.cam.end_tracks(now).is_empty());
+        assert!(sim.step(&[]).is_empty());
     }
 
     #[test]

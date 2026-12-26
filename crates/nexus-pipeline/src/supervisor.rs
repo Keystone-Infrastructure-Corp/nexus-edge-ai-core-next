@@ -30,6 +30,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, info_span, warn, Instrument};
 
+use crate::alpr_feed::{AlprFeed, AlprFeedGate, NoopAlprFeed};
 use crate::cache::LatestFrameCache;
 use crate::crowd_hysteresis::CrowdHysteresis;
 use crate::entity_sighting::{
@@ -321,6 +322,69 @@ pub fn spawn_camera(
     // behaviour) for harnesses that don't wire the delivery cascade.
     alert_clip_gate: Arc<dyn AlertClipScheduleGate>,
 ) -> CameraHandle {
+    spawn_camera_with_alpr_feed(
+        cfg,
+        detector,
+        detector_low_res,
+        tracker,
+        annotator_cfg,
+        static_object_cfg,
+        unmoved_object_cfg,
+        clips_cfg,
+        state_dir,
+        evaluator,
+        store,
+        recorder,
+        bus,
+        cache,
+        stats,
+        static_clear,
+        supervisor_w,
+        supervisor_h,
+        tiling,
+        sighting_hook,
+        sighting_cfg,
+        sighting_seed,
+        sighting_persist,
+        effective_top_k,
+        sink_router,
+        alert_clip_gate,
+        Arc::new(NoopAlprFeed),
+    )
+}
+
+/// [`spawn_camera`] with the SPEC-252 plate pipeline's feed, which gets the
+/// camera's vehicle tracks while its `alpr_mode` is not off.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_camera_with_alpr_feed(
+    cfg: CameraConfig,
+    detector: Arc<dyn Detector>,
+    detector_low_res: Option<Arc<dyn Detector>>,
+    tracker: Arc<dyn Tracker>,
+    annotator_cfg: AnnotatorConfig,
+    static_object_cfg: StaticObjectConfig,
+    unmoved_object_cfg: UnmovedObjectConfig,
+    clips_cfg: ClipsConfig,
+    state_dir: PathBuf,
+    evaluator: Arc<RuleEvaluator>,
+    store: Arc<Store>,
+    recorder: Arc<dyn ClipRecorder>,
+    bus: Arc<dyn Bus>,
+    cache: Arc<LatestFrameCache>,
+    stats: Arc<FrameStatsRegistry>,
+    static_clear: Arc<StaticAnchorClearRegistry>,
+    supervisor_w: u32,
+    supervisor_h: u32,
+    tiling: EffectiveTiling,
+    sighting_hook: Arc<dyn SightingHook>,
+    sighting_cfg: SightingSchedulerConfig,
+    sighting_seed: Vec<EntityLocalSeed>,
+    sighting_persist: Arc<dyn EntityLocalPersist>,
+    effective_top_k: Option<usize>,
+    sink_router: Arc<dyn SinkRouter>,
+    alert_clip_gate: Arc<dyn AlertClipScheduleGate>,
+    alpr_feed: Arc<dyn AlprFeed>,
+) -> CameraHandle {
     let camera_id = cfg.id;
     let (stop, stop_rx) = watch::channel(false);
     // SPEC-088 — the revision of the zones this task freezes, and the
@@ -379,6 +443,7 @@ pub fn spawn_camera(
         effective_top_k,
         sink_router,
         alert_clip_gate,
+        alpr_feed,
         stop_rx,
         zone_generation,
         zone_revision,
@@ -513,6 +578,7 @@ async fn run_camera(
     effective_top_k: Option<usize>,
     sink_router: Arc<dyn SinkRouter>,
     alert_clip_gate: Arc<dyn AlertClipScheduleGate>,
+    alpr_feed: Arc<dyn AlprFeed>,
     mut stop: watch::Receiver<bool>,
     zone_generation: u64,
     zone_revision: String,
@@ -659,6 +725,7 @@ async fn run_camera(
         )
         .with_max_overlap_iou(sighting_cfg.max_overlap_iou)
         .with_first_emit_jitter();
+        let mut alpr_gate = AlprFeedGate::new(cfg.behavior.alpr_mode);
         // Alert snapshot output dir — created once per camera task so the
         // per-alert write path (below) never races a mkdir. Failure to
         // create it is non-fatal: snapshots are best-effort and the
@@ -1309,6 +1376,8 @@ async fn run_camera(
                     frame.captured_at,
                     sighting_hook.as_ref(),
                 );
+                // SPEC-252 — every track, not `dynamic_tracked`.
+                alpr_gate.feed(alpr_feed.as_ref(), cfg.id, &frame_arc, &tracked_arc);
 
                 let mut events = {
                     let _g = info_span!("frame.rules").entered();
@@ -1897,5 +1966,82 @@ mod tests {
                 "{len} bytes"
             );
         }
+    }
+
+    /// Records what reached the feed: the track ids of each submit.
+    #[derive(Default)]
+    struct RecordingFeed(std::sync::Mutex<Vec<Vec<u64>>>);
+
+    impl AlprFeed for RecordingFeed {
+        fn submit(
+            &self,
+            _camera_id: CameraId,
+            _frame: Arc<Frame>,
+            tracked: Arc<Vec<TrackedObject>>,
+        ) {
+            let ids = tracked.iter().map(|t| t.track_id).collect();
+            self.0.lock().unwrap().push(ids);
+        }
+    }
+
+    /// Feeds `frames` (each a list of tracks) through one camera's gate.
+    fn feed_alpr(mode: nexus_config::AlprMode, frames: Vec<Vec<TrackedObject>>) -> Vec<Vec<u64>> {
+        let feed = RecordingFeed::default();
+        let mut gate = AlprFeedGate::new(mode);
+        let frame = Arc::new(Frame {
+            camera_id: 1,
+            frame_id: 1,
+            captured_at: chrono::Utc::now(),
+            captured_mono: std::time::Instant::now(),
+            width: 16,
+            height: 9,
+            format: PixelFormat::Rgb24,
+            data: Arc::new(vec![0u8; 16 * 9 * 3]),
+            trace_id: String::new(),
+        });
+        for tracked in frames {
+            gate.feed(&feed, 1, &frame, &Arc::new(tracked));
+        }
+        feed.0.into_inner().unwrap()
+    }
+
+    fn parked_vehicle(id: u64) -> TrackedObject {
+        TrackedObject {
+            label: "vehicle.car".into(),
+            ..track(id, true)
+        }
+    }
+
+    #[test]
+    fn alpr_mode_off_feeds_nothing() {
+        let got = feed_alpr(
+            nexus_config::AlprMode::Off,
+            vec![vec![parked_vehicle(1)], vec![]],
+        );
+        assert!(got.is_empty(), "{got:?}");
+    }
+
+    #[test]
+    fn alpr_shadow_feeds_a_parked_vehicle_the_static_filter_hides() {
+        let tracked = vec![parked_vehicle(1), track(2, false)];
+        assert_eq!(dynamic_tracks(&tracked, true).count(), 1);
+        let got = feed_alpr(nexus_config::AlprMode::Shadow, vec![tracked]);
+        assert_eq!(got, vec![vec![1, 2]]);
+    }
+
+    #[test]
+    fn alpr_feed_gets_one_update_after_the_last_vehicle_leaves() {
+        let got = feed_alpr(
+            nexus_config::AlprMode::Shadow,
+            vec![
+                vec![track(9, false)],
+                vec![parked_vehicle(1)],
+                vec![parked_vehicle(1)],
+                vec![track(9, false)],
+                vec![track(9, false)],
+                vec![],
+            ],
+        );
+        assert_eq!(got, vec![vec![1], vec![1], vec![9]]);
     }
 }
