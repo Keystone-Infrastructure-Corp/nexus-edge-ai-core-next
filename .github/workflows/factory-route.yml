@@ -37,10 +37,13 @@ jobs:
         run: |
           gh label create needs:owner --repo "$REPO" >/dev/null 2>&1 || true
           gh issue edit "$ISSUE" --repo "$REPO" --add-label needs:owner
+          # nexus-home has no implement-loop of its own: its changes run from Cloud's (AGENTS.md).
+          from="$REPO"
+          if [ "${REPO#*/}" = nexus-home ]; then from="${REPO%%/*}/nexus-cloud-console"; fi
           if [ -z "$SPEC" ]; then
             body="factory:large: no \`spec:SPEC-NNN\` label, so there is nothing to build yet. Write and approve a spec first."
           else
-            body="factory:large builds run locally. From a checkout of \`$REPO\`, run:
+            body="factory:large builds run locally. From a checkout of \`$from\`, run:
 
           \`\`\`text
           /implement-loop $SPEC

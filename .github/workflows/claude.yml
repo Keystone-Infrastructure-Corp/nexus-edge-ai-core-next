@@ -13,10 +13,20 @@ on:
     types: [opened, labeled]
   pull_request:
     types: [labeled]
+  # SPEC-216: a fix-ci build's controller runs here, on the default branch: the dispatch job starts it.
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: The pull request a factory:fix-ci build fixed
+        required: true
+      run:
+        description: The Actions run of that build
+        required: true
 
 permissions: {}
 
 jobs:
+  # @claude mentions. Factory builds (issues and fix-ci) run in `build`, which holds no GitHub write.
   claude:
     # The action itself also rejects actors without write access and bots. Mentions are
     # also gated here on the commenter's association, so outsiders on a public repo never
@@ -37,18 +47,12 @@ jobs:
         github.event.pull_request.head.repo.full_name == github.repository) ||
       (github.event_name == 'issues' && github.event.action == 'opened' &&
         (contains(github.event.issue.body, '@claude') || contains(github.event.issue.title, '@claude')) &&
-        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association)) ||
-      (github.event_name == 'issues' && github.event.action == 'labeled' &&
-        (github.event.label.name == 'factory:small' || github.event.label.name == 'factory:medium')) ||
-      (github.event_name == 'pull_request' && github.event.label.name == 'factory:fix-ci' &&
-        github.event.pull_request.head.repo.full_name == github.repository)
+        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association))
     runs-on: ubuntu-latest
     # 180 min, since a mention that changes code runs implement-loop too. Label-triggered
     # builds: one group per issue or PR. @claude mentions: one group per run. A shared
     # group silently cancelled pending builds, so the cost guard is timeout-minutes only.
     timeout-minutes: 180
-    outputs:
-      started: ${{ steps.prompt.outputs.started }}
     concurrency:
       group: ${{ github.event.action == 'labeled' && format('claude-build-{0}', github.event.issue.number || github.event.pull_request.number) || format('claude-{0}', github.run_id) }}
       cancel-in-progress: false
@@ -58,11 +62,14 @@ jobs:
       issues: write
       id-token: write # the action's Claude GitHub App token exchange
       actions: read # read CI results and logs
-    env:
+    env: &tooling
       # Reviewed source for this candidate (factory/marketplaces.md). Runtime
       # qualification and controlled promotion are separate gates. Pin a full
       # accepted commit, never a moving branch or tag.
       NEXUS_HOME_SHA: a8d247a4562dee69f81edd970d71ef65cf65ce25
+      # Where the tooling source sits. In nexus-home the workspace is .../nexus-home/nexus-home,
+      # so ../nexus-home is the workspace itself and the pinned source takes another name.
+      NEXUS_TOOLING: ${{ github.event.repository.name == 'nexus-home' && '../nexus-home-pinned' || '../nexus-home' }}
     steps:
       # An issue_comment payload has no head repo, so the job `if:` cannot tell a fork PR
       # apart. Refuse it before any checkout or secret: the action would check out the
@@ -80,7 +87,25 @@ jobs:
             exit 1
           fi
 
-      - name: Write the build prompt
+      # The factory state App writes factory-state/* (ADR-101), so its key lives only in the protected
+      # factory-state environment, out of reach of this job, which runs candidate code. Stop before any
+      # token or checkout if it reaches this job anyway (SPEC-258 P3E-01): in every repository, its App id
+      # (not secret) as FACTORY_APP_ID; in nexus-home, whose builds use no factory App, any FACTORY_APP key.
+      - &guard
+        name: Keep the state App out of builds
+        env:
+          VISIBLE: ${{ secrets.FACTORY_APP_PRIVATE_KEY != '' }}
+          STATE_APP: ${{ secrets.FACTORY_APP_ID == '6335710' }}
+          HOME_BUILD: ${{ github.event.repository.name == 'nexus-home' }}
+        run: |
+          if [ "$STATE_APP" != false ] || { [ "$HOME_BUILD" != false ] && [ "$VISIBLE" != false ]; }; then
+            echo "::error::the state App's key reaches this job (state App id: $STATE_APP, Home: $HOME_BUILD, key: $VISIBLE); keep it only in the factory-state environment"
+            exit 1
+          fi
+          echo "the state App's key is out of this job"
+
+      - &prompt
+        name: Write the build prompt
         id: prompt
         if: github.event.action == 'labeled'
         env:
@@ -88,8 +113,19 @@ jobs:
           ISSUE: ${{ github.event.issue.number }}
           PR: ${{ github.event.pull_request.number }}
           BRANCH: ${{ github.event.pull_request.head.ref }}
+          HOME_BUILD: ${{ github.event.repository.name == 'nexus-home' }}
           GH_TOKEN: ${{ github.token }}
         run: |
+          loop=.agents/skills/implement-loop/SKILL.md
+          vault=""
+          if [ "$HOME_BUILD" = true ]; then
+            # nexus-home has no extension or vault of its own: both are in the Cloud checkout.
+            loop="../nexus-cloud-console/$loop"
+            vault=" That extension's paths (its config, the vault) are under ../nexus-cloud-console, a read-only checkout: start the loop's worktree in this repository, change only this repository, and put the vault record's updates (ticked criteria, status) in the pull request body for the owner to apply."
+          fi
+          # SPEC-194/216: this job holds no GitHub write; the controller makes each write from the handoff.
+          handoff="$RUNNER_TEMP/factory-handoff"
+          mkdir -p "$handoff"
           if [ "$GITHUB_EVENT_NAME" = issues ]; then
             # Read labels live: the event payload can predate labels added in the same call.
             spec=$(gh issue view "$ISSUE" --repo "$REPO" --json labels \
@@ -99,9 +135,9 @@ jobs:
               echo "::error::a factory build needs a spec:SPEC-NNN label (found '${spec}')"
               exit 1
             fi
-            text="Work order #$ISSUE in $REPO. Run implement-loop for $spec: read AGENTS.md, then .agents/skills/implement-loop/SKILL.md, and follow it on the vault record $spec. Work on a new branch. Nobody is watching this run, so never stop to ask: this prompt authorizes pushing that branch and opening the pull request. When the loop passes, push it and open a pull request, not a draft, so Codex and Copilot review it when it opens; its body starts with \"Closes #$ISSUE\" and carries the ledger. Then comment on #$ISSUE with the pull request link. If you stop short for any reason, comment on #$ISSUE with what is left and why instead. Ending without that comment fails the build."
+            text="Work order #$ISSUE in $REPO. Run implement-loop for $spec: read AGENTS.md, then $loop, and follow it on the vault record $spec.$vault Work on a new branch. Nobody is watching this run, so never stop to ask. This job holds no GitHub write: never push, open a pull request or comment. The controller job does each of those from what you hand back in the directory $handoff. When the loop passes, commit its work on that branch and write the pull request into that directory: the branch name in the file branch, its title in title and its body in body.md. The controller opens it ready for review, not as a draft, so Codex and Copilot review it when it opens; its body starts with \"Closes #$ISSUE\" and carries the ledger. Then write your closing comment on #$ISSUE in comment.md; the controller adds the pull request link. If you stop short for any reason, write only comment.md, with what is left and why. Ending without comment.md fails the build."
           else
-            text="Pull request #$PR in $REPO has failing checks. Fix them with implement-loop: read AGENTS.md, then .agents/skills/implement-loop/SKILL.md. The task is to make the failing checks pass; read them with \`gh pr checks $PR\` and \`gh run view <run-id> --log-failed\`. Base the loop's worktree on a fresh origin/$BRANCH and never rebase. When the loop passes, push its commits to $BRANCH as a fast-forward with \`git push origin HEAD:$BRANCH\`, never force, then comment on #$PR with the cause, the fix, what you ran and the ledger. If the push is rejected or you stop short, comment on #$PR with what is left and why."
+            text="Pull request #$PR in $REPO has failing checks. Fix them with implement-loop: read AGENTS.md, then $loop.$vault The task is to make the failing checks pass; read them with \`gh pr checks $PR\` and \`gh run view <run-id> --log-failed\`. Base the loop's worktree on a fresh origin/$BRANCH and never rebase. Nobody is watching this run, so never stop to ask. This job holds no GitHub write: never push or comment. The controller job does both from what you hand back in the directory $handoff. When the loop passes, commit its work on a local branch and write that branch's name in the file branch; the controller pushes it to $BRANCH as a fast-forward, and stops if $BRANCH moved meanwhile. Then write your closing comment on #$PR in comment.md: the cause, the fix, what you ran and the ledger. If you stop short for any reason, write only comment.md, with what is left and why. Ending without comment.md fails the build."
           fi
           # The outcome job counts only a comment carrying this run's completion marker, so a
           # progress comment, an @claude mention answered meanwhile, or another run's
@@ -114,28 +150,70 @@ jobs:
       # event's default ref: no step checks out a PR head. For a mention on a PR the action
       # checks out the PR branch itself (forks are refused above); fix-ci's loop bases its
       # worktree on origin/<branch>.
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - &workspace
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
 
-      - uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+      # The tooling commit: this job's reviewed pin, or in nexus-home its main as read at
+      # launch. Never the event's commit, which on a pull request is the candidate, so a
+      # Home candidate cannot change the executor or verifier that judges it.
+      - &pin
+        name: Pin the tooling source
+        id: pin
+        env:
+          REPO: ${{ github.repository }}
+          MAIN: ${{ github.event.repository.default_branch }}
+          HOME_BUILD: ${{ github.event.repository.name == 'nexus-home' }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha="$NEXUS_HOME_SHA"
+          if [ "$HOME_BUILD" = true ]; then
+            sha="$(gh api "repos/$REPO/commits/$MAIN" --jq .sha)"
+          fi
+          if ! printf '%s' "$sha" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::no full commit to pin the Nexus tooling to (got '$sha')"
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      # nexus-home reads itself with github.token: the factory App key is not in its builds.
+      # Elsewhere the factory App token only reads nexus-home: the build holds no factory App write.
+      - &app
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
         id: app
+        if: github.event.repository.name != 'nexus-home'
         with:
           app-id: ${{ secrets.FACTORY_APP_ID }}
           private-key: ${{ secrets.FACTORY_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: nexus-home
+          permission-contents: read
+
+      # nexus-home's specs live in the private Cloud vault. A Home build reads it with a token
+      # from the vault App, installed on Cloud only with contents read, never the factory App.
+      - &vault
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        id: vault
+        if: github.event.repository.name == 'nexus-home'
+        with:
+          app-id: ${{ secrets.FACTORY_VAULT_APP_ID }}
+          private-key: ${{ secrets.FACTORY_VAULT_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: nexus-cloud-console
+          permission-contents: read
 
       # checkout only writes inside the workspace; move it beside the repo so
-      # `../nexus-home` resolves as it does locally.
+      # `../nexus-home` resolves as it does locally (NEXUS_TOOLING; renamed in nexus-home).
       # Sparse: the plugin and its catalog, the shared skills, hooks and helpers, the
       # factory routing and dependency manifest, and ci/ for the canonical ci/REVIEW.md;
       # reference/ and .agents/memory/ stay private.
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - &home
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: ${{ github.repository_owner }}/nexus-home
-          ref: ${{ env.NEXUS_HOME_SHA }}
-          token: ${{ steps.app.outputs.token }}
+          ref: ${{ steps.pin.outputs.sha }}
+          token: ${{ steps.app.outputs.token || github.token }}
           path: .nexus-home
           persist-credentials: false
           sparse-checkout: |
@@ -145,20 +223,42 @@ jobs:
             bin
             ci
             factory
-      - run: mv .nexus-home ../nexus-home
+      # Sparse: the vault, Cloud's implement-loop extension, and the docs specs cite (plans and design sources).
+      - &cloud
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        if: github.event.repository.name == 'nexus-home'
+        with:
+          repository: ${{ github.repository_owner }}/nexus-cloud-console
+          token: ${{ steps.vault.outputs.token }}
+          path: .nexus-cloud-console
+          persist-credentials: false
+          sparse-checkout: |
+            .obsidian-vault
+            .agents
+            docs
+      - &move-home
+        run: mv .nexus-home "$NEXUS_TOOLING"
+      - &move-cloud
+        if: github.event.repository.name == 'nexus-home'
+        run: mv .nexus-cloud-console ../nexus-cloud-console
 
       # Fail before Claude starts when the source is not the pinned commit, lacks what the
       # loop reads, or carries private paths, or when this repo's implement-loop extension
       # needs a newer core. Plugin loading does not put bin/ on PATH, so the physical
       # source path is exported as NEXUS_HOME for the loop's helper resolution.
-      - name: Check the Nexus tooling source
+      - &check
+        name: Check the Nexus tooling source
+        env:
+          PIN: ${{ steps.pin.outputs.sha }}
+          HOME_BUILD: ${{ github.event.repository.name == 'nexus-home' }}
         run: |
-          tooling_root="$(cd ../nexus-home && pwd -P)"
+          tooling_root="$(cd "$NEXUS_TOOLING" && pwd -P)"
           got="$(git -C "$tooling_root" rev-parse HEAD)"
-          if [ "$got" != "$NEXUS_HOME_SHA" ]; then
-            echo "::error::nexus-home is at $got, not the pinned $NEXUS_HOME_SHA"
+          if [ "$got" != "$PIN" ]; then
+            echo "::error::nexus-home is at $got, not the pinned $PIN"
             exit 1
           fi
+          echo "Nexus tooling pinned to $got"
           missing=""
           for f in .claude-plugin/marketplace.json factory/routing.md factory/dependencies.json \
                    .agents/skills/implement-loop-core/SKILL.md bin/nx-il hooks; do
@@ -175,12 +275,16 @@ jobs:
               exit 1
             fi
           done
-          if [ -f .agents/implement-loop.config ]; then
-            "$tooling_root/bin/nx-il" check-core --config .agents/implement-loop.config
+          cfg=.agents/implement-loop.config
+          # nexus-home follows Cloud's extension, so Cloud's config states its core.
+          if [ "$HOME_BUILD" = true ]; then cfg="../nexus-cloud-console/$cfg"; fi
+          if [ -f "$cfg" ]; then
+            "$tooling_root/bin/nx-il" check-core --config "$cfg"
           fi
           echo "NEXUS_HOME=$tooling_root" >> "$GITHUB_ENV"
 
-      - uses: anthropics/claude-code-action@f3b070c88125d33dbae5653df5f143101d4ea9dc # v1
+      - &claude
+        uses: anthropics/claude-code-action@f3b070c88125d33dbae5653df5f143101d4ea9dc # v1
         id: claude
         env:
           # Headless Claude ends when its turn ends and kills background subagents with it;
@@ -188,18 +292,21 @@ jobs:
           CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1"
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # SPEC-194/216: a factory build uses the build job's read-only token and mints no Claude App token,
+          # so nothing it runs can write to GitHub. Mentions exchange for the App token.
+          github_token: ${{ github.job == 'build' && github.token || '' }}
           # Claude Code prefers an API key over the OAuth token when both are set,
           # so the key is passed only when the OAuth secret is empty.
           anthropic_api_key: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN == '' && secrets.ANTHROPIC_API_KEY || '' }}
-          plugin_marketplaces: ${{ github.workspace }}/../nexus-home
+          plugin_marketplaces: ${{ github.workspace }}/${{ env.NEXUS_TOOLING }}
           # The pinned commit's Claude catalog pins superpowers and ponytail to full commits.
           # Ponytail always runs at its default level (full); there is no off switch here.
           plugins: |
             nexus@nexus-home
             superpowers@nexus-home
             ponytail@nexus-home
-          # The action mints its own token; the job's `actions: read` does not reach it,
-          # and factory:fix-ci needs it to read failed-run logs.
+          # The action mints its own token for mentions; the job's `actions: read` does not reach it,
+          # and a mention asked to fix CI needs it to read failed-run logs.
           additional_permissions: |
             actions: read
             checks: read
@@ -209,17 +316,25 @@ jobs:
           # Intake labels issues as the factory App, and the action rejects bots not named
           # here. If the App's slug differs, change nexus-factory.
           allowed_bots: ${{ github.event.action == 'labeled' && 'nexus-factory' || '' }}
+          # The action denies shells and interpreters on PRs whose author lacks write access,
+          # and the factory's own PRs are authored by nexus-factory-writer[bot] (claude[bot] before
+          # SPEC-194), so a review-fix mention could not run tests. Lift that only for those PRs: the
+          # job `if:` already admits only owners, members and collaborators, and forks are refused above.
+          restrict_untrusted_prs: ${{ contains(fromJSON('["claude[bot]","nexus-factory-writer[bot]"]'), github.event.pull_request && github.event.pull_request.user.login || github.event.issue && github.event.issue.user.login) && 'false' || 'true' }}
           # Setting allowed_bots turns off the action's default auto permission mode. The
           # appended rule reaches @claude mentions, which have no prompt of their own.
           # Builds take the model and effort factory/routing.md gives their size: small
           # runs Sonnet at medium effort, medium and fix-ci run Opus at high effort.
-          # Mentions keep Claude Code's default.
+          # Mentions keep Claude Code's default. In nexus-home, .claude/skills link to the
+          # workspace's shared skills, which on a pull request are the candidate's, so Home
+          # loads user settings only: the pinned plugins.
           claude_args: >-
             ${{ github.event.action == 'labeled' && '--permission-mode auto' || '' }}
             ${{ github.event.label.name == 'factory:small' && '--model sonnet --effort medium' || github.event.action == 'labeled' && '--model opus --effort high' || '' }}
+            ${{ github.event.repository.name == 'nexus-home' && '--setting-sources user' || '' }}
             --append-system-prompt "Every code change goes through the implement-loop skill:
-            read AGENTS.md, then .agents/skills/implement-loop/SKILL.md. That loop is the one
-            controller: a unit or reviewer the loop dispatches starts no other loop, and no
+            read AGENTS.md, then ${{ github.event.repository.name == 'nexus-home' && '../nexus-cloud-console/' || '' }}.agents/skills/implement-loop/SKILL.md.
+            That loop is the one controller: a unit or reviewer the loop dispatches starts no other loop, and no
             other executor (subagent-driven or plan execution) runs the work. Before using a
             Nexus, Superpowers or Ponytail skill, read its whole SKILL.md and the resources it
             names from the installed source, and record the skill and the path you read it
@@ -228,7 +343,8 @@ jobs:
             checkout. The plugins and that checkout are pinned and installed: never install,
             upgrade or update a plugin, marketplace or skill during the task; a project-locked
             npm ci is fine. The Nexus helpers are in the bin directory of the NEXUS_HOME
-            checkout, not on PATH. Approvals already given by the prompt or the requester
+            checkout, not on PATH: run them from there, never a copy in the repository being
+            changed. Approvals already given by the prompt or the requester
             carry forward. Every review goes through the requesting-code-review skill;
             a review someone asked for posts its findings and changes nothing unless asked."
 
@@ -237,7 +353,8 @@ jobs:
       # in order, and how the run ended. No text is kept (no messages, tool inputs or
       # outputs): artifacts are not masked and no scrubber catches every secret. Private
       # repos only. Claude's own account of a stop is its required work-order comment.
-      - name: Summarize the transcript
+      - &summary
+        name: Summarize the transcript
         id: transcript
         if: always() && github.event.repository.private && steps.claude.outputs.execution_file != ''
         env:
@@ -252,7 +369,8 @@ jobs:
             exit 0
           fi
           echo "path=$out" >> "$GITHUB_OUTPUT"
-      - name: Keep the transcript
+      - &transcript
+        name: Keep the transcript
         if: always() && steps.transcript.outputs.path != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -260,14 +378,111 @@ jobs:
           path: ${{ steps.transcript.outputs.path }}
           retention-days: 14
 
+  # SPEC-194: a factory:small or factory:medium build, and (SPEC-216) a factory:fix-ci build of a same-repo
+  # pull request. It runs the claude job's steps with no GitHub write: read-only permissions, no OIDC token,
+  # and the action given this job's token. It hands back its commits as a bundle and its pull request (an
+  # issue build) or fixed branch (fix-ci) and closing comment as a handoff; the controller job writes them.
+  # SPEC-258 P3E-05: a fix-ci build starts only once dispatch started its controller; an issue build needs none.
+  build:
+    needs: dispatch
+    if: ((github.event_name == 'issues' && github.event.action == 'labeled' && (github.event.label.name == 'factory:small' || github.event.label.name == 'factory:medium')) || (github.event_name == 'pull_request' && github.event.label.name == 'factory:fix-ci' && github.event.pull_request.head.repo.full_name == github.repository && needs.dispatch.result == 'success')) && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    outputs:
+      started: ${{ steps.prompt.outputs.started }}
+    concurrency:
+      group: claude-build-${{ github.event.issue.number || github.event.pull_request.number }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      actions: read
+      checks: read # read a fix-ci pull request's failing checks
+      statuses: read
+    env: *tooling
+    steps:
+      - *guard
+      - *prompt
+      - *workspace
+      - *pin
+      - *app
+      - *vault
+      - *home
+      - *cloud
+      - *move-home
+      - *move-cloud
+      - *check
+      - *claude
+      - *summary
+      - *transcript
+
+      # SPEC-129: a factory build hands its commits to the controller job as a git bundle in
+      # a transient artifact: every branch's commits beyond the default branch. This job never
+      # holds the state-write key; the controller verifies the bundle before storing it.
+      - name: Hand back the commits as a bundle
+        id: bundle
+        if: always()
+        env:
+          MAIN: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          out="$RUNNER_TEMP/factory-build.bundle"
+          # The action removes its git credentials when it ends, so the fetch brings the job's
+          # token through the environment (never argv), as the controller's checkpoint does.
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)" \
+            git fetch -q origin "$MAIN"
+          if git bundle create -q "$out" --branches "^origin/$MAIN" 2>/dev/null; then
+            echo "path=$out" >> "$GITHUB_OUTPUT"
+          else
+            echo "no commits beyond $MAIN to hand back"
+          fi
+      - name: Keep the bundle for the controller
+        if: always() && steps.bundle.outputs.path != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: factory-bundle-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.bundle.outputs.path }}
+          retention-days: 1
+      - name: Keep the handoff for the controller
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: factory-handoff-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/factory-handoff
+          if-no-files-found: ignore
+          retention-days: 1
+
+  # SPEC-216: a fix-ci build runs on a pull request ref, which the factory-state environment refuses (it
+  # deploys from the default branch only). This job starts the build's controller in a workflow_dispatch run
+  # of this workflow on the default branch, naming this run; GITHUB_TOKEN may start one. It runs no candidate code.
+  dispatch:
+    if: github.event_name == 'pull_request' && github.event.label.name == 'factory:fix-ci' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Start the fix-ci controller on the default branch
+        env:
+          REPO: ${{ github.repository }}
+          MAIN: ${{ github.event.repository.default_branch }}
+          PR: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run claude.yml --repo "$REPO" --ref "$MAIN" -f pr="$PR" -f run="$GITHUB_RUN_ID"
+
   # A build can end "successfully" having pushed nothing and said nothing. This job fails
-  # it unless Claude left its closing comment (marked with this run) on the work order, and
+  # it unless its closing comment (marked with the build's run) is on the work order, and
   # says so on the work order: the run's actor is the factory App, so no human gets
   # GitHub's failed-run notice. It is a separate job so it still reports a build that
-  # failed, timed out or was cancelled; it skips events the build job ignored.
+  # failed, timed out or was cancelled; it skips events the build jobs ignored. The closing
+  # comment is the controller's, as the writer App. A fix-ci build is reported by its
+  # controller's run, or here when that run could not be started (its build never starts).
   outcome:
-    needs: claude
-    if: always() && github.event.action == 'labeled' && needs.claude.result != 'skipped'
+    needs: [build, dispatch, controller]
+    if: always() && (github.event_name == 'issues' && needs.build.result != 'skipped' || github.event_name == 'pull_request' && needs.dispatch.result != 'skipped' && needs.dispatch.result != 'success' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -277,9 +492,11 @@ jobs:
       - name: Check the build left its closing comment
         env:
           REPO: ${{ github.repository }}
-          N: ${{ github.event.issue.number || github.event.pull_request.number }}
-          STARTED: ${{ needs.claude.outputs.started }}
-          RESULT: ${{ needs.claude.result }}
+          N: ${{ github.event.issue.number || github.event.pull_request.number || inputs.pr }}
+          STARTED: ${{ needs.build.outputs.started || needs.controller.outputs.started }}
+          RESULT: ${{ github.event_name == 'pull_request' && needs.dispatch.result || github.event_name == 'issues' && needs.build.result != 'success' && needs.build.result || needs.controller.result }}
+          AUTHOR: nexus-factory-writer[bot]
+          RUN_ID: ${{ inputs.run || github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -288,17 +505,294 @@ jobs:
             echo "::error::$1"
             exit 1
           }
+          case $N in '' | *[!0-9]*) echo "::error::no work order to report on (got '$N')"; exit 1 ;; esac
+          case $RUN_ID in '' | *[!0-9]*) report "The factory build $RUN_URL names no run to check (got '$RUN_ID')." ;; esac
           if [ "$RESULT" != success ] || [ -z "$STARTED" ]; then
             report "The factory build $RUN_URL did not finish (result: $RESULT). Read the run."
           fi
-          # Count only comments Claude created during this run whose own line is its
+          # Count only comments AUTHOR created during this run whose own line is its
           # completion marker, followed by the report itself: Codex and Copilot also comment on a fix-ci PR, `since`
           # matches edits to older comments, and an @claude mention answered meanwhile also
           # posts as claude[bot].
           ids=$(gh api --paginate "repos/$REPO/issues/$N/comments?since=$STARTED&per_page=100" \
-            --jq ".[] | select(.user.login == \"claude[bot]\" and .created_at >= \"$STARTED\" and ((.body // \"\") | test(\"(^|\\\\n)factory-done:${GITHUB_RUN_ID}[ \\\\r]*\\\\n[\\\\s]*[^\\\\s]\"))) | .id") ||
+            --jq ".[] | select(.user.login == \"$AUTHOR\" and .created_at >= \"$STARTED\" and ((.body // \"\") | test(\"(^|\\\\n)factory-done:${RUN_ID}[ \\\\r]*\\\\n[\\\\s]*[^\\\\s]\"))) | .id") ||
             report "The factory build $RUN_URL could not be checked: reading the comments on #$N failed. Read the run."
           if [ -z "$ids" ]; then
             report "The factory build $RUN_URL ended without its closing comment on #$N (a pull request link, or what is left). If the repository is private and the run finished, the claude-transcript artifact lists the tools it called and how it ended."
           fi
           echo "closing comments: $(wc -l <<<"$ids" | tr -d ' ')"
+
+  # SPEC-129: the durable run controller, beside the build job (no `needs` between them).
+  # Only this job uses the protected factory-state environment (deployable from main only),
+  # whose key is the state App's (ADR-101), and it never runs candidate code. It claims the
+  # run's lease in nexus-home, renews it while the build job runs, then verifies the build's
+  # bundle against the default branch, checkpoints it, and releases the lease. Its code is
+  # nexus-home main as read at launch, like a Home build's judge: a candidate cannot change it.
+  # A fix-ci build runs on a pull request ref, which the environment refuses, so its controller runs here
+  # in the workflow_dispatch run the dispatch job starts on the default branch (SPEC-216): it checks that the
+  # named run is a fix-ci build of that pull request's own branch, holds that run's build, and pushes the fix
+  # to the branch as a fast-forward. Its run id is the pull request's and the build run's. It queues per issue as the build does, so time spent waiting behind an earlier build's
+  # controller is not counted against its own timeout. SPEC-194: it makes the build's writes
+  # (push, pull request, closing comment) through the journal as the writer App, whose key is
+  # only in this environment. The run id has no attempt, so a re-run reconciles the same journal.
+  controller:
+    if: (github.event_name == 'issues' && github.event.action == 'labeled' && (github.event.label.name == 'factory:small' || github.event.label.name == 'factory:medium')) || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 200
+    concurrency:
+      group: claude-controller-${{ github.event.issue.number || inputs.pr }}
+      cancel-in-progress: false
+    environment: factory-state
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      started: ${{ steps.fix.outputs.started }}
+    env:
+      BUILD_RUN: ${{ inputs.run || github.run_id }}
+      RUN: ${{ github.event.repository.name }}-${{ github.event.issue.number || inputs.pr }}-${{ inputs.run || github.run_id }}
+    steps:
+      # SPEC-216: the dispatched run is on the default branch (the environment admits nothing else), and the
+      # run it names is this workflow's pull_request run on the pull request's own, open, same-repo branch.
+      # That run took this workflow from the pull request, so one that changes it is refused: its build's
+      # permissions and pins are not this file's. The fix is leased to the head that run was started on.
+      - name: Check the fix-ci build
+        id: fix
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          REPO: ${{ github.repository }}
+          MAIN: ${{ github.event.repository.default_branch }}
+          PR: ${{ inputs.pr }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          stop() {
+            echo "::error::$1"
+            exit 1
+          }
+          [ "$GITHUB_REF" = "refs/heads/$MAIN" ] || stop "the fix-ci controller runs on $MAIN only, not $GITHUB_REF"
+          for n in "$PR" "$BUILD_RUN"; do
+            case $n in '' | 0* | *[!0-9]*) stop "pull request and run must be numbers (got '$PR', '$BUILD_RUN')" ;; esac
+          done
+          run=$(gh api "repos/$REPO/actions/runs/$BUILD_RUN" \
+            --jq '.path, .event, .head_repository.full_name, .head_branch, .run_started_at, .head_sha') || stop "cannot read run $BUILD_RUN"
+          # SPEC-258 P3E-06: the writer fast-forwards only a pull request the factory opened: its body carries the
+          # delivery's op marker, or its build's factory-done line, on a line of its own.
+          pr=$(gh pr view "$PR" --repo "$REPO" --json headRefName,isCrossRepository,state,body \
+            --jq '.headRefName, .isCrossRepository, .state,
+                  ((.body // "") | test("(^|\n)(<!-- nexus-op:op-[0-9a-f]{64} -->|factory-done:[0-9]+)[ \r]*(\n|$)"))') ||
+            stop "cannot read pull request #$PR"
+          mapfile -t r <<<"$run"
+          mapfile -t p <<<"$pr"
+          if [ "${r[0]}" != .github/workflows/claude.yml ] || [ "${r[1]}" != pull_request ] || [ "${r[2]}" != "$REPO" ] ||
+             [ "${p[1]}" != false ] || [ "${p[2]}" != OPEN ] || [ -z "${p[0]}" ] || [ "${r[3]}" != "${p[0]}" ]; then
+            stop "run $BUILD_RUN is not a fix-ci build of open pull request #$PR's own branch (run: ${r[*]}; pull request: ${p[*]})"
+          fi
+          [ "${p[3]}" = true ] || stop "pull request #$PR was not opened by the factory (no op marker or factory-done line): fix it by hand"
+          # The pull request's files now: a head that moved since the build fails the push's lease anyway.
+          files=$(gh api --paginate "repos/$REPO/pulls/$PR/files?per_page=100" --jq '.[].filename') ||
+            stop "cannot read the files of pull request #$PR"
+          # SPEC-258 P3E-07: GitHub lists at most 3000 files, so a list that long may be cut short.
+          [ "$(grep -c . <<<"$files")" -lt 3000 ] || stop "pull request #$PR lists 3000 files or more, so its file check would be incomplete: fix it by hand"
+          if grep -qx '.github/workflows/claude.yml' <<<"$files"; then
+            stop "pull request #$PR changes .github/workflows/claude.yml, so its build did not run this workflow: fix it by hand"
+          fi
+          { echo "branch=${p[0]}"; echo "expect=${r[5]}"; echo "started=${r[4]}"; } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        id: state
+        with:
+          app-id: ${{ secrets.FACTORY_APP_ID }}
+          private-key: ${{ secrets.FACTORY_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: nexus-home
+
+      # P3W-16: write state only as the state App, never the factory App.
+      - name: Check the state-write App
+        env:
+          SLUG: ${{ steps.state.outputs.app-slug }}
+        run: |
+          if [ "$SLUG" != nexus-factory-state ]; then
+            echo "::error::the factory-state key is App '$SLUG', not nexus-factory-state: no durable write"
+            exit 1
+          fi
+          echo "state writes as $SLUG"
+
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: ${{ github.repository_owner }}/nexus-home
+          token: ${{ steps.state.outputs.token }}
+          path: .nexus-home-controller
+          persist-credentials: false
+          sparse-checkout: factory
+      # The default branch, where the bundle's prerequisites live.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          path: .product
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The key goes to a private file for openssl, so the controller can mint a fresh
+      # token each hour of a three-hour build; nothing else in this job reads it.
+      - name: Write the state App key
+        env:
+          KEY: ${{ secrets.FACTORY_APP_PRIVATE_KEY }}
+        run: |
+          umask 077
+          printf '%s\n' "$KEY" > "$RUNNER_TEMP/state-app.pem"
+
+      - name: Claim the run
+        id: claim
+        working-directory: .nexus-home-controller/factory
+        env:
+          FACTORY_APP_ID: ${{ secrets.FACTORY_APP_ID }}
+          FACTORY_APP_INSTALLATION_ID: ${{ steps.state.outputs.installation-id }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          export FACTORY_APP_KEY_FILE="$RUNNER_TEMP/state-app.pem"
+          python3 -m runtime.controller claim --remote "https://github.com/$OWNER/nexus-home.git" \
+            --run-id "$RUN" --owner "actions.$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT" --lease "$RUNNER_TEMP/factory-lease.json"
+
+      - name: Hold the lease while the build runs
+        id: hold
+        working-directory: .nexus-home-controller/factory
+        env:
+          FACTORY_APP_ID: ${{ secrets.FACTORY_APP_ID }}
+          FACTORY_APP_INSTALLATION_ID: ${{ steps.state.outputs.installation-id }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          export FACTORY_APP_KEY_FILE="$RUNNER_TEMP/state-app.pem"
+          out=$(python3 -m runtime.controller hold --lease "$RUNNER_TEMP/factory-lease.json" --repo "$REPO" \
+            --actions-run "$BUILD_RUN" --job build)
+          echo "$out"
+          echo "conclusion=$(jq -r '.conclusion // "unknown"' <<<"$out")" >> "$GITHUB_OUTPUT"
+          # The attempt that ran the build: a controller-only re-run reads the earlier attempt's bundle.
+          attempt=$(jq -r '.attempt // empty' <<<"$out")
+          echo "attempt=${attempt:-$GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+
+      # No bundle (none made, or the download failed) checkpoints the build as blocked, never reviewing; on a
+      # re-run whose build is already checkpointed reviewing (its artifacts expired) it keeps that and stops.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        continue-on-error: true
+        with:
+          name: factory-bundle-${{ env.BUILD_RUN }}-${{ steps.hold.outputs.attempt }}
+          path: ${{ runner.temp }}/bundle
+          run-id: ${{ env.BUILD_RUN }}
+          github-token: ${{ github.token }}
+
+      - name: Checkpoint the build
+        working-directory: .nexus-home-controller/factory
+        env:
+          FACTORY_APP_ID: ${{ secrets.FACTORY_APP_ID }}
+          FACTORY_APP_INSTALLATION_ID: ${{ steps.state.outputs.installation-id }}
+          CONCLUSION: ${{ steps.hold.outputs.conclusion }}
+          REPO: ${{ github.repository }}
+          MAIN: ${{ github.event.repository.default_branch }}
+          HOME_BUILD: ${{ github.event.repository.name == 'nexus-home' }}
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT: factory-bundle-${{ env.BUILD_RUN }}-${{ steps.hold.outputs.attempt }}
+        run: |
+          export FACTORY_APP_KEY_FILE="$RUNNER_TEMP/state-app.pem"
+          product="$GITHUB_WORKSPACE/.product"
+          # The build may have rebased onto commits newer than this checkout: fetch them, so the
+          # bundle's prerequisites are here. The read-only token goes in through the environment.
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)" \
+            git -C "$product" fetch -q origin "$MAIN"
+          verifier=$(git -C .. rev-parse HEAD)
+          # The tooling the build ran: this workflow's pin, or in nexus-home main as read at launch.
+          # shortcut: in nexus-home a merge between the build's and this job's reads of main misattributes it; pass the build's pin step output if that matters.
+          executor="$verifier"
+          if [ "$HOME_BUILD" != true ]; then
+            executor=$(sed -n 's/^      NEXUS_HOME_SHA: //p' "$product/.github/workflows/claude.yml")
+          fi
+          policy=$(sha256sum "$product/.github/workflows/claude.yml" | cut -d' ' -f1)
+          bundle=()
+          if [ -f "$RUNNER_TEMP/bundle/factory-build.bundle" ]; then
+            bundle=(--bundle "$RUNNER_TEMP/bundle/factory-build.bundle")
+          fi
+          python3 -m runtime.controller publish-build --lease "$RUNNER_TEMP/factory-lease.json" \
+            --repository "$(tr '[:upper:]' '[:lower:]' <<<"$REPO")" --git-dir "$product" \
+            --conclusion "$CONCLUSION" --home-commit "$executor" --verifier-commit "$verifier" --policy-identity claude.yml \
+            --policy-sha256 "$policy" --artifact "$ARTIFACT" "${bundle[@]}"
+
+      # SPEC-194: the build's writes, only for a build that succeeded and was checkpointed above.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: steps.hold.outputs.conclusion == 'success'
+        continue-on-error: true
+        with:
+          name: factory-handoff-${{ env.BUILD_RUN }}-${{ steps.hold.outputs.attempt }}
+          path: ${{ runner.temp }}/handoff
+          run-id: ${{ env.BUILD_RUN }}
+          github-token: ${{ github.token }}
+      # Minted after the hold, so its hour covers the writes; scoped to this repository.
+      - uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        id: writer
+        if: steps.hold.outputs.conclusion == 'success'
+        with:
+          app-id: ${{ secrets.FACTORY_WRITER_APP_ID }}
+          private-key: ${{ secrets.FACTORY_WRITER_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+      - name: Check the writer App
+        if: steps.hold.outputs.conclusion == 'success'
+        env:
+          SLUG: ${{ steps.writer.outputs.app-slug }}
+        run: |
+          if [ "$SLUG" != nexus-factory-writer ]; then
+            echo "::error::the writer key is App '$SLUG', not nexus-factory-writer: no build write"
+            exit 1
+          fi
+          echo "build writes as $SLUG"
+      - name: Deliver the build
+        if: steps.hold.outputs.conclusion == 'success'
+        working-directory: .nexus-home-controller/factory
+        env:
+          FACTORY_APP_ID: ${{ secrets.FACTORY_APP_ID }}
+          FACTORY_APP_INSTALLATION_ID: ${{ steps.state.outputs.installation-id }}
+          GH_TOKEN: ${{ steps.writer.outputs.token }}
+          REPO: ${{ github.repository }}
+          MAIN: ${{ github.event.repository.default_branch }}
+          ISSUE: ${{ github.event.issue.number || inputs.pr }}
+          ATTEMPT: ${{ steps.hold.outputs.attempt }}
+          HEAD_BRANCH: ${{ steps.fix.outputs.branch }}
+          EXPECT: ${{ steps.fix.outputs.expect }}
+        run: |
+          export FACTORY_APP_KEY_FILE="$RUNNER_TEMP/state-app.pem"
+          # SPEC-216: a fix-ci build's fix goes to its pull request's branch, as a fast-forward.
+          head=()
+          if [ -n "$HEAD_BRANCH" ]; then head=(--head "$HEAD_BRANCH" --expect "$EXPECT"); fi
+          if ! out=$(python3 -m runtime.controller deliver --lease "$RUNNER_TEMP/factory-lease.json" \
+            --repository "$(tr '[:upper:]' '[:lower:]' <<<"$REPO")" --git-dir "$GITHUB_WORKSPACE/.product" \
+            --handoff "$RUNNER_TEMP/handoff" --issue "$ISSUE" --base "$MAIN" --attempt "$ATTEMPT" "${head[@]}"); then
+            # The build stays checkpointed; a refused push is often a workflow file, which this App may not write,
+            # or (fix-ci) a pull request branch that moved since the build read it.
+            echo "::error::delivery stopped: $(jq -c '.details // .' <<<"$out" 2>/dev/null || echo "$out")"
+            exit 1
+          fi
+          echo "$out"
+
+      - name: Release the run
+        if: always() && steps.claim.outcome == 'success'
+        working-directory: .nexus-home-controller/factory
+        env:
+          FACTORY_APP_ID: ${{ secrets.FACTORY_APP_ID }}
+          FACTORY_APP_INSTALLATION_ID: ${{ steps.state.outputs.installation-id }}
+        run: |
+          export FACTORY_APP_KEY_FILE="$RUNNER_TEMP/state-app.pem"
+          python3 -m runtime.controller release --lease "$RUNNER_TEMP/factory-lease.json"
+
+      # A failed build leaves this job failed too, so "Re-run failed jobs" re-runs it with an issue build:
+      # it claims the same run again, holds the new attempt, and delivers it. A fix-ci build's controller is
+      # in another run: "Re-run all jobs" on the pull request run dispatches a new one (factory/recovery.md).
+      - name: Fail with a failed build
+        if: steps.hold.outputs.conclusion != 'success'
+        env:
+          CONCLUSION: ${{ steps.hold.outputs.conclusion }}
+        run: |
+          echo "::error::the build ended $CONCLUSION: checkpointed blocked, nothing delivered"
+          exit 1
