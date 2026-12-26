@@ -5902,11 +5902,14 @@ dependencies = [
  "chrono",
  "clap",
  "image",
+ "nexus-alpr",
  "nexus-config",
  "nexus-inference",
+ "nexus-tracker",
  "nexus-types",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 
