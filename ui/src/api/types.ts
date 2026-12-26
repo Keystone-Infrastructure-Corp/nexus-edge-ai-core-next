@@ -186,6 +186,9 @@ export interface CameraConfig {
   detector_downscale_to_height?: number;
   detector_downscale_crowded_threshold?: number;
   detector_downscale_sustained_secs?: number;
+  // Plate-reading mode, set from the cloud console. Read-only here: the
+  // engine omits it when off, and the editor never sends it in a save.
+  alpr_mode?: "off" | "shadow" | "live";
   zones?: ZoneConfig[];
   /// ONVIF device-control endpoint + credentials. Required for the
   /// PTZ / imaging / device-control surface; auto-populated when the
