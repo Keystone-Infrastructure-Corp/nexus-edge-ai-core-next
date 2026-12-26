@@ -338,9 +338,8 @@ impl EngineRpcHandler {
     /// SPEC-252 — `POST /admin/cameras/{id}/alpr-mode` `{"mode": m}` (one
     /// camera, `camera` is `Some`) and `POST /admin/alpr/modes`
     /// `{"modes": [{"edge_camera_id": id, "mode": m}]}` (`camera` is `None`).
-    /// `live` is a bad request and refuses the whole request. Otherwise each
-    /// item stands alone: an unknown camera is listed and skipped (the
-    /// one-camera path answers 404), a mode other than off while the plate
+    /// Each item stands alone: an unknown camera is listed and skipped (the
+    /// one-camera path answers 404), shadow or live while the plate
     /// pipeline cannot run is refused, an unchanged mode writes nothing, and
     /// the rest are stored. Replies `{"changed": [ids], "unknown": [ids]}`, or
     /// a 409 naming why and the refused, changed and unknown ids when any
@@ -384,7 +383,7 @@ impl EngineRpcHandler {
                 .map(|one| vec![(id, one.mode)])
                 .map_err(|_| {
                     EngineRpcError::BadRequest(
-                        "body must be {\"mode\": \"off\" | \"shadow\"}".to_string(),
+                        "body must be {\"mode\": \"off\" | \"shadow\" | \"live\"}".to_string(),
                     )
                 })?,
             None => serde_json::from_slice::<Bulk>(body)
@@ -401,14 +400,6 @@ impl EngineRpcHandler {
                     )
                 })?,
         };
-        if items
-            .iter()
-            .any(|(_, mode)| *mode == nexus_config::AlprMode::Live)
-        {
-            return Err(EngineRpcError::BadRequest(
-                "mode live is not supported".to_string(),
-            ));
-        }
         let unavailable = self.alpr.available().err();
         // SPEC-088 — read and written under the camera save lock, so no other
         // camera save lands between the read and the write and is set back.
@@ -2707,8 +2698,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn live_is_refused() {
-        let (handler, mut changes, _dir) = alpr_handler(running_alpr(), &[1]).await;
+    async fn live_is_stored_like_shadow() {
+        let (handler, mut changes, _dir) = alpr_handler(running_alpr(), &[1, 2]).await;
+        post_alpr(
+            &handler,
+            "/admin/cameras/1/alpr-mode",
+            json!({"mode":"live"}),
+        )
+        .await
+        .unwrap();
+        post_alpr(
+            &handler,
+            "/admin/alpr/modes",
+            json!({"modes":[{"edge_camera_id":2,"mode":"live"}]}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stored_mode(&handler, 1).await, AlprMode::Live);
+        assert_eq!(stored_mode(&handler, 2).await, AlprMode::Live);
+        assert!(published(&mut changes).await, "no config.changed");
+    }
+
+    #[tokio::test]
+    async fn on_hailo_live_is_a_conflict_and_stores_nothing() {
+        let (handler, mut changes, _dir) = alpr_handler(hailo_alpr(), &[1]).await;
         for (path, body) in [
             ("/admin/cameras/1/alpr-mode", json!({"mode":"live"})),
             (
@@ -2717,7 +2730,7 @@ mod tests {
             ),
         ] {
             let refusal = post_alpr(&handler, path, body).await.unwrap_err();
-            assert_eq!(refusal.status, 400, "{refusal:?}");
+            assert_refusal(&refusal, 409, Some("hailo"));
         }
         assert_eq!(stored_mode(&handler, 1).await, AlprMode::Off);
         assert!(!published(&mut changes).await);

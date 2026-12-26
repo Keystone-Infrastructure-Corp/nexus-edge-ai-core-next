@@ -1377,7 +1377,8 @@ pub(crate) fn heartbeat_caps(
 }
 
 /// [`heartbeat_caps`] and `alpr`, which says the plate pipeline runs: both
-/// plate models loaded and not a Hailo profile (SPEC-252).
+/// plate models loaded and not a Hailo profile (SPEC-252), and with it
+/// `alpr_live`, which says the core can spool live sightings (SPEC-253).
 fn heartbeat_caps_with_alpr(
     hd_transport: Option<nexus_types::HdTransport>,
     talkdown_hw_volume: bool,
@@ -1385,7 +1386,9 @@ fn heartbeat_caps_with_alpr(
     alpr: bool,
 ) -> Vec<String> {
     let mut caps = heartbeat_caps(hd_transport, talkdown_hw_volume, talkdown_tts);
-    caps.extend(alpr.then(|| "alpr".to_string()));
+    if alpr {
+        caps.extend(["alpr".to_string(), "alpr_live".to_string()]);
+    }
     caps
 }
 
@@ -2993,6 +2996,17 @@ mod health_tests {
     fn alpr_is_advertised_only_when_the_plate_pipeline_runs() {
         assert!(heartbeat_caps_with_alpr(None, false, false, true).contains(&"alpr".to_string()));
         assert!(!heartbeat_caps_with_alpr(None, false, false, false).contains(&"alpr".to_string()));
+    }
+
+    /// SPEC-253 — `alpr_live` exactly when `alpr`: the cloud allows live
+    /// only on a core that reports it.
+    #[test]
+    fn alpr_live_is_advertised_exactly_when_alpr_is() {
+        for alpr in [true, false] {
+            let caps = heartbeat_caps_with_alpr(None, false, false, alpr);
+            let has = |tag: &str| caps.contains(&tag.to_string());
+            assert_eq!((has("alpr"), has("alpr_live")), (alpr, alpr));
+        }
     }
 
     /// `talkdown_tts` only when startup found the helper and a voice.
