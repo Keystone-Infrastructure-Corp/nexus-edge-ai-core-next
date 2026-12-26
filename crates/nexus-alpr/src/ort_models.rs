@@ -144,6 +144,16 @@ pub fn decode_read(out: &[f32], shape: &[usize], ocr: &PlateOcr) -> Result<RawRe
             "recogniser output shape {shape:?}, expected {expected:?}"
         )));
     }
+    // Probabilities, with room for float rounding; NaN fails the range too.
+    let probability = |p: &f32| (-1e-4..=1.0 + 1e-4).contains(p);
+    if let Some(i) = out
+        .chunks_exact(alphabet.len())
+        .position(|slot| !slot.iter().all(probability))
+    {
+        return Err(AlprError::Inference(format!(
+            "recogniser output slot {i} is not a probability"
+        )));
+    }
     let chars = out
         .chunks_exact(alphabet.len())
         .filter_map(|slot| {
@@ -526,6 +536,32 @@ mod tests {
         ];
         let read = decode_read(&out, &[1, 3, 4], &ocr()).expect("decode");
         assert_eq!(read.chars, vec![('7', 0.8), ('B', 0.6)]);
+    }
+
+    #[test]
+    fn a_recogniser_value_that_is_not_a_probability_is_an_error_naming_its_slot() {
+        let nan = f32::NAN;
+        for (bad, slot) in [
+            ([nan, nan, nan, nan], 1),
+            ([2.5, -1.0, 0.3, 0.1], 1),
+            ([0.1, 0.2, -0.3, 0.1], 1),
+        ] {
+            let mut out = vec![0.1, 0.05, 0.8, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.1, 0.0, 0.9];
+            out[4..8].copy_from_slice(&bad);
+            let err = decode_read(&out, &[1, 3, 4], &ocr()).expect_err("not a probability");
+            assert!(matches!(err, AlprError::Inference(_)), "{err}");
+            let shown = err.to_string();
+            assert!(shown.contains(&format!("slot {slot}")), "{shown}");
+            assert!(!shown.contains("2.5") && !shown.contains("NaN"), "{shown}");
+        }
+        // Float rounding just past 0 and 1 is accepted.
+        let out = [
+            1.000_001, 0.0, 0.0, 0.0, //
+            -0.000_001, 1.0, 0.0, 0.0, //
+            0.0, 0.0, 0.0, 1.0,
+        ];
+        let read = decode_read(&out, &[1, 3, 4], &ocr()).expect("decode");
+        assert_eq!(read.chars.len(), 2);
     }
 
     #[test]

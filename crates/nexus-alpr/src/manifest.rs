@@ -93,6 +93,9 @@ fn model_file(
     }
     let input: Input = serde_json::from_value(entry["input"].clone())
         .map_err(|e| AlprError::Manifest(format!("{file}: input block: {e}")))?;
+    if input.width == 0 || input.height == 0 {
+        return Err(AlprError::Manifest(format!("{file}: input size is zero")));
+    }
     Ok(ModelFile {
         file: file.to_owned(),
         path,
@@ -204,6 +207,19 @@ mod tests {
         );
         let err = plate_models(dir.path()).expect_err("no plate_ocr block");
         assert!(err.to_string().contains("plate_ocr"), "{err}");
+    }
+
+    #[test]
+    fn a_zero_input_size_is_an_error_naming_the_file() {
+        for (width, height) in [(0, 32), (96, 0)] {
+            let mut loc = entry("plate_detect", "loc.onnx");
+            loc["input"]["width"] = json!(width);
+            loc["input"]["height"] = json!(height);
+            let dir = pack(vec![loc, ocr_entry("ocr.onnx")], &["loc.onnx", "ocr.onnx"]);
+            let err = plate_models(dir.path()).expect_err("zero input size");
+            assert!(matches!(err, AlprError::Manifest(_)), "{err}");
+            assert!(err.to_string().contains("loc.onnx"), "{err}");
+        }
     }
 
     #[test]

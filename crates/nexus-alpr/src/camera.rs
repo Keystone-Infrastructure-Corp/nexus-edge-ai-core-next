@@ -18,6 +18,8 @@ use crate::{
 
 /// IoU at which a new track's first box takes over an ended track.
 const MERGE_IOU: f32 = 0.5;
+/// IoU with the box at the last gate check at which a vehicle has not moved.
+const PARKED_IOU: f32 = 0.9;
 
 /// What one track gave when it ended. The engine drops it; the replay tool
 /// reads it. Its `Debug` does not print the text.
@@ -48,7 +50,14 @@ struct TrackState {
     /// First camera frame the wait allows an attempt on.
     next_frame: u64,
     last_attempt: Option<Instant>,
+    /// Frames of the current wait after a failed width or sharpness gate.
+    gate_wait: u64,
+    /// First camera frame the gate wait allows a localiser run on.
+    gate_next: u64,
+    /// The box and time of the last gate check.
+    gate_check: Option<(BBox, Instant)>,
     entry: RingEntry,
+    /// The last detected box.
     last_box: BBox,
 }
 
@@ -85,8 +94,8 @@ impl AlprCamera {
     }
 
     /// Works one frame: ends the vehicle tracks no longer in `tracked`, and
-    /// tries a read on each stable vehicle track that has budget left and is
-    /// not waiting. `now` is the frame's monotonic time. Frames narrower than
+    /// tries a read on each stable vehicle track that has a detection on this
+    /// frame, has budget left and is not waiting. `now` is the frame's monotonic time. Frames narrower than
     /// the rung are skipped whole.
     pub fn on_frame(
         &mut self,
@@ -94,13 +103,13 @@ impl AlprCamera {
         tracked: &[TrackedObject],
         now: Instant,
     ) -> Vec<TrackOutcome> {
+        // The text of an ended track goes with its state, narrow frames or not.
+        self.ended
+            .retain(|e| now.saturating_duration_since(e.at) < MERGE_WINDOW);
         if !frame_is_wide_enough(frame.width) {
             return Vec::new();
         }
         self.frame_no += 1;
-        // The text of an ended track goes with its state.
-        self.ended
-            .retain(|e| now.saturating_duration_since(e.at) < MERGE_WINDOW);
 
         let vehicles: Vec<&TrackedObject> = tracked
             .iter()
@@ -120,11 +129,23 @@ impl AlprCamera {
             })
             .collect();
 
+        // Live tracks the tracker emits from its prediction alone this frame.
+        let coasting: Vec<TrackId> = vehicles
+            .iter()
+            .filter(|t| t.detection_bbox.is_none() && self.live.contains_key(&t.track_id))
+            .map(|t| t.track_id)
+            .collect();
         let rgb = frame_to_rgb_borrowed_or_owned(frame).ok();
         for t in vehicles {
-            let bbox = t.detection_bbox.unwrap_or(t.bbox);
+            // Work, a new track and a last box come only from a detection; an
+            // id taken over while coasting stays ignored until detected again.
+            let Some(bbox) = t.detection_bbox else {
+                continue;
+            };
             if !self.live.contains_key(&t.track_id) {
-                let state = self.take_over(bbox).unwrap_or_else(|| self.fresh(bbox));
+                let state = self
+                    .take_over(bbox, &coasting)
+                    .unwrap_or_else(|| self.fresh(bbox));
                 self.live.insert(t.track_id, state);
             }
             let (frame_no, localiser, recogniser) =
@@ -170,14 +191,26 @@ impl AlprCamera {
             wait_frames: 0,
             next_frame: 0,
             last_attempt: None,
+            gate_wait: 0,
+            gate_next: 0,
+            gate_check: None,
             entry: RingEntry::default(),
             last_box,
         }
     }
 
-    /// The state of the ended track whose last box `first_box` overlaps most,
-    /// at [`MERGE_IOU`] or more.
-    fn take_over(&mut self, first_box: BBox) -> Option<TrackState> {
+    /// The state of the track whose last box `first_box` overlaps most, at
+    /// [`MERGE_IOU`] or more: a live track in `coasting` first, else an ended
+    /// track. A coasting track taken over leaves the live set without ending.
+    fn take_over(&mut self, first_box: BBox, coasting: &[TrackId]) -> Option<TrackState> {
+        let live = coasting
+            .iter()
+            .filter_map(|id| Some((*id, first_box.iou(&self.live.get(id)?.last_box))))
+            .filter(|(_, iou)| *iou >= MERGE_IOU)
+            .max_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((id, _)) = live {
+            return self.live.remove(&id);
+        }
         let (i, _) = self
             .ended
             .iter()
@@ -251,6 +284,12 @@ impl Job<'_> {
         if self.frame_no < state.next_frame && !backoff_over {
             return Ok(());
         }
+        let gate_over = state
+            .gate_check
+            .is_some_and(|(_, t)| self.now.saturating_duration_since(t) >= BACKOFF_MAX);
+        if self.frame_no < state.gate_next && !gate_over {
+            return Ok(());
+        }
         let (fw, fh) = (self.frame.width, self.frame.height);
         let (vehicle, vw, vh) = crop(self.rgb, fw, fh, &self.bbox)?;
         let plates = localiser.locate(&vehicle, vw, vh)?;
@@ -264,10 +303,13 @@ impl Job<'_> {
         let plate_px = rung_px(best.bbox.width(), fw);
         state.entry.widest_plate_px = state.entry.widest_plate_px.max(plate_px.round() as u32);
         if plate_px < MIN_PLATE_PX as f32 {
+            self.gate_checked(state, false);
             return Ok(());
         }
         let (plate, pw, ph) = crop(&vehicle, vw, vh, &best.bbox)?;
-        if sharpness(&plate, pw, ph) < MIN_SHARPNESS {
+        let sharp = sharpness(&plate, pw, ph) >= MIN_SHARPNESS;
+        self.gate_checked(state, sharp);
+        if !sharp {
             return Ok(());
         }
         state.entry.crops_sharp += 1;
@@ -289,6 +331,22 @@ impl Job<'_> {
             }
         }
         read.map(|_| ())
+    }
+
+    /// Records a gate check: a failure on a box that has not moved since the
+    /// last check doubles the wait before the next localiser run; a moved box
+    /// or a pass resets it to one frame. It spends no attempt.
+    fn gate_checked(&self, state: &mut TrackState, passed: bool) {
+        let parked = state
+            .gate_check
+            .is_some_and(|(b, _)| b.iou(&self.bbox) >= PARKED_IOU);
+        state.gate_wait = if !passed && parked {
+            state.gate_wait.saturating_mul(2)
+        } else {
+            1
+        };
+        state.gate_next = self.frame_no.saturating_add(state.gate_wait);
+        state.gate_check = Some((self.bbox, self.now));
     }
 }
 
@@ -597,10 +655,8 @@ mod tests {
         assert_eq!(wide.calls(), 0);
         assert!(outcome.text.is_none());
         let counts = wide.cam.readiness();
-        assert_eq!(
-            (counts.tracks, counts.crops, counts.crops_sharp),
-            (1, 15, 0)
-        );
+        // Parked: checked 0, 1, 3 and 7 frames into its 15 stable frames.
+        assert_eq!((counts.tracks, counts.crops, counts.crops_sharp), (1, 4, 0));
         assert_eq!(counts.median_plate_px, Some(100));
 
         let mut rung = Sim::new(1536, true, 200.0, plate());
@@ -616,7 +672,7 @@ mod tests {
         let counts = sim.cam.readiness();
         assert_eq!(
             (counts.crops, counts.crops_sharp, counts.tracks_read),
-            (15, 0, 0)
+            (4, 0, 0)
         );
     }
 
@@ -647,5 +703,133 @@ mod tests {
         assert_eq!(sim.localiser.calls.load(Ordering::SeqCst), 0);
         sim.step(&[vehicle(1, 5, VEHICLE), person]);
         assert_eq!(sim.calls(), 1);
+    }
+
+    /// A track the tracker still emits from its prediction alone.
+    fn coasting(track_id: TrackId, age_frames: u32, bbox: BBox) -> TrackedObject {
+        TrackedObject {
+            detection_bbox: None,
+            ..vehicle(track_id, age_frames, bbox)
+        }
+    }
+
+    impl Sim {
+        fn localiser_calls(&self) -> u32 {
+            self.localiser.calls.load(Ordering::SeqCst)
+        }
+
+        /// The frames on which `tracked(age)` cost a localiser call, over
+        /// `frames` frames from age 5.
+        fn localised_on(
+            &mut self,
+            frames: u32,
+            tracked: impl Fn(u32) -> TrackedObject,
+        ) -> Vec<u32> {
+            let mut at = Vec::new();
+            for age in 5..5 + frames {
+                let before = self.localiser_calls();
+                self.step(&[tracked(age)]);
+                if self.localiser_calls() > before {
+                    at.push(self.n);
+                }
+            }
+            at
+        }
+    }
+
+    fn gaps(at: &[u32]) -> Vec<u32> {
+        at.windows(2).map(|w| w[1] - w[0]).collect()
+    }
+
+    #[test]
+    fn a_coasting_track_costs_no_model_call() {
+        let mut sim = Sim::new(1536, true, 300.0, plate());
+        for age in 0..5 {
+            sim.step(&[vehicle(1, age, VEHICLE)]);
+        }
+        for age in 5..100 {
+            sim.step(&[coasting(1, age, VEHICLE)]);
+        }
+        assert_eq!((sim.localiser_calls(), sim.calls()), (0, 0));
+    }
+
+    #[test]
+    fn a_new_id_born_while_the_old_one_coasts_takes_over_its_state() {
+        let mut sim = Sim::new(1536, true, 300.0, vec![read("7ABC123", 0.3)]);
+        // Five id changes; each old id coasts on the same box for ten frames
+        // after its successor is born.
+        let mut outcomes = 0;
+        for id in 1..=6 {
+            for age in 0..1000 {
+                let mut tracked = vec![vehicle(id, age, VEHICLE)];
+                if id > 1 && age < 10 {
+                    tracked.push(coasting(id - 1, 1000 + age, VEHICLE));
+                }
+                outcomes += sim.step(&tracked).len();
+            }
+        }
+        outcomes += sim.step(&[]).len();
+        assert_eq!(
+            (outcomes, sim.calls(), sim.cam.readiness().tracks),
+            (1, MAX_ATTEMPTS, 1)
+        );
+    }
+
+    /// 1, 2, 4 ... 256 frames, then 30 s (300 frames at 10 fps).
+    fn parked_gaps(n: usize) -> Vec<u32> {
+        let mut want = vec![1, 2, 4, 8, 16, 32, 64, 128, 256];
+        want.resize(n, 300);
+        want
+    }
+
+    #[test]
+    fn a_parked_vehicle_with_a_narrow_plate_is_localised_less_and_less_often() {
+        let mut sim = Sim::new(1536, true, 100.0, plate());
+        let at = sim.localised_on(6000, |age| vehicle(1, age, VEHICLE));
+        // Checks at 0, 1, 3 ... 511 frames, then every 300 to 5911.
+        assert_eq!(at.len(), 28);
+        assert_eq!(gaps(&at), parked_gaps(27));
+        assert_eq!(sim.calls(), 0);
+    }
+
+    #[test]
+    fn a_parked_vehicle_with_a_blurred_plate_is_localised_less_and_less_often() {
+        let mut sim = Sim::new(1536, false, 300.0, plate());
+        let at = sim.localised_on(6000, |age| vehicle(1, age, VEHICLE));
+        assert_eq!(at.len(), 28);
+        assert_eq!(gaps(&at), parked_gaps(27));
+    }
+
+    #[test]
+    fn a_moving_vehicle_with_a_narrow_plate_is_localised_every_frame() {
+        let moved = BBox {
+            x1: 200.0,
+            x2: 800.0,
+            ..VEHICLE
+        };
+        let mut sim = Sim::new(1536, true, 100.0, plate());
+        let at = sim.localised_on(200, |age| {
+            vehicle(1, age, if age % 2 == 0 { VEHICLE } else { moved })
+        });
+        assert_eq!(at.len(), 200);
+    }
+
+    #[test]
+    fn a_parked_vehicle_whose_plate_turns_sharp_is_read() {
+        let mut sim = Sim::new(1536, false, 300.0, plate());
+        sim.localised_on(1000, |age| vehicle(1, age, VEHICLE));
+        sim.frame = frame(1536, true);
+        let outcome = sim.track(1, VEHICLE, 400);
+        assert!(outcome.read);
+    }
+
+    #[test]
+    fn ended_text_expires_while_frames_are_narrow() {
+        let mut sim = Sim::new(1536, true, 300.0, plate());
+        sim.track(1, VEHICLE, 20);
+        assert_eq!(sim.cam.ended.len(), 1);
+        sim.frame = frame(1024, true);
+        sim.idle(700);
+        assert!(sim.cam.ended.is_empty());
     }
 }
