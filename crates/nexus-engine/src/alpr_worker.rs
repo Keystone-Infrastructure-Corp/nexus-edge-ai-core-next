@@ -255,23 +255,23 @@ async fn run(
                 if q.generation != lock(&shared).generation(q.camera_id) {
                     continue;
                 }
-                let camera = cameras
-                    .entry(q.camera_id)
-                    .and_modify(|c| {
-                        if c.generation != q.generation {
-                            c.alpr = AlprCamera::new(localiser.clone(), recogniser.clone());
-                            c.generation = q.generation;
-                        }
-                    })
-                    .or_insert_with(|| Camera {
-                        alpr: AlprCamera::new(localiser.clone(), recogniser.clone()),
-                        generation: q.generation,
-                        last_frame: tokio::time::Instant::now(),
-                        last_mono: q.frame.captured_mono,
-                        open: HashMap::new(),
-                        closed: HashSet::new(),
-                        entities: HashMap::new(),
-                    });
+                // State of an earlier generation goes, its open sightings final.
+                if let Some(mut stale) = cameras.remove(&q.camera_id) {
+                    if stale.generation == q.generation {
+                        cameras.insert(q.camera_id, stale);
+                    } else if let Some(spool) = &spool {
+                        close_open(spool, q.camera_id, &mut stale).await;
+                    }
+                }
+                let camera = cameras.entry(q.camera_id).or_insert_with(|| Camera {
+                    alpr: AlprCamera::new(localiser.clone(), recogniser.clone()),
+                    generation: q.generation,
+                    last_frame: tokio::time::Instant::now(),
+                    last_mono: q.frame.captured_mono,
+                    open: HashMap::new(),
+                    closed: HashSet::new(),
+                    entities: HashMap::new(),
+                });
                 camera.last_frame = tokio::time::Instant::now();
                 camera.last_mono = q.frame.captured_mono;
                 let ended = tokio::task::block_in_place(|| {
@@ -301,10 +301,15 @@ async fn run(
             }
         }
         if let Some(spool) = &spool {
-            // A camera that left live (off included) has its open sightings
-            // made final before its state may be dropped below.
+            // A camera that left live (off included, even if it is live again
+            // by now) has its open sightings made final before its state may
+            // be dropped below.
             for (id, camera) in &mut cameras {
-                if !lock(&shared).live.contains(id) {
+                let left = {
+                    let shared = lock(&shared);
+                    !shared.live.contains(id) || camera.generation != shared.generation(*id)
+                };
+                if left {
                     close_open(spool, *id, camera).await;
                 }
             }
@@ -1113,5 +1118,25 @@ pub(crate) mod tests {
         feed.submit(1, frame(), Arc::new(Vec::new()));
         counted_pass(&handle).await;
         assert_eq!(rows_of(&store).await, done);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_camera_set_off_and_live_again_at_once_finalises_its_open_sighting() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path()).await;
+        let (feed, handle) = live_worker(store.clone(), keys(dir.path(), true), MARKER);
+        handle.set_live(1, true);
+        pass(&*feed, false);
+        until_rows(&store, "an interim row", |r| r.len() == 1).await;
+        // What the mode calls do, before the worker sees a frame.
+        handle.set_live(1, false);
+        handle.forget(1);
+        handle.set_live(1, true);
+        feed.submit(1, frame(), vehicle(0));
+        let done = until_rows(&store, "the row made final", |r| {
+            r.first().is_some_and(|r| r.is_final)
+        })
+        .await;
+        assert_eq!((done.len(), done[0].revision), (1, 2));
     }
 }
