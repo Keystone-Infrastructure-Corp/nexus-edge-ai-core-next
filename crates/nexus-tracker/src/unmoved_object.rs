@@ -87,6 +87,24 @@ impl UnmovedObjectFilter {
         let ttl = Duration::from_secs(u64::from(self.cfg.memory_ttl_secs));
         let after_ms = f64::from(self.cfg.after_secs) * 1000.0;
 
+        // A marked track no longer emitted has ended: remember its first box,
+        // once, on the first frame it is missing. Done before any newborn is
+        // classified, so a replacement born on this same frame inherits.
+        let frames = self.frames;
+        let ended: Vec<_> = self
+            .tracks
+            .iter()
+            .filter(|(id, s)| {
+                s.marked
+                    && s.last_frame + 1 == frames
+                    && !objects.iter().any(|o| o.track_id == **id)
+            })
+            .map(|(_, s)| (s.label.clone(), s.first_box, s.last_mono))
+            .collect();
+        for (label, first, at) in ended {
+            self.remember(label, first, at);
+        }
+
         for o in objects.iter_mut() {
             // A younger track under a known id is a new object: end the old one.
             if self
@@ -184,23 +202,10 @@ impl UnmovedObjectFilter {
             }
         }
 
-        // A marked track no longer emitted has ended: remember its first box,
-        // once, on the first frame it is missing. Its state is kept for the
-        // stale margin so a recycled id is still recognised by its age.
-        let frames = self.frames;
-        let mut ended = Vec::new();
-        self.tracks.retain(|_, s| {
-            if s.last_frame == frames {
-                return true;
-            }
-            if s.marked && s.last_frame + 1 == frames {
-                ended.push((s.label.clone(), s.first_box, s.last_mono));
-            }
-            frames - s.last_frame <= DEFAULT_STALE_TRACK_FRAMES
-        });
-        for (label, first, at) in ended {
-            self.remember(label, first, at);
-        }
+        // An ended track's state is kept for the stale margin so a recycled
+        // id is still recognised by its age.
+        self.tracks
+            .retain(|_, s| frames - s.last_frame <= DEFAULT_STALE_TRACK_FRAMES);
         verdicts
     }
 
@@ -480,6 +485,15 @@ mod tests {
                 newly_marked: 1
             }
         );
+    }
+
+    #[test]
+    fn a_replacement_born_on_the_frame_its_fixture_ends_is_marked_at_birth() {
+        let mut f = filter();
+        assert!(is_never_moved(&fixture(&mut f, 1, 0, 130).unwrap()));
+        // No empty frame between: the old id is gone and a new one is on its box.
+        let o = one(&mut f, 131, seen(2, "vehicle.car", jittered_full(1), 0));
+        assert!(is_never_moved(&o), "the replacement got a fresh allowance");
     }
 
     #[test]
