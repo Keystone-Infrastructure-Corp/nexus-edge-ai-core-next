@@ -18,6 +18,7 @@ members = [
     "crates/nexus-cloud-protocol",
     "crates/nexus-cloud-client",
     "crates/nexus-reid",
+    "crates/nexus-alpr",
     "crates/nexus-hailo-backend",
     "crates/nexus-tts",
     "xtask",
@@ -287,6 +288,7 @@ nexus-rules = { path = "crates/nexus-rules" }
 nexus-tracker = { path = "crates/nexus-tracker" }
 nexus-inference = { path = "crates/nexus-inference" }
 nexus-reid = { path = "crates/nexus-reid" }
+nexus-alpr = { path = "crates/nexus-alpr" }
 nexus-storage = { path = "crates/nexus-storage" }
 nexus-storage-cloud = { path = "crates/nexus-storage-cloud" }
 nexus-sinks = { path = "crates/nexus-sinks" }

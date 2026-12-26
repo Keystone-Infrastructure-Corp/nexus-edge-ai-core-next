@@ -1618,3 +1618,98 @@ fn model_size_small_round_trips_and_unknown_sizes_are_refused() {
         "only n and s ship"
     );
 }
+
+/// SPEC-252: a camera saved before the ALPR mode existed reads as off, and
+/// an off camera is written without the key, so its stored shape is unchanged.
+#[test]
+fn alpr_mode_absent_reads_off_and_off_is_not_written() {
+    let old = r#"{"id":1,"name":"c1","url":"rtsp://example/cam"}"#;
+    let cam: CameraConfig = serde_json::from_str(old).unwrap();
+    assert_eq!(cam.behavior.alpr_mode, AlprMode::Off);
+    let v = serde_json::to_value(&cam).unwrap();
+    assert!(!v.as_object().unwrap().contains_key("alpr_mode"), "{v}");
+
+    let shadow: CameraConfig = serde_json::from_str(
+        r#"{"id":1,"name":"c1","url":"rtsp://example/cam","alpr_mode":"shadow"}"#,
+    )
+    .unwrap();
+    assert_eq!(shadow.behavior.alpr_mode, AlprMode::Shadow);
+    let v = serde_json::to_value(&shadow).unwrap();
+    assert_eq!(v["alpr_mode"], serde_json::json!("shadow"), "{v}");
+}
+
+/// SPEC-252: while the ALPR mode is not off the camera analyses at the
+/// 1536-wide rung, with long-distance mode off, in effect, or stored on but
+/// inactive (ensemble, or a detector already 1536 wide).
+#[test]
+fn alpr_shadow_analyses_at_1536_whatever_long_distance_says() {
+    for long_distance_mode in [false, true] {
+        let b = CameraBehavior {
+            alpr_mode: AlprMode::Shadow,
+            long_distance_mode,
+            ..CameraBehavior::default()
+        };
+        for (width, kind) in [(512, "yolo"), (512, "ensemble"), (1536, "yolo")] {
+            assert_eq!(
+                b.effective_tiling(width, kind).supervisor_width,
+                Some(1536),
+                "long_distance_mode={long_distance_mode} width={width} kind={kind}"
+            );
+        }
+    }
+    let narrower = CameraBehavior {
+        alpr_mode: AlprMode::Shadow,
+        supervisor_width: Some(1024),
+        ..CameraBehavior::default()
+    };
+    assert_eq!(
+        narrower.effective_tiling(512, "yolo").supervisor_width,
+        Some(1536)
+    );
+}
+
+/// SPEC-252: the 1536 rung is a floor for the crowd downscale while the ALPR
+/// mode is not off; with the mode off the stored width is read as it is.
+#[test]
+fn alpr_keeps_the_crowd_downscale_at_or_above_the_1536_rung() {
+    let width = |alpr_mode, stored| {
+        CameraBehavior {
+            alpr_mode,
+            supervisor_downscale_to_width: stored,
+            ..CameraBehavior::default()
+        }
+        .effective_supervisor_downscale_to_width()
+    };
+    for stored in [None, Some(640), Some(1536), Some(1920)] {
+        assert_eq!(width(AlprMode::Off, stored), stored, "off {stored:?}");
+    }
+    for mode in [AlprMode::Shadow, AlprMode::Live] {
+        assert_eq!(width(mode, None), None, "{mode:?}");
+        assert_eq!(width(mode, Some(640)), Some(1536), "{mode:?}");
+        assert_eq!(width(mode, Some(1536)), Some(1536), "{mode:?}");
+        assert_eq!(width(mode, Some(1920)), Some(1920), "{mode:?}");
+    }
+}
+
+/// SPEC-252: while the ALPR mode is not off the camera analyses its main
+/// stream; the stored substream is kept and used again once the mode is off.
+#[test]
+fn alpr_shadow_analyses_the_main_stream_and_keeps_the_stored_substream() {
+    let mut cam: CameraConfig = serde_json::from_str(
+        r#"{"id":1,"name":"c1","url":"rtsp://example/cam","analysis_url":"rtsp://example/sub"}"#,
+    )
+    .unwrap();
+    let sub = Url::parse("rtsp://example/sub").unwrap();
+    assert_eq!(cam.effective_analysis_url(), Some(&sub));
+
+    cam.behavior.alpr_mode = AlprMode::Shadow;
+    assert_eq!(cam.effective_analysis_url(), None);
+    assert_eq!(cam.ingest.analysis_url.as_ref(), Some(&sub));
+    let v = serde_json::to_value(&cam).unwrap();
+    assert_eq!(v["analysis_url"], serde_json::json!("rtsp://example/sub"));
+
+    cam.behavior.alpr_mode = AlprMode::Live;
+    assert_eq!(cam.effective_analysis_url(), None);
+    cam.behavior.alpr_mode = AlprMode::Off;
+    assert_eq!(cam.effective_analysis_url(), Some(&sub));
+}

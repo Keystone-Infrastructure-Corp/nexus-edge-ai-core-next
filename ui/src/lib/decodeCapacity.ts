@@ -164,3 +164,10 @@ export function analysisStreamLabel(
   const dims = a.width > 0 && a.height > 0 ? ` ${a.width}×${a.height}` : "";
   return `${which}${dims}`;
 }
+
+/** Plate-reading mode the cloud set for a camera; the engine omits it when off. */
+export function alprModeLabel(mode: "off" | "shadow" | "live" | undefined): string {
+  if (mode === "shadow") return "Shadow (measuring only)";
+  if (mode === "live") return "Live";
+  return "Off";
+}

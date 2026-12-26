@@ -2454,6 +2454,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-alpr"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "nexus-inference",
+ "nexus-reid",
+ "nexus-types",
+ "ort",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "nexus-bus"
 version = "0.1.0"
 dependencies = [
@@ -2554,6 +2569,7 @@ dependencies = [
  "jsonwebtoken",
  "libc",
  "md-5",
+ "nexus-alpr",
  "nexus-bus",
  "nexus-cloud-client",
  "nexus-cloud-protocol",
@@ -2599,6 +2615,7 @@ dependencies = [
  "tower 0.5.3",
  "tower-http",
  "tracing",
+ "tracing-subscriber",
  "url",
  "uuid",
  "wiremock",
@@ -5887,11 +5904,14 @@ dependencies = [
  "chrono",
  "clap",
  "image",
+ "nexus-alpr",
  "nexus-config",
  "nexus-inference",
+ "nexus-tracker",
  "nexus-types",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

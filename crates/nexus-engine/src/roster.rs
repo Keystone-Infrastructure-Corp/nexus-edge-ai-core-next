@@ -35,14 +35,18 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use futures::StreamExt;
 use nexus_bus::{topic, Bus, BusExt};
+use nexus_cloud_client::outbox::caps;
 use nexus_cloud_client::TunnelOutbox;
 use nexus_cloud_protocol::v1::{
-    CameraRosterEntry, CameraRosterPayload, Envelope, EnvelopeBody, EnvelopeMeta,
+    CameraAlprStatus, CameraRosterEntry, CameraRosterPayload, Envelope, EnvelopeBody, EnvelopeMeta,
 };
+use nexus_config::AlprMode;
 use nexus_pipeline::stats::roster_online;
 use nexus_pipeline::FrameStatsRegistry;
 use nexus_store::Store;
 use nexus_types::CameraId;
+
+use crate::alpr_worker::AlprHandle;
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 use url::Url;
@@ -50,6 +54,9 @@ use uuid::Uuid;
 
 /// Cadence of the retry, liveness and reconnect checks.
 const RETRY_TICK: Duration = Duration::from_secs(10);
+/// Cadence of the roster re-sent for its ALPR readiness counts while a camera's
+/// mode is not off (SPEC-252).
+const ALPR_REFRESH: Duration = Duration::from_secs(300);
 
 /// Derive the wire-protocol `kind` enum value from a camera URL
 /// scheme. Defaults to `"rtsp"` for unknown schemes — real cameras
@@ -73,17 +80,39 @@ fn seed_revision() -> u64 {
     u64::try_from(Utc::now().timestamp_millis()).unwrap_or(1)
 }
 
+/// A camera's roster `alpr` (SPEC-252): its stored mode and, while it is not
+/// off, the plate pipeline's readiness counts. Counts only, never a read.
+fn alpr_status(id: CameraId, mode: AlprMode, alpr: &AlprHandle) -> CameraAlprStatus {
+    let counts = (!mode.is_off()).then(|| alpr.readiness(id)).flatten();
+    CameraAlprStatus {
+        mode: match mode {
+            AlprMode::Off => "off",
+            AlprMode::Shadow => "shadow",
+            AlprMode::Live => "live",
+        }
+        .to_string(),
+        min_plate_px: counts.as_ref().map(|c| u64::from(c.min_plate_px)),
+        tracks: counts.as_ref().map(|c| u64::from(c.tracks)),
+        tracks_read: counts.as_ref().map(|c| u64::from(c.tracks_read)),
+        crops: counts.as_ref().map(|c| u64::from(c.crops)),
+        crops_sharp: counts.as_ref().map(|c| u64::from(c.crops_sharp)),
+        median_plate_px: counts.and_then(|c| c.median_plate_px).map(u64::from),
+    }
+}
+
 /// Build a `camera_roster` envelope from the current store snapshot.
 ///
 /// `default_model_kind` is `inference.model.kind` — the detector a
 /// camera runs when it has no `model_override`. `online` is one
 /// [`Liveness::read`], so the roster and the view the publisher records
-/// as sent cannot disagree.
+/// as sent cannot disagree. `alpr` is `Some` once the cloud accepts the
+/// entry's `alpr` (SPEC-252).
 async fn build_envelope(
     store: &Store,
     revision: u64,
     default_model_kind: &str,
     online: &Liveness,
+    alpr: Option<&AlprHandle>,
 ) -> anyhow::Result<Envelope> {
     let cams = store.list_cameras().await?;
     let now = Utc::now();
@@ -118,13 +147,12 @@ async fn build_envelope(
             );
             CameraRosterEntry {
                 edge_camera_id,
+                alpr: alpr.map(|h| alpr_status(c.id, c.behavior.alpr_mode, h)),
                 name: c.name,
                 kind: wire_kind_from_url(&c.ingest.url).to_string(),
                 enabled: c.ingest.enabled,
                 tags: None,
                 resolution: None,
-                // Omitted on the wire: the engine makes no ALPR statement yet.
-                alpr: None,
                 codec,
                 model_kind,
                 // Edge-observed liveness in the last frame-source pass —
@@ -201,20 +229,22 @@ async fn note_cameras(store: &Store, first_seen: &mut HashMap<CameraId, Instant>
     }
 }
 
-/// Try one publish. Returns the revision it sent and the liveness it
-/// reported on success, `None` otherwise.
+/// Try one publish. Returns the revision it sent, the liveness it reported
+/// and whether it carried `alpr` on success, `None` otherwise.
 async fn try_publish(
     store: &Store,
     outbox: &TunnelOutbox,
     revision_counter: &AtomicU64,
     default_model_kind: &str,
     online: Liveness,
-) -> Option<(u64, Liveness)> {
+    alpr: &AlprHandle,
+) -> Option<(u64, Liveness, bool)> {
     if !outbox.is_connected() {
         return None;
     }
     let revision = revision_counter.fetch_add(1, Ordering::Relaxed) + 1;
-    let env = match build_envelope(store, revision, default_model_kind, &online).await {
+    let alpr = outbox.supports(caps::CAMERA_ROSTER_ALPR).then_some(alpr);
+    let env = match build_envelope(store, revision, default_model_kind, &online, alpr).await {
         Ok(e) => e,
         Err(e) => {
             warn!(error = %e, "roster publisher: snapshot build failed");
@@ -232,7 +262,7 @@ async fn try_publish(
                 roster_revision = revision,
                 "camera_roster published",
             );
-            Some((revision, online))
+            Some((revision, online, alpr.is_some()))
         }
         Err(e) => {
             // Disconnected mid-flight or writer closed — caller leaves
@@ -258,6 +288,7 @@ pub fn spawn(
     outbox: Arc<TunnelOutbox>,
     default_model_kind: String,
     frame_stats: Arc<FrameStatsRegistry>,
+    alpr: AlprHandle,
 ) -> JoinHandle<()> {
     tokio::spawn(run(
         store,
@@ -265,21 +296,26 @@ pub fn spawn(
         outbox,
         default_model_kind,
         frame_stats,
+        alpr,
         RETRY_TICK,
+        ALPR_REFRESH,
         Instant::now,
     ))
 }
 
-/// The publisher loop behind [`spawn`]. `tick` and `now_mono` are
-/// injected so a test can age a camera's last frame past
+/// The publisher loop behind [`spawn`]. `tick`, `alpr_every` and
+/// `now_mono` are injected so a test can age a camera's last frame past
 /// `CAMERA_OFFLINE_AFTER_MS` without waiting 90 s.
+#[allow(clippy::too_many_arguments)]
 async fn run(
     store: Arc<Store>,
     bus: Arc<dyn Bus>,
     outbox: Arc<TunnelOutbox>,
     default_model_kind: String,
     frame_stats: Arc<FrameStatsRegistry>,
+    alpr: AlprHandle,
     tick: Duration,
+    alpr_every: Duration,
     now_mono: impl Fn() -> Instant + Send + 'static,
 ) {
     let started = now_mono();
@@ -310,6 +346,9 @@ async fn run(
     // liveness flip since the last sent roster, or a reconnect that may
     // have dropped it, is a roster the cloud still needs.
     let mut sent_online = Liveness::default();
+    // Whether the last sent roster carried `alpr`: one goes again as soon as
+    // the cloud's support for it changes, as after a connect's first ack.
+    let mut sent_alpr = false;
     let mut seen_connects = 0;
     // The gateway acks every roster it ingests but sends nothing on a
     // transient ingest failure, so a queued roster counts only once acked.
@@ -318,6 +357,10 @@ async fn run(
     // would restart a sleep and push the liveness check back.
     let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + tick, tick);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // SPEC-252 — the readiness counts change without a config change.
+    let mut alpr_ticker =
+        tokio::time::interval_at(tokio::time::Instant::now() + alpr_every, alpr_every);
+    alpr_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
@@ -337,9 +380,10 @@ async fn run(
                             dirty.store(true, Ordering::Relaxed);
                             let now = now_mono();
                             note_cameras(&store, &mut first_seen, now).await;
-                            if let Some((revision, online)) = try_publish(&store, &outbox, &revision_counter, &default_model_kind, Liveness::read(&frame_stats, &first_seen, now)).await {
+                            if let Some((revision, online, with_alpr)) = try_publish(&store, &outbox, &revision_counter, &default_model_kind, Liveness::read(&frame_stats, &first_seen, now), &alpr).await {
                                 dirty.store(false, Ordering::Relaxed);
                                 sent_online = online;
+                                sent_alpr = with_alpr;
                                 last_sent = Some((revision, tokio::time::Instant::now()));
                             }
                         }
@@ -355,7 +399,10 @@ async fn run(
             }
             _ = ticker.tick() => {
                 let connects = outbox.connects();
-                if connects != seen_connects || Liveness::read(&frame_stats, &first_seen, now_mono()) != sent_online {
+                if connects != seen_connects
+                    || Liveness::read(&frame_stats, &first_seen, now_mono()) != sent_online
+                    || outbox.supports(caps::CAMERA_ROSTER_ALPR) != sent_alpr
+                {
                     seen_connects = connects;
                     dirty.store(true, Ordering::Relaxed);
                 }
@@ -370,11 +417,24 @@ async fn run(
                     }
                 }
                 if dirty.load(Ordering::Relaxed) {
-                    if let Some((revision, online)) = try_publish(&store, &outbox, &revision_counter, &default_model_kind, Liveness::read(&frame_stats, &first_seen, now_mono())).await {
+                    if let Some((revision, online, with_alpr)) = try_publish(&store, &outbox, &revision_counter, &default_model_kind, Liveness::read(&frame_stats, &first_seen, now_mono()), &alpr).await {
                         dirty.store(false, Ordering::Relaxed);
                         sent_online = online;
+                        sent_alpr = with_alpr;
                         last_sent = Some((revision, tokio::time::Instant::now()));
                     }
+                }
+            }
+            _ = alpr_ticker.tick() => {
+                // The retry tick sends it; nothing to send while every camera
+                // is off or the cloud does not take `alpr`.
+                if outbox.supports(caps::CAMERA_ROSTER_ALPR)
+                    && store
+                        .list_cameras()
+                        .await
+                        .is_ok_and(|cams| cams.iter().any(|c| !c.behavior.alpr_mode.is_off()))
+                {
+                    dirty.store(true, Ordering::Relaxed);
                 }
             }
         }
@@ -484,7 +544,7 @@ mod tests {
             .await
             .unwrap();
 
-        let env = build_envelope(&store, 42, "yolo", &Liveness::default())
+        let env = build_envelope(&store, 42, "yolo", &Liveness::default(), None)
             .await
             .expect("build envelope");
         let json = serde_json::to_string(&env).expect("serialize envelope");
@@ -569,7 +629,7 @@ mod tests {
             .await
             .unwrap();
 
-        let env = build_envelope(&store, 7, "yolo_world", &Liveness::default())
+        let env = build_envelope(&store, 7, "yolo_world", &Liveness::default(), None)
             .await
             .expect("build envelope");
         let EnvelopeBody::CameraRoster(payload) = env.body else {
@@ -650,6 +710,7 @@ mod tests {
             1,
             "yolo",
             &Liveness::read(&frame_stats, &HashMap::from([(1, now), (2, now)]), now),
+            None,
         )
         .await
         .expect("build envelope");
@@ -783,7 +844,9 @@ mod tests {
             outbox.clone(),
             "yolo".into(),
             frame_stats.clone(),
+            no_alpr(),
             Duration::from_millis(20),
+            ALPR_REFRESH,
             clock,
         ));
 
@@ -932,7 +995,9 @@ mod tests {
             outbox.clone(),
             "yolo".into(),
             frame_stats.clone(),
+            no_alpr(),
             Duration::from_millis(20),
+            ALPR_REFRESH,
             clock,
         ));
 
@@ -1029,7 +1094,9 @@ mod tests {
             outbox.clone(),
             "yolo".into(),
             Arc::new(FrameStatsRegistry::new()),
+            no_alpr(),
             Duration::from_millis(20),
+            ALPR_REFRESH,
             clock,
         ));
         assert_eq!(
@@ -1135,7 +1202,9 @@ mod tests {
             outbox.clone(),
             "yolo".into(),
             Arc::new(FrameStatsRegistry::new()),
+            no_alpr(),
             Duration::from_millis(20),
+            ALPR_REFRESH,
             Instant::now,
         ));
 
@@ -1156,6 +1225,221 @@ mod tests {
             "acked, so nothing more is sent"
         );
 
+        task.abort();
+    }
+
+    // ── SPEC-252: the camera's ALPR mode and readiness counts ──
+
+    fn alpr_camera(id: i64, mode: nexus_config::AlprMode) -> nexus_config::CameraConfig {
+        use nexus_config::{
+            CameraBehavior, CameraConfig, CameraDetector, CameraIngest, CameraOnvif, CameraTalkDown,
+        };
+        CameraConfig {
+            id,
+            name: format!("cam-{id}"),
+            ingest: CameraIngest {
+                url: Url::parse("rtsp://127.0.0.1/stream").unwrap(),
+                analysis_url: None,
+                enabled: true,
+                max_fps: 0,
+                codec: None,
+            },
+            detector: CameraDetector {
+                prompts: vec![],
+                visual_prompts: vec![],
+                model_override: None,
+            },
+            behavior: CameraBehavior {
+                alpr_mode: mode,
+                ..CameraBehavior::default()
+            },
+            onvif: CameraOnvif::default(),
+            talk_down: CameraTalkDown::default(),
+            zones: vec![],
+        }
+    }
+
+    async fn alpr_store() -> (Arc<Store>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&nexus_config::StoreConfig {
+            url: format!(
+                "sqlite://{}?mode=rwc",
+                dir.path().join("nexus.db").display()
+            ),
+            ..nexus_config::StoreConfig::default()
+        })
+        .await
+        .unwrap();
+        (Arc::new(store), dir)
+    }
+
+    fn no_alpr() -> AlprHandle {
+        crate::alpr_worker::AlprWorker::spawn(None, Some("cpu")).1
+    }
+
+    /// The next roster's `alpr` per camera, acked like the cloud does.
+    async fn next_alpr(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<Envelope>,
+        outbox: &TunnelOutbox,
+        step: &str,
+    ) -> Vec<Option<nexus_cloud_protocol::v1::CameraAlprStatus>> {
+        let env = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("no camera_roster within 2 s: {step}"))
+            .expect("capture open");
+        let EnvelopeBody::CameraRoster(p) = env.body else {
+            panic!("expected a camera_roster body");
+        };
+        outbox.record_roster_ack(p.roster_revision);
+        p.cameras.into_iter().map(|c| c.alpr).collect()
+    }
+
+    /// An older gateway rejects a roster carrying `alpr`, so it goes only
+    /// once the cloud advertises `camera_roster_alpr`, and the roster is sent
+    /// again as soon as it does.
+    #[tokio::test]
+    async fn alpr_is_sent_only_once_the_cloud_advertises_it() {
+        use nexus_bus::BroadcastBus;
+        let (store, _dir) = alpr_store().await;
+        store
+            .upsert_camera(&alpr_camera(1, nexus_config::AlprMode::Shadow))
+            .await
+            .unwrap();
+        let outbox = Arc::new(TunnelOutbox::new());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        outbox.set_handle(Some(Arc::new(Capture(tx))));
+        let task = tokio::spawn(run(
+            store,
+            Arc::new(BroadcastBus::new(16)),
+            outbox.clone(),
+            "yolo".into(),
+            Arc::new(FrameStatsRegistry::new()),
+            no_alpr(),
+            Duration::from_millis(20),
+            Duration::from_secs(3600),
+            Instant::now,
+        ));
+        assert_eq!(
+            next_alpr(&mut rx, &outbox, "startup").await,
+            [None],
+            "no tag, no alpr"
+        );
+        outbox.update_caps(Some(&[
+            nexus_cloud_client::outbox::caps::CAMERA_ROSTER_ALPR.to_string(),
+        ]));
+        let alpr = next_alpr(&mut rx, &outbox, "tag advertised").await;
+        assert_eq!(alpr[0].as_ref().map(|a| a.mode.as_str()), Some("shadow"));
+        task.abort();
+    }
+
+    /// An off camera reports its mode only, even with counts still held; a
+    /// shadow camera reports its counts, and never the text it read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_off_camera_reports_its_mode_only_and_a_shadow_one_its_counts() {
+        use crate::alpr_worker::tests::{handle_after_a_marker_pass, MARKER};
+        let alpr = handle_after_a_marker_pass().await;
+        let (store, _dir) = alpr_store().await;
+
+        store
+            .upsert_camera(&alpr_camera(1, nexus_config::AlprMode::Shadow))
+            .await
+            .unwrap();
+        let env = build_envelope(&store, 1, "yolo", &Liveness::default(), Some(&alpr))
+            .await
+            .unwrap();
+        let json = serde_json::to_string(&env).unwrap();
+        assert!(!json.contains(MARKER), "{json}");
+        let EnvelopeBody::CameraRoster(p) = env.body else {
+            panic!("expected a camera_roster body");
+        };
+        let shadow = p.cameras[0].alpr.clone().expect("alpr");
+        assert_eq!(shadow.mode, "shadow");
+        assert_eq!(
+            (shadow.tracks, shadow.tracks_read, shadow.median_plate_px),
+            (Some(1), Some(1), Some(300))
+        );
+
+        store
+            .upsert_camera(&alpr_camera(1, nexus_config::AlprMode::Off))
+            .await
+            .unwrap();
+        let env = build_envelope(&store, 2, "yolo", &Liveness::default(), Some(&alpr))
+            .await
+            .unwrap();
+        let EnvelopeBody::CameraRoster(p) = env.body else {
+            panic!("expected a camera_roster body");
+        };
+        assert_eq!(
+            serde_json::to_value(&p.cameras[0].alpr).unwrap(),
+            serde_json::json!({"mode": "off"})
+        );
+    }
+
+    /// The counts are refreshed on their own cadence while a camera is not
+    /// off, and not at all while every camera is.
+    #[tokio::test]
+    async fn the_periodic_alpr_roster_goes_only_while_a_camera_is_not_off() {
+        use nexus_bus::BroadcastBus;
+        let (store, _dir) = alpr_store().await;
+        store
+            .upsert_camera(&alpr_camera(1, nexus_config::AlprMode::Off))
+            .await
+            .unwrap();
+        let outbox = Arc::new(TunnelOutbox::new());
+        outbox.update_caps(Some(&[
+            nexus_cloud_client::outbox::caps::CAMERA_ROSTER_ALPR.to_string(),
+        ]));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        outbox.set_handle(Some(Arc::new(Capture(tx))));
+        let every = Duration::from_millis(60);
+        let task = tokio::spawn(run(
+            store.clone(),
+            Arc::new(BroadcastBus::new(16)),
+            outbox.clone(),
+            "yolo".into(),
+            Arc::new(FrameStatsRegistry::new()),
+            no_alpr(),
+            Duration::from_millis(20),
+            every,
+            Instant::now,
+        ));
+        async fn quiet(
+            rx: &mut tokio::sync::mpsc::UnboundedReceiver<Envelope>,
+            wait: Duration,
+        ) -> bool {
+            tokio::time::timeout(wait, rx.recv()).await.is_err()
+        }
+        next_alpr(&mut rx, &outbox, "startup").await;
+        assert!(
+            quiet(&mut rx, every * 4).await,
+            "every camera off: nothing periodic"
+        );
+
+        // Stored without a config.changed, so only the periodic send sees it.
+        store
+            .upsert_camera(&alpr_camera(1, nexus_config::AlprMode::Shadow))
+            .await
+            .unwrap();
+        for step in ["first refresh", "second refresh"] {
+            let alpr = next_alpr(&mut rx, &outbox, step).await;
+            assert_eq!(alpr[0].as_ref().map(|a| a.mode.as_str()), Some("shadow"));
+        }
+
+        store
+            .upsert_camera(&alpr_camera(1, nexus_config::AlprMode::Off))
+            .await
+            .unwrap();
+        // One refresh may already be on its way: ack whatever comes.
+        let until = tokio::time::Instant::now() + every * 2;
+        while let Ok(Some(env)) = tokio::time::timeout_at(until, rx.recv()).await {
+            if let EnvelopeBody::CameraRoster(p) = env.body {
+                outbox.record_roster_ack(p.roster_revision);
+            }
+        }
+        assert!(
+            quiet(&mut rx, every * 4).await,
+            "back to off: nothing periodic"
+        );
         task.abort();
     }
 }

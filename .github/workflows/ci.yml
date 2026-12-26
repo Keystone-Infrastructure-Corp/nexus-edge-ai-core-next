@@ -660,3 +660,4 @@ jobs:
           # dinov2_core_smoke (`#![cfg(feature = "ort")]`; ep-cpu implies ort)
           # loads dinov2_s_224.onnx from NEXUS_TEST_PACK.
           cargo test  --locked -p nexus-reid      --features ep-cpu --tests
+          cargo test  --locked -p nexus-alpr      --features ort,ep-cpu

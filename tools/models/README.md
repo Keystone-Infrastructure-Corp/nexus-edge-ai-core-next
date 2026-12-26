@@ -296,6 +296,21 @@ python tools/models/plate_eval.py --data <data> --part test --frozen <data>/froz
     --localiser <onnx> --recogniser <onnx> --recogniser-config <yaml> --report <private>/test.json
 ```
 
+Replay of the plate pipeline on the passes (SPEC-252). `frames` cuts each pass of the part at
+`--fps`, fits each frame into the 1536x864 analysis frame and writes `<dir>/<pass_id>/<n>.png`,
+the layout the replay tool reads. `score` joins the replay tool's reads CSV to `passes.csv` and
+prints the exact share by day and by night, the confident wrong share over eligible passes and the
+difference in points from the Slice 0 line of `<data>/scorings.csv`; it takes its confidence
+threshold from `<data>/frozen.json`. A `--part test` scoring appends one line to `scorings.csv`
+(marked `replay` in the localiser column) and a second one needs `--reason`. The data folder is
+private and lives outside the repository, and so does every path given:
+
+```bash
+python tools/models/plate_replay.py frames --data <data> --part dev --fps <n> --out <private>/frames
+python tools/models/plate_replay.py score --data <data> --part dev --reads <private>/reads.csv \
+    --report <private>/replay.json
+```
+
 CPU cost of one run of a model (one recogniser run is one plate read; a pass costs this times
 its reads). It needs only `numpy` and `onnxruntime`, so the file can be copied alone to the
 machine to measure. One thread, random input shaped like the model's first input (dynamic

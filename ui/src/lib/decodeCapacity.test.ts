@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  alprModeLabel,
   analysisStreamLabel,
   capacityHeadline,
   countCamerasLosingFrames,
@@ -176,5 +177,14 @@ describe("engineDisplayName", () => {
 
   it("passes an unknown engine class through unchanged", () => {
     expect(engineDisplayName("some-future-engine")).toBe("some-future-engine");
+  });
+});
+
+describe("alprModeLabel", () => {
+  it("reads an absent or off mode as Off and names shadow and live", () => {
+    expect(alprModeLabel(undefined)).toBe("Off");
+    expect(alprModeLabel("off")).toBe("Off");
+    expect(alprModeLabel("shadow")).toBe("Shadow (measuring only)");
+    expect(alprModeLabel("live")).toBe("Live");
   });
 });

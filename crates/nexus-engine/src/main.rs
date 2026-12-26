@@ -18,6 +18,7 @@ mod admin_network;
 mod admin_runtime;
 mod alert_clip_evict;
 mod alert_clip_gate;
+mod alpr_worker;
 mod api;
 mod audit_retention;
 mod auth;
@@ -88,6 +89,10 @@ mod visual_prompts_admin;
 /// `nexus-probe emit-config` and passed explicitly via `--config`
 /// (see the systemd unit).
 const DEFAULT_CONFIG: &str = "config/single-camera.toml";
+
+/// How long start-up waits for the capability probe before the plate
+/// pipeline starts without a profile (SPEC-252).
+const PROFILE_PROBE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -1113,6 +1118,33 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
             cascading_policy.clone(),
         ));
 
+    // BUG-340 — probe the capability profile once, off the runtime (it shells
+    // out to lspci / nvidia-smi, with no timeout), for every heartbeat to
+    // report. SPEC-252 reads it too: the plate pipeline does not run on a
+    // Hailo profile. Start-up waits for it at most PROFILE_PROBE_WAIT; a probe
+    // still running then leaves the plate pipeline unavailable.
+    let (profile_tx, profile_rx) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let profile = nexus_probe::build_manifest().recommended_profile;
+        cloud_tunnel::set_capability_profile(profile.clone());
+        let _ = profile_tx.send(profile);
+    });
+    let capability_profile = tokio::time::timeout(PROFILE_PROBE_WAIT, profile_rx)
+        .await
+        .ok()
+        .and_then(Result::ok);
+    // SPEC-252 — the plate pipeline worker, fed by the supervisors of cameras
+    // whose ALPR mode is not off. Its handle is what the RPC handler, the
+    // roster, the heartbeat and the camera stats read.
+    let (alpr_feed, alpr_handle) = alpr_worker::AlprWorker::spawn(
+        plate_models(cfg.inference.model.pack_path.as_deref()),
+        capability_profile.as_deref(),
+    );
+    match alpr_handle.available() {
+        Ok(()) => info!("alpr: plate pipeline running in shadow mode"),
+        Err(reason) => info!(reason, "alpr: plate pipeline unavailable"),
+    }
+
     // Built before the boot loop so each boot entry comes from the
     // `ReconcilerArgs` the reconciler's no-change guard reads. The
     // reconciler itself is spawned further below.
@@ -1136,6 +1168,7 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
         default_detector_width,
         default_top_k: cfg.inference.model.top_k,
         sighting_hook: sighting_hook.clone(),
+        alpr_feed,
         sighting_cfg,
         sighting_persist: sighting_persist.clone(),
         sighting_hydration_window_secs: hydration_window_secs,
@@ -1599,13 +1632,9 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
         cloud_outbox.clone(),
         cfg.inference.model.kind.clone(),
         frame_stats.clone(),
+        alpr_handle.clone(),
     );
 
-    // BUG-340 — probe the capability profile once, off the runtime (it shells
-    // out to lspci / nvidia-smi), for every heartbeat to report.
-    tokio::task::spawn_blocking(|| {
-        cloud_tunnel::set_capability_profile(nexus_probe::build_manifest().recommended_profile);
-    });
     // Phase 7.5.5 — fleet-state-hash publisher. Subscribes to
     // `topic::CONFIG_CHANGED` + `topic::DELIVERY_SETTINGS_CHANGED` and
     // pushes a `core_state_hashes` envelope (one canonical SHA-256 per
@@ -1699,6 +1728,7 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
             low_watermark_pct: effective_low_pct,
             panic_watermark_pct: effective_panic_pct,
         },
+        alpr_handle.clone(),
     );
 
     // Phase 9 (M_OTA) — boot-time finalize of any update that was
@@ -1906,6 +1936,7 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
         remote_access,
         reid_stats: reid_stats.clone(),
         talkdown: talkdown::session::TalkdownSessions::with_library(talkdown_library),
+        alpr_handle: alpr_handle.clone(),
     };
 
     // M-Admin Phase 1B — start the registry eviction sweep. Holds
@@ -2460,6 +2491,43 @@ fn log_inference_summary(cfg: &InferenceConfig, has_pool: bool, router: &Inferen
     );
 }
 
+/// SPEC-252 — the plate models of the model pack, loaded once at start. Logs
+/// which case it is in, naming no folder.
+fn plate_models(pack: Option<&std::path::Path>) -> Option<alpr_worker::PlateModels> {
+    let Some(pack) = pack else {
+        info!("alpr: no model pack folder configured");
+        return None;
+    };
+    let files = match nexus_alpr::manifest::plate_models(pack) {
+        Ok(Some(files)) => files,
+        Ok(None) => {
+            info!("alpr: the model pack lists no plate models");
+            return None;
+        }
+        Err(e) => {
+            warn!(error = %e, "alpr: the model pack's plate models are unusable");
+            return None;
+        }
+    };
+    #[cfg(feature = "ort")]
+    match nexus_alpr::ort_models::load(&files) {
+        Ok(models) => {
+            info!("alpr: plate models loaded");
+            Some(models)
+        }
+        Err(e) => {
+            warn!(error = %e, "alpr: plate models failed to load");
+            None
+        }
+    }
+    #[cfg(not(feature = "ort"))]
+    {
+        let _ = files;
+        info!("alpr: plate models listed, but this build has no ONNX Runtime");
+        None
+    }
+}
+
 /// Build the per-engine appearance-embedding extractor used by the
 /// Phase 5.6 entity-sighting hook.
 ///
@@ -2646,7 +2714,7 @@ async fn register_stub_analysis_sessions(
 ) -> crate::reconciler::BootSessions {
     let pending = cameras
         .iter()
-        .filter(|c| c.ingest.enabled && c.ingest.analysis_url.is_some())
+        .filter(|c| c.ingest.enabled && c.effective_analysis_url().is_some())
         .map(|c| {
             let codec = c.ingest.codec.unwrap_or(nexus_types::CodecKind::H264);
             (c, codec, (0, 0), true)
@@ -2763,7 +2831,7 @@ async fn build_gst_recorder(
                 );
                 taps.insert(cam.id, (ing.rgb_w(), ing.rgb_h()));
                 ingesters.insert(cam.id, ing);
-                if cam.ingest.analysis_url.is_some() {
+                if cam.effective_analysis_url().is_some() {
                     boot_pending.push((cam, codec, (rgb_w, rgb_h), true));
                 }
             }

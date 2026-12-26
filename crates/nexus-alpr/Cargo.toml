@@ -1,0 +1,33 @@
+[package]
+name = "nexus-alpr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Plate pipeline logic for vehicle tracks: gates, per-character consensus, bounded attempts and readiness counts (SPEC-252)."
+
+[features]
+default = []
+# `ep-cpu` implies `ort`, as in `nexus-reid`. The default build stays free of
+# ONNX Runtime: the models come in through the two traits.
+ep-cpu = ["ort", "nexus-inference/ep-cpu"]
+# The ONNX Runtime localiser and recogniser in `ort_models`, built through
+# `nexus_inference::session_tuning::build_session`.
+ort    = ["dep:ort", "dep:nexus-inference", "nexus-inference/ort"]
+
+[dependencies]
+nexus-types = { workspace = true }
+nexus-reid = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+ort = { workspace = true, optional = true }
+nexus-inference = { workspace = true, optional = true }
+
+[dev-dependencies]
+chrono = { workspace = true }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

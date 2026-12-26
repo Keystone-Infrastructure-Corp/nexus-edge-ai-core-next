@@ -19,6 +19,7 @@
 #![forbid(unsafe_code)]
 
 pub mod alert_clip;
+pub mod alpr_feed;
 pub mod cache;
 pub mod crowd_hysteresis;
 pub mod decode;
@@ -66,6 +67,7 @@ pub mod talkdown_rx;
 #[cfg(feature = "gstreamer-webrtc")]
 pub mod webrtc;
 
+pub use alpr_feed::{AlprFeed, NoopAlprFeed};
 pub use cache::{LatestEntry, LatestFrameCache};
 pub use decode::{select_decode_chain, DecodeBackend, DecodeChain, DecodeMode, FactoryProbe};
 pub use entity_sighting::{
@@ -88,7 +90,7 @@ pub use stats::{
     AnalysisStreamRegistry, AnalysisStreamStatus, CameraFrameStats, DecodeHealth,
     DecodeHealthRegistry, FrameStatsRegistry,
 };
-pub use supervisor::{spawn_camera, CameraHandle};
+pub use supervisor::{spawn_camera, spawn_camera_with_alpr_feed, CameraHandle};
 
 #[cfg(feature = "gstreamer")]
 pub use gst_clip_recorder::{GstClipRecorder, IngesterRegistry};

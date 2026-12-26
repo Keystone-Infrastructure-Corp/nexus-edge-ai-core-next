@@ -21,8 +21,8 @@ gstreamer-webrtc = ["gstreamer", "nexus-pipeline/gstreamer-webrtc"]
 # nexus-inference. The release pipeline (and the kitchen-sink Docker
 # image) selects `ort,ep-cpu,ep-openvino,ep-cuda,ep-tensorrt`; lighter
 # builds (LAN dev box, CI smoke) leave them off and pay zero cost.
-ort = ["nexus-inference/ort", "nexus-reid/ort"]
-ep-cpu = ["nexus-inference/ep-cpu", "nexus-reid/ep-cpu"]
+ort = ["nexus-inference/ort", "nexus-reid/ort", "nexus-alpr/ort"]
+ep-cpu = ["nexus-inference/ep-cpu", "nexus-reid/ep-cpu", "nexus-alpr/ep-cpu"]
 ep-openvino = ["nexus-inference/ep-openvino", "nexus-reid/ep-openvino"]
 ep-cuda = ["nexus-inference/ep-cuda", "nexus-reid/ep-cuda"]
 ep-tensorrt = ["nexus-inference/ep-tensorrt", "nexus-reid/ep-tensorrt"]
@@ -131,6 +131,8 @@ nexus-cloud-protocol = { workspace = true }
 # `DinoV2Extractor` is gated behind the engine's `ort` feature
 # (re-exported as `nexus-reid/ort` + a matching `ep-*`).
 nexus-reid = { workspace = true }
+# SPEC-252 — the plate pipeline; its ONNX models only under `ort`.
+nexus-alpr = { workspace = true }
 
 # Phase 2 Step 2.1c — engine_rpc.rs builds an Ed25519 trusted-key
 # verifier from the enrollment-bundled SPKI public-key PEM so the
@@ -304,6 +306,8 @@ libc = "0.2"# Linux-only: `network::apply` stages netplan YAML into a tempfile
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# SPEC-252 — the ALPR leak test captures every log line into a buffer.
+tracing-subscriber = { workspace = true }
 base64 = { workspace = true }
 # BUG-057 — `test-util` (not part of tokio's `full`) gives the tests a
 # pausable clock, so the LBR pump's stall detector is driven against the

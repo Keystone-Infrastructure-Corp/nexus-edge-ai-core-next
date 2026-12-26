@@ -147,7 +147,12 @@ pub fn spawn_tunnel(
     remote_access: Arc<crate::remote_shell::RemoteAccess>,
     liveness: Arc<crate::cloud_liveness::TunnelLiveness>,
     watermark: StorageWatermarkHandle,
+    alpr: crate::alpr_worker::AlprHandle,
 ) -> (oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
+    ALPR_AVAILABLE.store(
+        alpr.available().is_ok(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let (tx, mut rx) = oneshot::channel::<()>();
     let handle = tokio::spawn(async move {
         // Shared HTTP client for the admin-passthrough RPC handler.
@@ -207,6 +212,9 @@ pub fn spawn_tunnel(
             &admin_http_client,
             admin_secret.as_ref(),
             &remote_access,
+            &alpr,
+            &watermark.bus,
+            &frame_stats,
         );
         run(
             enrollment,
@@ -241,6 +249,7 @@ pub fn spawn_tunnel(
 ///     log + skip and let the operator re-enroll),
 ///   * `signing_kid` is missing (the cloud always emits one;
 ///     defensive).
+#[allow(clippy::too_many_arguments)]
 fn build_rpc_dispatcher(
     enrollment: &CloudEnrollment,
     store: &Arc<Store>,
@@ -249,6 +258,9 @@ fn build_rpc_dispatcher(
     http_client: &reqwest::Client,
     admin_secret: Option<&Arc<String>>,
     remote_access: &Arc<crate::remote_shell::RemoteAccess>,
+    alpr: &crate::alpr_worker::AlprHandle,
+    bus: &Arc<dyn Bus>,
+    frame_stats: &Arc<nexus_pipeline::FrameStatsRegistry>,
 ) -> Option<Arc<RpcDispatcher<EngineRpcHandler>>> {
     let signing_pem = enrollment.signing_key_pem.as_deref().or_else(|| {
         warn!(
@@ -309,6 +321,9 @@ fn build_rpc_dispatcher(
     {
         policy.permit(*method);
     }
+    // SPEC-252 — the method name of the gateway's `POST /admin/alpr/modes`
+    // (the path's last segment); `allows_system_action` binds the exact path.
+    policy.permit("modes");
     let handler = EngineRpcHandler {
         store: store.clone(),
         replicator_kick: replicator_kick.clone(),
@@ -316,6 +331,9 @@ fn build_rpc_dispatcher(
         http_client: http_client.clone(),
         admin_secret: admin_secret.cloned(),
         remote_access: Arc::clone(remote_access),
+        alpr: alpr.clone(),
+        bus: Arc::clone(bus),
+        frame_stats: Arc::clone(frame_stats),
     };
     let dispatcher = RpcDispatcher::new(verifier, policy, handler)
         .with_audit_sink(Arc::new(EngineAuditSink {
@@ -1346,6 +1364,22 @@ pub(crate) fn heartbeat_caps(
     caps
 }
 
+/// [`heartbeat_caps`] and `alpr`, which says the plate pipeline runs: both
+/// plate models loaded and not a Hailo profile (SPEC-252).
+fn heartbeat_caps_with_alpr(
+    hd_transport: Option<nexus_types::HdTransport>,
+    talkdown_hw_volume: bool,
+    talkdown_tts: bool,
+    alpr: bool,
+) -> Vec<String> {
+    let mut caps = heartbeat_caps(hd_transport, talkdown_hw_volume, talkdown_tts);
+    caps.extend(alpr.then(|| "alpr".to_string()));
+    caps
+}
+
+/// Whether the plate pipeline runs (SPEC-252); fixed at engine start.
+static ALPR_AVAILABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Start of this engine image, forced first thing in `main` (which runs again
 /// after the console's self-`execv`, so a restart resets it and a tunnel
 /// reconnect does not; sysinfo's PID start time would survive `execv`).
@@ -1451,10 +1485,11 @@ async fn pump_heartbeats<H: TunnelHandle>(
             body: EnvelopeBody::Heartbeat(HeartbeatPayload {
                 edge_ts_unix_ms: Some(now_unix_ms()),
                 name,
-                caps: Some(heartbeat_caps(
+                caps: Some(heartbeat_caps_with_alpr(
                     webrtc.can_publish(hd_transport).then_some(hd_transport),
                     talkdown_hw_volume,
                     crate::talkdown::tts::AVAILABLE.load(std::sync::atomic::Ordering::Relaxed),
+                    ALPR_AVAILABLE.load(std::sync::atomic::Ordering::Relaxed),
                 )),
                 online_cameras,
                 queued_alerts,
@@ -2908,6 +2943,13 @@ mod health_tests {
         for (hw, tts) in [(false, false), (true, true)] {
             assert!(heartbeat_caps(None, hw, tts).contains(&"rule_alert_scope_v1".to_string()));
         }
+    }
+
+    /// SPEC-252 — `alpr` only while the plate pipeline runs.
+    #[test]
+    fn alpr_is_advertised_only_when_the_plate_pipeline_runs() {
+        assert!(heartbeat_caps_with_alpr(None, false, false, true).contains(&"alpr".to_string()));
+        assert!(!heartbeat_caps_with_alpr(None, false, false, false).contains(&"alpr".to_string()));
     }
 
     /// `talkdown_tts` only when startup found the helper and a voice.
@@ -5288,6 +5330,9 @@ mod heartbeat_ack_tests {
                 nexus_config::RemoteAccessConfig::default(),
                 false,
             )),
+            &crate::alpr_worker::AlprWorker::spawn(None, Some("cpu")).1,
+            &(Arc::new(nexus_bus::BroadcastBus::new(16)) as Arc<dyn Bus>),
+            &Arc::new(nexus_pipeline::FrameStatsRegistry::new()),
         )
         .unwrap()
     }
@@ -5525,6 +5570,36 @@ mod heartbeat_ack_tests {
                 .is_err());
         }
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    /// SPEC-252 — the gateway's resend of every camera's ALPR mode reaches the
+    /// in-process handler through the engine's own dispatcher.
+    #[tokio::test]
+    async fn the_gateway_alpr_mode_resend_reaches_its_handler() {
+        let (store, _dir) = test_store().await;
+        let key = service_test_key();
+        let dispatcher = service_test_dispatcher(&key, &store, "http://127.0.0.1:1".into());
+        let token = service_test_token(
+            &key,
+            "system:api-gateway",
+            "owner",
+            "/admin/alpr/modes",
+            Some("settings.write"),
+        );
+        let response = dispatcher
+            .dispatch(
+                "modes",
+                EnvelopeContext {
+                    method: "POST",
+                    path: "/admin/alpr/modes",
+                },
+                Some(&token),
+                Some(br#"{"modes":[{"edge_camera_id":7,"mode":"off"}]}"#),
+            )
+            .await
+            .expect("the resend reaches its handler");
+        let body: serde_json::Value = serde_json::from_slice(&response).unwrap();
+        assert_eq!(body["unknown"], serde_json::json!([7]));
     }
 }
 

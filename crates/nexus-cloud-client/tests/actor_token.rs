@@ -1504,3 +1504,122 @@ async fn camera_config_snapshot_is_a_camera_settings_read() {
         )))
     ));
 }
+
+/// SPEC-252 — a camera's ALPR mode is a setting: `settings.write` may set it
+/// through the camera's own path or the bulk path, and nothing else may.
+#[test]
+fn alpr_mode_paths_take_settings_write_only() {
+    let actor = |perm: &str| VerifiedActor {
+        sub: "human".into(),
+        role: "owner".into(),
+        perm: Some(perm.into()),
+        jti: "jti".into(),
+        org_id: ORG_ID.into(),
+        actor_org_id: None,
+    };
+    for path in ["/admin/cameras/7/alpr-mode", "/admin/alpr/modes"] {
+        for (method, perm, allowed) in [
+            ("POST", "settings.write", true),
+            ("POST", "fleet.apply", false),
+            ("POST", "settings.read", false),
+            ("PUT", "settings.write", false),
+            ("GET", "settings.write", false),
+        ] {
+            assert_eq!(
+                actor(perm).allows_rpc(EnvelopeContext { method, path }, None, false),
+                allowed,
+                "{method} {path} {perm}"
+            );
+        }
+    }
+    for path in ["/admin/cameras/front/alpr-mode", "/admin/alpr/other"] {
+        assert!(
+            !actor("settings.write").allows_rpc(
+                EnvelopeContext {
+                    method: "POST",
+                    path
+                },
+                None,
+                false
+            ),
+            "{path}"
+        );
+    }
+}
+
+/// SPEC-252 — the gateway resends modes as `system:api-gateway` through the
+/// exact bulk path, by POST only, and never through a camera's own path.
+#[tokio::test]
+async fn the_gateway_may_post_only_the_bulk_alpr_mode_path() {
+    for (method, path, allowed) in [
+        ("POST", "/admin/alpr/modes", true),
+        ("POST", "/admin/alpr/modes/", true),
+        ("PUT", "/admin/alpr/modes", false),
+        ("POST", "/admin/alpr/other", false),
+        ("POST", "/admin/cameras/7/alpr-mode", false),
+    ] {
+        let (sk, verifier) = build_verifier_with("k1");
+        let dispatcher = RpcDispatcher::new(
+            verifier,
+            SystemMethodPolicy::permitting(["modes", "alpr-mode", "other"]),
+            OkHandler,
+        );
+        let mut spec = TokenSpec::fresh(Utc::now().timestamp(), method, path, "k1");
+        spec.sub = "system:api-gateway".into();
+        spec.role = "owner".into();
+        spec.perm = Some("settings.write".into());
+        let method_name = path.trim_end_matches('/').rsplit('/').next().unwrap();
+        let result = dispatcher
+            .dispatch(
+                method_name,
+                EnvelopeContext { method, path },
+                Some(&mint(&sk, &spec)),
+                Some(br#"{"modes":[{"edge_camera_id":7,"mode":"shadow"}]}"#),
+            )
+            .await;
+        assert_eq!(result.is_ok(), allowed, "{method} {path}");
+    }
+}
+
+/// SPEC-252 — a token signed for one camera's mode sets that camera only:
+/// not another camera's path, not the bulk path, and not with a body naming
+/// another camera.
+#[tokio::test]
+async fn a_camera_alpr_mode_token_cannot_set_another_camera() {
+    let (sk, verifier) = build_verifier_with("k1");
+    let dispatcher = RpcDispatcher::new(verifier, SystemMethodPolicy::default(), OkHandler);
+    let own = "/admin/cameras/1/alpr-mode";
+    let signed = || {
+        let mut spec = TokenSpec::fresh(Utc::now().timestamp(), "POST", own, "k1");
+        spec.role = "viewer".into();
+        spec.perm = Some("settings.write".into());
+        mint(&sk, &spec)
+    };
+    for (path, body, allowed) in [
+        (own, json!({"mode":"shadow"}), true),
+        (own, json!({"mode":"shadow","edge_camera_id":2}), false),
+        (
+            "/admin/cameras/2/alpr-mode",
+            json!({"mode":"shadow"}),
+            false,
+        ),
+        (
+            "/admin/alpr/modes",
+            json!({"modes":[{"edge_camera_id":2,"mode":"shadow"}]}),
+            false,
+        ),
+    ] {
+        let result = dispatcher
+            .dispatch(
+                "alpr-mode",
+                EnvelopeContext {
+                    method: "POST",
+                    path,
+                },
+                Some(&signed()),
+                Some(&serde_json::to_vec(&body).unwrap()),
+            )
+            .await;
+        assert_eq!(result.is_ok(), allowed, "{path} {body}");
+    }
+}

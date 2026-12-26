@@ -53,6 +53,7 @@ import {
   shapesForKind,
 } from "@/lib/model-sizes";
 import {
+  alprModeLabel,
   analysisStreamLabel,
   decodeSummaryText,
   decodeVerdictPresentation,
@@ -83,6 +84,12 @@ import { ZonesEditor } from "@/components/cameras/zones-editor";
 // Camera editor sheet.
 // ---------------------------------------------------------------------------
 
+function withoutAlprMode(cfg: CameraConfig): CameraConfig {
+  const rest = { ...cfg };
+  delete rest.alpr_mode;
+  return rest;
+}
+
 /**
  * SPEC-069 Phase 1 — decode verdict for one camera, with the raw counters
  * behind a disclosure so the sheet stays readable for the operators who do
@@ -93,11 +100,13 @@ import { ZonesEditor } from "@/components/cameras/zones-editor";
  * The editor owns the stats read, which zone application shares.
  */
 function CameraDecodeSection({
+  alprMode,
   stats: s,
   read,
 }: {
   stats: CameraFrameStats | undefined;
   read: boolean;
+  alprMode: CameraConfig["alpr_mode"];
 }) {
   const [showCounters, setShowCounters] = useState(false);
   const p = decodeVerdictPresentation(s?.decode_verdict, read);
@@ -123,6 +132,9 @@ function CameraDecodeSection({
           {showCounters ? "Hide decode counters" : "Show decode counters"}
         </button>
       </div>
+      <p className="mt-1 text-xs text-muted-foreground" data-testid="alpr-mode">
+        Plate reading: {alprModeLabel(alprMode)}. Set from the cloud console
+      </p>
       <p className="mt-1 text-xs text-muted-foreground" data-testid="decode-summary">
         {decodeSummaryText(s?.decode_summary, read)}
       </p>
@@ -601,7 +613,8 @@ export function CameraEditor({
   const mutation = useMutation({
     mutationKey: saveKey(camera.id),
     mutationFn: ({ cfg, expected, expectedParking }: { cfg: CameraConfig; expected?: string; expectedParking?: string }) =>
-      upsertCamera(cfg, expected, expectedParking),
+      // The mode is set from the cloud console: never part of a save body.
+      upsertCamera(withoutAlprMode(cfg), expected, expectedParking),
     onMutate: () => markZoneSave(camera.id),
     onSuccess: () => {
       if (!isNew) toast.success("Camera saved");
@@ -960,7 +973,7 @@ export function CameraEditor({
         ) : null}
 
         {isNew ? null : (
-          <CameraDecodeSection stats={statsQ.data?.body} read={statsQ.isSuccess} />
+          <CameraDecodeSection alprMode={camera.alpr_mode} stats={statsQ.data?.body} read={statsQ.isSuccess} />
         )}
 
         {restartRequired ? (

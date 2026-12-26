@@ -40,6 +40,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { FleetManagedBadge } from "@/components/fleet-managed-badge";
 import {
+  alprModeLabel,
   analysisStreamLabel,
   decodeSummaryText,
 } from "@/lib/decodeCapacity";
@@ -351,6 +352,9 @@ function CameraRow({
               Analysis: {analysis}
             </span>
           ) : null}
+          <span className="text-[11px] text-muted-foreground">
+            Plate reading: {alprModeLabel(camera.alpr_mode)}. Set from the cloud console
+          </span>
         </div>
       </td>
       <td className="px-3 py-2">
