@@ -18,7 +18,8 @@
 
 use anyhow::{anyhow, Context, Result};
 use nexus_cloud_client::{
-    generate_keypair_and_csr, generate_server_keypair_and_csr, EnrollmentClient, EnrollmentRequest,
+    generate_keypair_and_csr, generate_server_keypair_and_csr, prove_key, EnrollmentClient,
+    EnrollmentRequest,
 };
 use nexus_config::Config;
 use nexus_store::cloud::CloudEnrollment;
@@ -223,6 +224,10 @@ pub async fn perform_enrollment(
     let fingerprint = compute_fingerprint(&csr.csr_pem);
     info!(fingerprint = %fingerprint, "derived hardware fingerprint");
 
+    // 2b. An enrolled box says which core it already is (BUG-424).
+    let (previous_cert_pem, previous_key_proof_pem) =
+        previous_enrollment(store, code).await.unzip();
+
     // 3. POST.
     let client = EnrollmentClient::new(cloud_host);
     let req = EnrollmentRequest {
@@ -232,6 +237,8 @@ pub async fn perform_enrollment(
         server_csr_pem: Some(server_csr.csr_pem.clone()),
         server_dns_sans: server_dns_sans.clone(),
         server_ip_sans: server_ip_sans.iter().map(|ip| ip.to_string()).collect(),
+        previous_cert_pem,
+        previous_key_proof_pem,
     };
     let resp = client
         .enroll(&req)
@@ -320,6 +327,24 @@ pub async fn perform_enrollment(
         .await
         .context("reset the talk-down fleet library")?;
     Ok(persisted)
+}
+
+/// The certificate of this box's current enrollment, with proof that the box
+/// holds its key. The fingerprint is new at every enrollment, so without this
+/// the cloud takes an enrolled box for new hardware and adds a second core.
+///
+/// `None` when the box is not enrolled. A failure is also `None`: enrolling as
+/// new hardware beats refusing to enroll.
+async fn previous_enrollment(store: &Store, code: &str) -> Option<(String, String)> {
+    let previous = store
+        .get_cloud_enrollment()
+        .await
+        .inspect_err(|e| warn!(error = %e, "cannot read the previous enrollment"))
+        .ok()??;
+    let proof = prove_key(&previous.private_key_pem, code)
+        .inspect_err(|e| warn!(error = %e, "cannot prove the previous enrollment"))
+        .ok()?;
+    Some((previous.cert_pem, proof))
 }
 
 fn hostname_or(default: &str) -> String {
@@ -442,5 +467,70 @@ mod restart_tests {
             body.contains("systemctl restart nexus-engine"),
             "do_engine_restart does not restart nexus-engine: {body}"
         );
+    }
+}
+
+#[cfg(test)]
+mod previous_enrollment_tests {
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// BUG-424: the first enrollment has nothing to prove. The second, on the
+    /// same box, sends the first one's certificate and a proof made with a key
+    /// other than the new one, and a key it cannot read does not stop it.
+    #[tokio::test]
+    async fn an_enrolled_box_proves_which_core_it_is() {
+        std::env::set_var("NEXUS_TIME_SYNC_OVERRIDE", "allow_unsynced");
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(&nexus_config::StoreConfig {
+            url: format!("sqlite://{}/store.db?mode=rwc", tmp.path().display()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let cloud = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/enroll"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "cert_pem": "issued-leaf",
+                "ca_chain_pem": "ca",
+                "entitlement_jwt": "jwt",
+                "gateway_url": "wss://gateway.test/v1/tunnel",
+                "core_id": "core-1",
+            })))
+            .mount(&cloud)
+            .await;
+
+        let host = cloud.uri();
+        let enroll = |code: &'static str| {
+            perform_enrollment(&store, code, &host, Some("box"), false, 30, None)
+        };
+        let first = enroll("CODE-1").await.unwrap();
+        let second = enroll("CODE-2").await.unwrap();
+        assert_ne!(first.private_key_pem, second.private_key_pem);
+        store
+            .set_cloud_enrollment(&CloudEnrollment {
+                private_key_pem: "not a key".into(),
+                ..second
+            })
+            .await
+            .unwrap();
+        enroll("CODE-3").await.expect("still enrolls");
+
+        let sent: Vec<EnrollmentRequest> = cloud
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.body_json().unwrap())
+            .collect();
+        assert_eq!(sent[0].previous_cert_pem, None);
+        assert_eq!(sent[0].previous_key_proof_pem, None);
+        assert_eq!(sent[1].previous_cert_pem.as_deref(), Some("issued-leaf"));
+        let proof = sent[1].previous_key_proof_pem.as_deref().unwrap();
+        assert!(proof.contains("BEGIN CERTIFICATE REQUEST"), "{proof}");
+        assert_eq!(sent[2].previous_cert_pem, None);
+        assert_eq!(sent[2].previous_key_proof_pem, None);
     }
 }

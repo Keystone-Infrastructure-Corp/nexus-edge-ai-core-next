@@ -51,6 +51,8 @@ async fn enroll_roundtrips_against_canonical_cloud_shape() {
         server_csr_pem: None,
         server_dns_sans: Vec::new(),
         server_ip_sans: Vec::new(),
+        previous_cert_pem: None,
+        previous_key_proof_pem: None,
     };
 
     let resp = client.enroll(&req).await.expect("enrollment succeeds");
@@ -87,6 +89,8 @@ async fn enroll_surfaces_server_error_payload() {
             server_csr_pem: None,
             server_dns_sans: Vec::new(),
             server_ip_sans: Vec::new(),
+            previous_cert_pem: None,
+            previous_key_proof_pem: None,
         })
         .await
         .expect_err("non-2xx surfaces");
@@ -134,6 +138,8 @@ async fn enroll_handles_forward_compat_actor_token_key_bundle() {
             server_csr_pem: None,
             server_dns_sans: Vec::new(),
             server_ip_sans: Vec::new(),
+            previous_cert_pem: None,
+            previous_key_proof_pem: None,
         })
         .await
         .expect("enrollment succeeds");

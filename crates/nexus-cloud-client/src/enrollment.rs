@@ -62,6 +62,15 @@ pub struct EnrollmentRequest {
     /// that fails to round-trip.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub server_ip_sans: Vec<String>,
+    /// BUG-424 — the mTLS certificate from this box's previous enrollment, so
+    /// the cloud can keep its core instead of adding a second one. Omitted on
+    /// a box that is not enrolled; older clouds ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_cert_pem: Option<String>,
+    /// BUG-424 — proof that the box holds that certificate's key. See
+    /// [`crate::csr::prove_key`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_key_proof_pem: Option<String>,
 }
 
 /// Enrollment response. The engine writes each PEM field to a separate
