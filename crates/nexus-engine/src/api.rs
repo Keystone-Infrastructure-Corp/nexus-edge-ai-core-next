@@ -6204,7 +6204,7 @@ fn is_valid_handle(s: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::cold_read_cache::CacheJobs;
     use crate::storage_safety::{WatermarkLevel, WatermarkSignal};
     use axum::body::to_bytes;
@@ -6697,7 +6697,7 @@ mod tests {
 
     /// The state [`build_test_router_full`] routes, for a test that must
     /// hold one of its handles before the router takes it.
-    async fn build_test_state(
+    pub(crate) async fn build_test_state(
         admin_secret: Option<&[u8]>,
     ) -> (
         super::ApiState,
