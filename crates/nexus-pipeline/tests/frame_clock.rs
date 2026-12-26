@@ -113,6 +113,8 @@ struct Recording {
     inflight_bytes: Option<u64>,
     closed: Mutex<Vec<DateTime<Utc>>>,
     resized: AtomicUsize,
+    /// The frame size of each resize request.
+    resized_to: Mutex<Vec<(u32, u32)>>,
     last_opened: Mutex<Option<ClipId>>,
     /// The clip whose media ended on a stream epoch change.
     epoch_ended: Mutex<Option<ClipId>>,
@@ -176,12 +178,8 @@ impl ClipRecorder for Recording {
         "recording"
     }
 
-    fn resize_camera_rgb_tap(
-        &self,
-        _id: CameraId,
-        _w: u32,
-        _h: u32,
-    ) -> Result<bool, RecorderError> {
+    fn resize_camera_rgb_tap(&self, _id: CameraId, w: u32, h: u32) -> Result<bool, RecorderError> {
+        self.resized_to.lock().push((w, h));
         self.resized.fetch_add(1, Ordering::Relaxed);
         Ok(self.rebuild_on_resize)
     }
@@ -304,6 +302,8 @@ struct Outcome {
     closed: Vec<DateTime<Utc>>,
     /// Supervisor-frame resize requests made by the time frame `i` was tracked.
     resized: Vec<usize>,
+    /// The frame size of each supervisor-frame resize request.
+    resized_to: Vec<(u32, u32)>,
     /// Frames each detector was asked about.
     high_res: Vec<usize>,
     low_res: Vec<usize>,
@@ -391,6 +391,7 @@ async fn run(s: Scenario) -> Outcome {
         inflight_bytes: s.inflight_bytes,
         closed: Mutex::new(Vec::new()),
         resized: AtomicUsize::new(0),
+        resized_to: Mutex::new(Vec::new()),
         last_opened: Mutex::new(None),
         epoch_ended: Mutex::new(None),
     });
@@ -497,6 +498,7 @@ async fn run(s: Scenario) -> Outcome {
     let opened = recorder.opened.lock().clone();
     let open_attempts = recorder.open_attempts.lock().clone();
     let closed = recorder.closed.lock().clone();
+    let resized_to = recorder.resized_to.lock().clone();
     let high_res = high.seen.lock().clone();
     let low_res = low.map(|d| d.seen.lock().clone()).unwrap_or_default();
     Outcome {
@@ -507,6 +509,7 @@ async fn run(s: Scenario) -> Outcome {
         open_attempts,
         closed,
         resized,
+        resized_to,
         high_res,
         low_res,
     }
@@ -1008,4 +1011,23 @@ async fn crowd_downscale_windows_are_held_in_capture_time() {
         [0, 0, 0, 1, 1, 1],
         "one supervisor-frame resize, on frame 3"
     );
+    assert_eq!(o.resized_to, [nexus_pipeline::supervisor_frame_for(W)]);
+}
+
+/// SPEC-252: under a sustained crowd a plate camera's supervisor frame is
+/// asked to stay at the 1536 rung, whatever narrower width is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plate_camera_is_not_downscaled_below_the_rung_under_a_crowd() {
+    let clock = Clock::new(10_000, 0, &[]);
+    let mut s = Scenario::new(&clock, vec![20; 6], Bytetrack);
+    s.behavior = CameraBehavior {
+        alpr_mode: nexus_config::AlprMode::Shadow,
+        supervisor_downscale_crowded_threshold: Some(1),
+        supervisor_downscale_sustained_secs: Some(30),
+        supervisor_downscale_to_width: Some(W),
+        ..Default::default()
+    };
+    let o = run(s).await;
+    assert_eq!(o.resized, [0, 0, 0, 1, 1, 1], "the crowd state still flips");
+    assert_eq!(o.resized_to, [nexus_pipeline::supervisor_frame_for(1536)]);
 }

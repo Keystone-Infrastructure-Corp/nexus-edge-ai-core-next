@@ -1153,7 +1153,10 @@ async fn run_camera(
                 let want_supervisor_downscale =
                     supervisor_hysteresis.observe(tracked.len(), frame.captured_mono);
                 if want_supervisor_downscale != supervisor_downscaled {
-                    if let Some(downscale_w) = cfg.behavior.supervisor_downscale_to_width {
+                    // SPEC-252: the effective width, never under the plate rung.
+                    if let Some(downscale_w) =
+                        cfg.behavior.effective_supervisor_downscale_to_width()
+                    {
                         let (target_w, target_h) = if want_supervisor_downscale {
                             crate::source::supervisor_frame_for(downscale_w)
                         } else {

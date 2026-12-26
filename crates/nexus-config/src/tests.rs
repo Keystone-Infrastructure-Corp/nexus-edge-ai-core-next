@@ -1668,6 +1668,29 @@ fn alpr_shadow_analyses_at_1536_whatever_long_distance_says() {
     );
 }
 
+/// SPEC-252: the 1536 rung is a floor for the crowd downscale while the ALPR
+/// mode is not off; with the mode off the stored width is read as it is.
+#[test]
+fn alpr_keeps_the_crowd_downscale_at_or_above_the_1536_rung() {
+    let width = |alpr_mode, stored| {
+        CameraBehavior {
+            alpr_mode,
+            supervisor_downscale_to_width: stored,
+            ..CameraBehavior::default()
+        }
+        .effective_supervisor_downscale_to_width()
+    };
+    for stored in [None, Some(640), Some(1536), Some(1920)] {
+        assert_eq!(width(AlprMode::Off, stored), stored, "off {stored:?}");
+    }
+    for mode in [AlprMode::Shadow, AlprMode::Live] {
+        assert_eq!(width(mode, None), None, "{mode:?}");
+        assert_eq!(width(mode, Some(640)), Some(1536), "{mode:?}");
+        assert_eq!(width(mode, Some(1536)), Some(1536), "{mode:?}");
+        assert_eq!(width(mode, Some(1920)), Some(1920), "{mode:?}");
+    }
+}
+
 /// SPEC-252: while the ALPR mode is not off the camera analyses its main
 /// stream; the stored substream is kept and used again once the mode is off.
 #[test]

@@ -281,7 +281,9 @@ pub struct CameraBehavior {
     /// the supervisor re-spawns its `FrameSource` against the new
     /// shared RGB stream. Set together with the threshold +
     /// sustained-secs knobs above to enable. `None` disables.
-    /// Typical pairing: 960 → 640 or 1280 → 960.
+    /// Typical pairing: 960 → 640 or 1280 → 960. While `alpr_mode` is not
+    /// off a width under 1536 is read as 1536
+    /// ([`Self::effective_supervisor_downscale_to_width`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supervisor_downscale_to_width: Option<u32>,
     /// M_TILE_REINFER (G1) — opt-in cascaded re-inference on a small
@@ -456,6 +458,19 @@ impl CameraBehavior {
             tiling.supervisor_width = Some(LONG_DISTANCE_SUPERVISOR_WIDTH);
         }
         tiling
+    }
+
+    /// SPEC-252 — `supervisor_downscale_to_width` as the supervisor should
+    /// read it: while the ALPR mode is not off the crowd downscale never
+    /// takes the frame below the 1536 rung, so a narrower stored width is
+    /// raised to it. Never changes `self`.
+    pub fn effective_supervisor_downscale_to_width(&self) -> Option<u32> {
+        let floor = if self.alpr_mode.is_off() {
+            0
+        } else {
+            LONG_DISTANCE_SUPERVISOR_WIDTH
+        };
+        self.supervisor_downscale_to_width.map(|w| w.max(floor))
     }
 
     fn tiling_without_alpr(&self, detector_width: u32, effective_kind: &str) -> EffectiveTiling {
