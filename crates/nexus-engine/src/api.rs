@@ -334,6 +334,9 @@ pub struct ApiState {
     /// SPEC-252 — the plate pipeline worker, read by the camera stats for
     /// whether it runs and why not.
     pub alpr_handle: crate::alpr_worker::AlprHandle,
+    /// SPEC-253 — the org's plate key, removed by the enrolment handlers in
+    /// `crate::admin_cloud`.
+    pub plate_keys: Arc<crate::plate_key::PlateKeyStore>,
 }
 
 pub fn router(state: ApiState) -> Router {
@@ -6842,6 +6845,7 @@ pub(crate) mod tests {
             // an empty anchor list, which is the documented behaviour
             // for "no persisted map yet".
             state_dir: dir.path().to_path_buf(),
+            plate_keys: Arc::new(crate::plate_key::PlateKeyStore::load(dir.path())),
             // No supervisors running under the unit-test app, so
             // the clear registry is just a satisfied dependency —
             // bumping it is a no-op without a polling consumer.

@@ -2,6 +2,7 @@
 //! folder, never the database, a config file, a log line or the bundle.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use nexus_alpr::PlateKey;
@@ -41,6 +42,7 @@ pub struct PlateKeyStore {
     dir: PathBuf,
     /// Held across a whole install so two installs never share the temp file.
     key: Mutex<Option<Arc<PlateKey>>>,
+    removals: AtomicU64,
 }
 
 impl PlateKeyStore {
@@ -69,6 +71,7 @@ impl PlateKeyStore {
         Self {
             dir: state_dir.to_path_buf(),
             key: Mutex::new(key.map(Arc::new)),
+            removals: AtomicU64::new(0),
         }
     }
 
@@ -79,6 +82,13 @@ impl PlateKeyStore {
     /// 0 for no key.
     pub fn version(&self) -> u32 {
         self.key.lock().as_ref().map_or(0, |k| k.version)
+    }
+
+    /// How often [`Self::remove`] ran. Two orgs' keys can share a version, so
+    /// this, not the version, tells a sighting of a removed key. Read it
+    /// before [`Self::current`].
+    pub fn removals(&self) -> u64 {
+        self.removals.load(Ordering::SeqCst)
     }
 
     /// Validates, writes the file (0600 from creation), then swaps the key
@@ -116,15 +126,19 @@ impl PlateKeyStore {
         Ok(())
     }
 
-    /// Deletes the file and forgets the key; no file is not an error.
-    #[cfg_attr(not(test), allow(dead_code))] // the un-enrolment paths call it (SPEC-253)
+    /// Forgets the key and deletes the file, a crashed install's temporary
+    /// one too; no file is not an error.
     pub fn remove(&self) -> std::io::Result<()> {
         let mut held = self.key.lock();
         *held = None;
-        match std::fs::remove_file(self.dir.join(FILE)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
+        self.removals.fetch_add(1, Ordering::SeqCst);
+        for name in [FILE, TMP] {
+            match std::fs::remove_file(self.dir.join(name)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
         }
+        Ok(())
     }
 }
 
@@ -301,7 +315,8 @@ pub(crate) mod tests {
         store
             .install(&update(2, &hmac(1), &seal_public(1)))
             .unwrap();
-        assert_eq!(files(dir.path()), vec![FILE.to_string()]);
+        // A crashed install's temporary file holds a key too.
+        std::fs::write(dir.path().join(TMP), "{}").unwrap();
         store.remove().unwrap();
         assert!(store.current().is_none());
         assert_eq!(files(dir.path()), Vec::<String>::new());

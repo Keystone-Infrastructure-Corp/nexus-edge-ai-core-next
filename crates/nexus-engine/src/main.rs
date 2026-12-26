@@ -1760,7 +1760,7 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
             panic_watermark_pct: effective_panic_pct,
         },
         alpr_handle.clone(),
-        plate_keys,
+        plate_keys.clone(),
         plate_uplink,
     );
 
@@ -1970,6 +1970,7 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
         reid_stats: reid_stats.clone(),
         talkdown: talkdown::session::TalkdownSessions::with_library(talkdown_library),
         alpr_handle: alpr_handle.clone(),
+        plate_keys,
     };
 
     // M-Admin Phase 1B — start the registry eviction sweep. Holds

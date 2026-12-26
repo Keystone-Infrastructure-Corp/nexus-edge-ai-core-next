@@ -26,6 +26,7 @@ use nexus_store::cloud::CloudEnrollment;
 use nexus_store::Store;
 use tracing::{info, warn};
 
+use crate::plate_key::PlateKeyStore;
 use crate::time_sync;
 
 /// CLI args for `nexus-engine enroll`.
@@ -84,6 +85,7 @@ pub async fn run_enroll(cfg: &Config, args: &EnrollArgs) -> Result<()> {
         args.keep_history,
         args.history_days,
         None,
+        &PlateKeyStore::load(&cfg.runtime.state_dir),
     )
     .await?;
     // Banner. Use eprintln so it shows up even if telemetry is
@@ -166,12 +168,17 @@ fn restart_engine() -> Result<()> {
 /// `library` is the running engine's talk-down library, if any: its lock is
 /// held around the library reset so an in-flight fleet push cannot undo it.
 ///
+/// `plate_keys` is the running engine's plate key store, or one opened on the
+/// same state folder: the previous org's key and spooled sightings are removed.
+///
 /// # Errors
 ///
 /// * Time-sync gate fails (clock not synced, no `NEXUS_TIME_SYNC_OVERRIDE`).
 /// * CSR generation fails.
 /// * Cloud-side `/v1/enroll` returns a non-2xx status or a malformed body.
+/// * The previous org's plate key or spool cannot be removed.
 /// * Persisting the `cloud_enrollment` row fails.
+#[allow(clippy::too_many_arguments)]
 pub async fn perform_enrollment(
     store: &Store,
     code: &str,
@@ -180,6 +187,7 @@ pub async fn perform_enrollment(
     keep_history: bool,
     history_days: u32,
     library: Option<&crate::talkdown::library::Library>,
+    plate_keys: &PlateKeyStore,
 ) -> Result<CloudEnrollment> {
     // Phase 1.15 — refuse to enroll a box whose clock isn't synced.
     // The actor_token verifier has a ±30 s skew window; a freshly
@@ -312,6 +320,10 @@ pub async fn perform_enrollment(
              browser TLS warning until the cloud is upgraded to v0.1.36+)"
         );
     }
+    // After the cloud accepted, so a refused code costs nothing; before the row
+    // is stored, so a failure leaves the box in the old org, and a tunnel that
+    // starts on the row cannot have its new key removed.
+    remove_plate_data(store, plate_keys).await?;
     store
         .set_cloud_enrollment(&persisted)
         .await
@@ -327,6 +339,18 @@ pub async fn perform_enrollment(
         .await
         .context("reset the talk-down fleet library")?;
     Ok(persisted)
+}
+
+/// Removes the org's plate key and spooled sightings (SPEC-253). The key goes
+/// first: a sighting the plate worker still writes meanwhile is then cleared
+/// with the rest, or refused by the worker.
+pub async fn remove_plate_data(store: &Store, plate_keys: &PlateKeyStore) -> Result<()> {
+    plate_keys.remove().context("remove the plate key")?;
+    store
+        .plate_spool_clear()
+        .await
+        .context("clear the plate spool")?;
+    Ok(())
 }
 
 /// The certificate of this box's current enrollment, with proof that the box
@@ -471,40 +495,108 @@ mod restart_tests {
 }
 
 #[cfg(test)]
-mod previous_enrollment_tests {
+pub(crate) mod previous_enrollment_tests {
     use super::*;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn open_store(dir: &std::path::Path) -> Store {
+        Store::open(&nexus_config::StoreConfig {
+            url: format!("sqlite://{}/store.db?mode=rwc", dir.display()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+    }
+
+    /// A cloud that answers every enrollment with `status`, and with a
+    /// complete bundle.
+    pub(crate) async fn cloud(status: u16) -> MockServer {
+        std::env::set_var("NEXUS_TIME_SYNC_OVERRIDE", "allow_unsynced");
+        let cloud = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/enroll"))
+            .respond_with(
+                ResponseTemplate::new(status).set_body_json(serde_json::json!({
+                    "cert_pem": "issued-leaf",
+                    "ca_chain_pem": "ca",
+                    "entitlement_jwt": "jwt",
+                    "gateway_url": "wss://gateway.test/v1/tunnel",
+                    "core_id": "core-1",
+                })),
+            )
+            .mount(&cloud)
+            .await;
+        cloud
+    }
+
+    /// Installs a plate key and spools one sighting (SPEC-253).
+    async fn hold_plate_data(store: &Store, keys: &PlateKeyStore) {
+        use crate::plate_key::tests::{hmac, seal_public, update};
+        keys.install(&update(1, &hmac(1), &seal_public(1))).unwrap();
+        store
+            .plate_spool_upsert(&crate::plate_uplink::tests::item("s-1", 1))
+            .await
+            .unwrap();
+    }
+
+    /// SPEC-253: a box that enrolls again may belong to another org. A refused
+    /// attempt leaves the box in the old one, so it costs neither.
+    #[tokio::test]
+    async fn only_an_accepted_re_enrollment_removes_the_plate_key_and_the_spool() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = open_store(tmp.path()).await;
+        let keys = PlateKeyStore::load(tmp.path());
+        let enroll = |host: String| {
+            let (store, keys) = (&store, &keys);
+            async move {
+                perform_enrollment(store, "CODE", &host, Some("box"), false, 30, None, keys).await
+            }
+        };
+        let accepting = cloud(200).await;
+        enroll(accepting.uri()).await.unwrap();
+        hold_plate_data(&store, &keys).await;
+
+        enroll(cloud(403).await.uri()).await.unwrap_err();
+        assert_eq!(keys.version(), 1);
+        assert_eq!(store.plate_spool_oldest(10).await.unwrap().len(), 1);
+
+        enroll(accepting.uri()).await.unwrap();
+        assert!(keys.current().is_none());
+        assert!(!tmp.path().join("plate-key.json").exists());
+        assert_eq!(store.plate_spool_oldest(10).await.unwrap(), Vec::new());
+    }
+
+    /// SPEC-253: no new enrollment is stored beside a key file that is still
+    /// there.
+    #[tokio::test]
+    async fn a_plate_key_that_cannot_be_removed_fails_the_enrollment() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = open_store(tmp.path()).await;
+        // A folder in the file's place cannot be deleted as a file.
+        std::fs::create_dir(tmp.path().join("plate-key.json")).unwrap();
+        let keys = PlateKeyStore::load(tmp.path());
+        let host = cloud(200).await.uri();
+        let err = perform_enrollment(&store, "CODE", &host, Some("box"), false, 30, None, &keys)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("plate key"), "{err:#}");
+        assert!(store.get_cloud_enrollment().await.unwrap().is_none());
+    }
 
     /// BUG-424: the first enrollment has nothing to prove. The second, on the
     /// same box, sends the first one's certificate and a proof made with a key
     /// other than the new one, and a key it cannot read does not stop it.
     #[tokio::test]
     async fn an_enrolled_box_proves_which_core_it_is() {
-        std::env::set_var("NEXUS_TIME_SYNC_OVERRIDE", "allow_unsynced");
         let tmp = tempfile::TempDir::new().unwrap();
-        let store = Store::open(&nexus_config::StoreConfig {
-            url: format!("sqlite://{}/store.db?mode=rwc", tmp.path().display()),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-        let cloud = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/enroll"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "cert_pem": "issued-leaf",
-                "ca_chain_pem": "ca",
-                "entitlement_jwt": "jwt",
-                "gateway_url": "wss://gateway.test/v1/tunnel",
-                "core_id": "core-1",
-            })))
-            .mount(&cloud)
-            .await;
+        let store = open_store(tmp.path()).await;
+        let cloud = cloud(200).await;
+        let keys = PlateKeyStore::load(tmp.path());
 
         let host = cloud.uri();
         let enroll = |code: &'static str| {
-            perform_enrollment(&store, code, &host, Some("box"), false, 30, None)
+            perform_enrollment(&store, code, &host, Some("box"), false, 30, None, &keys)
         };
         let first = enroll("CODE-1").await.unwrap();
         let second = enroll("CODE-2").await.unwrap();
