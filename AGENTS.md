@@ -178,6 +178,20 @@ integer widths; after touching them, run CI's clippy in a Linux container before
 4. **Vault:** none here. ADR-, SPEC- or BUG-worthy changes get a record in the cloud
    repo's `.obsidian-vault/` in the same PR pair; follow `nexus-vault`.
 
+## Factory builds
+
+- Factory work orders are issues labelled `factory:<size>` and `spec:SPEC-NNN`. Specs for
+  this repository live in the cloud vault, which a factory runner here cannot read, so edge
+  specs normally build locally (`factory:large`). A `factory:small` edge work order must
+  carry its full task in the issue body.
+- An Actions build runs in a read-only `build` job and hands back a bundle. A controller job
+  on `main` delivers it through the recovery journal as `nexus-factory-writer[bot]`. All run
+  state lives in nexus-home, never in this repository.
+- This repository is public: a build's bundle and handoff artifacts are downloadable by any
+  signed-in GitHub user for their one-day retention (owner ruling 2026-12-25).
+- The canonical workflow is nexus-home's `ci/.github/workflows/claude.yml`. Change it there,
+  never here; the copy here is byte-identical.
+
 ## Field notes
 
 Before debugging env, CI or test trouble, scan `.agents/memory/INDEX.md`; record a new
