@@ -3384,7 +3384,8 @@ struct CameraFrameStatsView {
 /// stream. Information only: nothing is refused on it.
 #[derive(Debug, serde::Serialize)]
 struct AlprStatsView {
-    mode: nexus_config::AlprMode,
+    /// `null` when the camera's saved row was not read: unknown never reads as off.
+    mode: Option<nexus_config::AlprMode>,
     available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     unavailable_reason: Option<&'static str>,
@@ -3395,7 +3396,7 @@ struct AlprStatsView {
 }
 
 fn alpr_stats_view(
-    mode: nexus_config::AlprMode,
+    mode: Option<nexus_config::AlprMode>,
     available: Result<(), &'static str>,
     projected_binding_pct: Option<f32>,
 ) -> AlprStatsView {
@@ -3534,13 +3535,14 @@ const ZONES_READ_ERROR: ZonesReceipt = ZonesReceipt::ReadError {
     error_code: (),
 };
 
-/// A camera's (`zones_runtime`, `parking_runtime`, `long_distance`, ALPR mode
-/// not off), all from one read of its saved row.
+/// A camera's (`zones_runtime`, `parking_runtime`, `long_distance`, ALPR
+/// mode), all from one read of its saved row; the mode is `None` when the row
+/// was not read.
 type SavedRow = (
     ZonesReceipt,
     ZonesReceipt,
     LongDistanceView,
-    nexus_config::AlprMode,
+    Option<nexus_config::AlprMode>,
 );
 
 /// The [`SavedRow`] of a camera whose saved row could not be read.
@@ -3549,7 +3551,7 @@ fn saved_row_read_error(s: &ApiState) -> SavedRow {
         ZONES_READ_ERROR,
         ZONES_READ_ERROR,
         long_distance_view(&s.current_inference_model, &s.inference_router, None),
-        nexus_config::AlprMode::Off,
+        None,
     )
 }
 
@@ -3587,7 +3589,7 @@ async fn saved_rows(
                 ZonesReceipt::Read(receipt),
                 ZonesReceipt::Read(parking),
                 long_distance_view(&s.current_inference_model, &s.inference_router, Some(cam)),
-                cam.behavior.alpr_mode,
+                Some(cam.behavior.alpr_mode),
             ),
         )
     });
@@ -3652,7 +3654,7 @@ fn build_camera_stats_view(
             None,
             None,
             long_distance_view(&s.current_inference_model, &s.inference_router, None),
-            nexus_config::AlprMode::Off,
+            None,
         ),
     };
     // Absent (camera has no RGB tap, or none of its frames have reached the
@@ -3671,7 +3673,7 @@ fn build_camera_stats_view(
     );
     // SPEC-252 — the main stream is read on purpose, for plates.
     let analysis = analysis.map(|mut a| {
-        if !alpr.is_off() && a.mode == "mainstream" {
+        if alpr.is_some_and(|m| !m.is_off()) && a.mode == "mainstream" {
             a.reason = Some("alpr".into());
         }
         a
@@ -11756,12 +11758,12 @@ mod tests {
     fn alpr_stats_are_over_the_ceiling_at_the_oversubscribed_percent() {
         use crate::system_metrics::OVERSUBSCRIBED_PCT;
         use nexus_config::AlprMode;
-        let over = |pct| super::alpr_stats_view(AlprMode::Shadow, Ok(()), pct).over_ceiling;
+        let over = |pct| super::alpr_stats_view(Some(AlprMode::Shadow), Ok(()), pct).over_ceiling;
         assert!(over(Some(OVERSUBSCRIBED_PCT)));
         assert!(over(Some(OVERSUBSCRIBED_PCT + 5.0)));
         assert!(!over(Some(OVERSUBSCRIBED_PCT - 0.1)));
         assert!(!over(None));
-        let view = super::alpr_stats_view(AlprMode::Live, Ok(()), Some(42.0));
+        let view = super::alpr_stats_view(Some(AlprMode::Live), Ok(()), Some(42.0));
         assert_eq!(
             serde_json::to_value(&view).unwrap(),
             serde_json::json!({
@@ -12151,6 +12153,13 @@ mod tests {
                  read fails"
             );
         }
+        // SPEC-252 — nor is an unread ALPR mode reported as off.
+        let (one, row) = receipts(&app, id, "alpr").await;
+        assert_eq!(
+            (&one["mode"], &row["mode"]),
+            (&json!(null), &json!(null)),
+            "a failed read reported an ALPR mode"
+        );
 
         sqlx::query("ALTER TABLE cameras_away RENAME TO cameras")
             .execute(store.pool())
@@ -12186,6 +12195,12 @@ mod tests {
                 "{key}: a row this build cannot read hid the failed read"
             );
         }
+        assert_eq!(receipts(&app, id, "alpr").await.0["mode"], json!("off"));
+        assert_eq!(
+            receipts(&app, frameless, "alpr").await.0["mode"],
+            json!(null),
+            "a row this build cannot read reported an ALPR mode"
+        );
     }
 
     /// SPEC-093 — one camera's `long_distance` stats object from the single
