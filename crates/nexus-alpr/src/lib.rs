@@ -71,7 +71,8 @@ pub enum AlprError {
 }
 
 /// The org's plate key: the HMAC key for plate tokens and the public key
-/// plate text is sealed to. Its `Debug` prints the version only.
+/// plate text is sealed to. Its `Debug` prints the version only. Build one
+/// with [`PlateKey::new`], which refuses a key that could not seal.
 pub struct PlateKey {
     pub version: u32,
     pub hmac: zeroize::Zeroizing<[u8; 32]>,
@@ -80,14 +81,20 @@ pub struct PlateKey {
 }
 
 impl PlateKey {
+    /// Refuses version 0 and a `seal_public` that is not a P-256 point.
     /// Lets a crate without `zeroize` build one: pass a zeroed `hmac` and
     /// write the key into `self.hmac` in place, so no other copy is left.
-    pub fn new(version: u32, hmac: [u8; 32], seal_public: [u8; 65]) -> Self {
-        Self {
+    pub fn new(version: u32, hmac: [u8; 32], seal_public: [u8; 65]) -> Result<Self, AlprError> {
+        if version == 0 {
+            return Err(AlprError::Seal("key version 0"));
+        }
+        p256::PublicKey::from_sec1_bytes(&seal_public)
+            .map_err(|_| AlprError::Seal("key is not a valid P-256 point"))?;
+        Ok(Self {
             version,
             hmac: zeroize::Zeroizing::new(hmac),
             seal_public,
-        }
+        })
     }
 }
 
@@ -182,6 +189,21 @@ mod tests {
         ] {
             assert!(!shown.contains(&secret), "{shown}");
         }
+    }
+
+    #[test]
+    fn plate_key_new_refuses_a_key_that_cannot_seal() {
+        let golden = vectors::key().seal_public;
+        assert!(PlateKey::new(3, [1; 32], golden).is_ok());
+        assert!(matches!(
+            PlateKey::new(0, [1; 32], golden),
+            Err(AlprError::Seal(_))
+        ));
+        let off_the_curve: [u8; 65] = std::array::from_fn(|i| if i == 0 { 4 } else { i as u8 });
+        assert!(matches!(
+            PlateKey::new(3, [1; 32], off_the_curve),
+            Err(AlprError::Seal(_))
+        ));
     }
 
     #[test]

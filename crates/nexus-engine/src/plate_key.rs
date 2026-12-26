@@ -142,7 +142,8 @@ fn decode(version: u64, hmac_b64: &str, seal_public_b64: &str) -> Result<PlateKe
         .and_then(|bytes| bytes.try_into().ok())
         .filter(|bytes: &[u8; 65]| bytes[0] == 0x04)
         .ok_or(PlateKeyError::SealKey)?;
-    let mut key = PlateKey::new(version, [0; 32], seal_public);
+    let mut key =
+        PlateKey::new(version, [0; 32], seal_public).map_err(|_| PlateKeyError::SealKey)?;
     // Decoded straight into the zeroizing buffer, so no other copy exists.
     match b64.decode_slice(hmac_b64, &mut key.hmac[..]) {
         Ok(32) => Ok(key),
@@ -155,6 +156,9 @@ mod tests {
     use super::*;
     use base64::Engine;
 
+    const P256_G: &str = "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5";
+    const VECTORS_RECIPIENT: &str = "040217e617f0b6443928278f96999e69a23a4f2c152bdf6d6cdf66e5b80282d4ed194a7debcb97712d2dda3ca85aa8765a56f45fc758599652f2897c65306e5794";
+
     fn b64(bytes: &[u8]) -> String {
         base64::engine::general_purpose::STANDARD.encode(bytes)
     }
@@ -163,10 +167,15 @@ mod tests {
         (0..32).map(|i| i + seed).collect()
     }
 
+    /// A valid P-256 point: the base point G for an even seed, the golden
+    /// vectors' recipient key for an odd one.
     fn seal_public(seed: u8) -> Vec<u8> {
-        let mut key = vec![0x04];
-        key.extend((0..64).map(|i| i + seed));
-        key
+        hex::decode(if seed % 2 == 0 {
+            P256_G
+        } else {
+            VECTORS_RECIPIENT
+        })
+        .unwrap()
     }
 
     fn update(version: u64, hmac: &[u8], seal_public: &[u8]) -> PlateKeyUpdatePayload {
@@ -234,6 +243,8 @@ mod tests {
             .unwrap();
         let mut not_uncompressed = seal_public(9);
         not_uncompressed[0] = 0x02;
+        let mut off_the_curve = vec![0x04];
+        off_the_curve.extend(1..=64u8);
         let bad_b64 = PlateKeyUpdatePayload {
             hmac_key_b64: "not base64!".into(),
             ..update(5, &hmac(9), &seal_public(9))
@@ -249,6 +260,7 @@ mod tests {
                 update(5, &hmac(9), &seal_public(9)[..64]),
             ),
             ("not 0x04", update(5, &hmac(9), &not_uncompressed)),
+            ("off the curve", update(5, &hmac(9), &off_the_curve)),
             ("bad base64", bad_b64.clone()),
             ("version 0", update(0, &hmac(9), &seal_public(9))),
             (

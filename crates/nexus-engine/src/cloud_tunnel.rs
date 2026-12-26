@@ -5674,8 +5674,8 @@ mod heartbeat_ack_tests {
     ) -> nexus_cloud_protocol::v1::PlateKeyUpdatePayload {
         use base64::Engine;
         let b64 = base64::engine::general_purpose::STANDARD;
-        let mut seal_public = vec![0x04];
-        seal_public.extend(1..=64u8);
+        // The P-256 base point G: a valid public key.
+        let seal_public = hex::decode("046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5").unwrap();
         nexus_cloud_protocol::v1::PlateKeyUpdatePayload {
             key_version: version,
             hmac_key_b64: b64.encode(hmac),
