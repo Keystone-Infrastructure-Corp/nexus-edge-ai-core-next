@@ -30,7 +30,8 @@ pub struct TrackOutcome {
     pub text: Option<PlateText>,
     /// The consensus's mean winning share; 0 without a read.
     pub confidence: f32,
-    /// Recogniser calls spent on the track, with the tracks merged into it.
+    /// Recogniser calls spent since the vehicle's previous outcome, so a sum
+    /// over the outcomes of a take-over chain counts each call once.
     pub attempts: u32,
     /// The consensus passed over enough reads, so the track stopped being read.
     pub finished: bool,
@@ -42,7 +43,13 @@ pub struct TrackOutcome {
 struct TrackState {
     /// The ring key: tracks merged into one sighting share it.
     sighting: u64,
+    /// Seen with a detection at [`STABLE_AGE_FRAMES`] or more; only a stable
+    /// track is written to the ring.
+    stable: bool,
+    /// Cumulative recogniser calls; the attempt cap reads it.
     attempts: u32,
+    /// `attempts` as of the last outcome.
+    reported: u32,
     reads: Vec<crate::RawRead>,
     done: bool,
     /// Frames of the current wait; 0 before the first failed attempt.
@@ -104,8 +111,7 @@ impl AlprCamera {
         now: Instant,
     ) -> Vec<TrackOutcome> {
         // The text of an ended track goes with its state, narrow frames or not.
-        self.ended
-            .retain(|e| now.saturating_duration_since(e.at) < MERGE_WINDOW);
+        self.expire(now);
         if !frame_is_wide_enough(frame.width) {
             return Vec::new();
         }
@@ -113,7 +119,8 @@ impl AlprCamera {
 
         let vehicles: Vec<&TrackedObject> = tracked
             .iter()
-            .filter(|t| t.label.starts_with("vehicle"))
+            // A bicycle carries no plate.
+            .filter(|t| t.label.starts_with("vehicle") && t.label != "vehicle.bicycle")
             .collect();
         let gone: Vec<TrackId> = self
             .live
@@ -154,6 +161,7 @@ impl AlprCamera {
                 continue;
             };
             state.last_box = bbox;
+            state.stable |= t.age_frames >= STABLE_AGE_FRAMES;
             if let (Some(rgb), true) = (&rgb, t.age_frames >= STABLE_AGE_FRAMES) {
                 let job = Job {
                     rgb: rgb.as_slice(),
@@ -177,6 +185,13 @@ impl AlprCamera {
             .collect()
     }
 
+    /// Drops the ended tracks, with their text, that ended [`MERGE_WINDOW`]
+    /// or more before `now`.
+    pub fn expire(&mut self, now: Instant) {
+        self.ended
+            .retain(|e| now.saturating_duration_since(e.at) < MERGE_WINDOW);
+    }
+
     pub fn readiness(&self) -> ReadinessCounts {
         self.ring.counts()
     }
@@ -185,7 +200,9 @@ impl AlprCamera {
         self.next_sighting += 1;
         TrackState {
             sighting: self.next_sighting,
+            stable: false,
             attempts: 0,
+            reported: 0,
             reads: Vec::new(),
             done: false,
             wait_frames: 0,
@@ -241,15 +258,18 @@ impl AlprCamera {
                 state.entry = entry.merged(state.entry);
             }
         }
-        self.ring.write(state.sighting, state.entry);
+        if state.stable {
+            self.ring.write(state.sighting, state.entry);
+        }
         let outcome = TrackOutcome {
             track_id: id,
             text,
             confidence,
-            attempts: state.attempts,
+            attempts: state.attempts - state.reported,
             finished: state.done,
             read,
         };
+        state.reported = state.attempts;
         self.ended.push(Ended {
             state,
             at: now,
@@ -861,5 +881,64 @@ mod tests {
         sim.frame = frame(1024, true);
         sim.idle(700);
         assert!(sim.cam.ended.is_empty());
+    }
+
+    #[test]
+    fn a_track_that_ends_before_it_is_stable_is_not_counted() {
+        let mut sim = Sim::new(1536, true, 300.0, plate());
+        sim.track(1, VEHICLE, STABLE_AGE_FRAMES - 1);
+        assert_eq!(sim.cam.readiness().tracks, 0);
+    }
+
+    #[test]
+    fn a_stable_chain_whose_take_over_part_ends_young_counts_once() {
+        let mut sim = Sim::new(1536, true, 300.0, vec![read("7ABC123", 0.3)]);
+        sim.track(1, VEHICLE, 20);
+        sim.track(2, VEHICLE, 3);
+        assert_eq!(sim.cam.readiness().tracks, 1);
+    }
+
+    #[test]
+    fn expire_drops_ended_text_past_the_merge_window() {
+        let mut sim = Sim::new(1536, true, 300.0, plate());
+        sim.track(1, VEHICLE, 20);
+        let ended_at = sim.t0 + FRAME_DT * sim.n;
+        sim.cam.expire(ended_at + MERGE_WINDOW - FRAME_DT);
+        assert_eq!(sim.cam.ended.len(), 1);
+        sim.cam.expire(ended_at + MERGE_WINDOW);
+        assert!(sim.cam.ended.is_empty());
+    }
+
+    #[test]
+    fn attempts_over_a_taken_over_chain_add_up_to_the_recogniser_calls() {
+        let mut sim = Sim::new(1536, true, 300.0, vec![read("7ABC123", 0.3)]);
+        let first = sim.track(1, VEHICLE, 20);
+        let second = sim.track(2, VEHICLE, 100);
+        assert!(first.attempts > 0 && second.attempts > 0);
+        assert_eq!(first.attempts + second.attempts, sim.calls());
+    }
+
+    #[test]
+    fn a_bicycle_is_not_a_plate_vehicle() {
+        let mut sim = Sim::new(1536, true, 300.0, plate());
+        for age in 0..20 {
+            let mut bike = vehicle(1, age, VEHICLE);
+            bike.label = "vehicle.bicycle".to_string();
+            sim.step(&[bike]);
+        }
+        sim.step(&[]);
+        assert_eq!(sim.localiser_calls(), 0);
+        assert_eq!(sim.cam.readiness().tracks, 0);
+    }
+
+    #[test]
+    fn a_motorcycle_is_a_plate_vehicle() {
+        let mut sim = Sim::new(1536, true, 300.0, plate());
+        for age in 0..20 {
+            let mut moto = vehicle(1, age, VEHICLE);
+            moto.label = "vehicle.motorcycle".to_string();
+            sim.step(&[moto]);
+        }
+        assert!(sim.localiser_calls() > 0);
     }
 }

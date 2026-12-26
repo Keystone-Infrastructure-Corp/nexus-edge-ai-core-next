@@ -197,6 +197,8 @@ async fn run(
         // A track that got no update for `idle` ends here: the trailing
         // frame that would have ended it may have been dropped.
         for (id, camera) in &mut cameras {
+            // Ended text leaves memory at its window, frames or not.
+            camera.alpr.expire(std::time::Instant::now());
             if camera.last_frame.elapsed() >= idle {
                 let ended = camera.alpr.end_tracks(camera.last_mono).len();
                 if ended > 0 {

@@ -2193,6 +2193,8 @@ async fn delete_camera(
     // SPEC-088 — a deleted camera has no zone application left to report.
     s.frame_stats.zone_application().remove(id);
     s.frame_stats.parking_application().remove(id);
+    // SPEC-252: its plate pipeline state, whatever its mode was.
+    s.alpr_handle.forget(id);
     drop(saving);
     // Same channel as upsert — the reconciler diffs the live set
     // against the DB and stops the supervisor for any removed id.
@@ -7263,6 +7265,26 @@ mod tests {
         let res = app.oneshot(r).await.unwrap();
         assert_eq!(res.status(), StatusCode::NO_CONTENT);
         assert!(!file.exists());
+    }
+
+    /// SPEC-252: a deleted camera's plate pipeline state is forgotten, whatever
+    /// its mode was.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deleting_a_camera_forgets_its_alpr_state() {
+        let (mut state, store, _dir, _reg, _bus) = build_test_state(None).await;
+        state.alpr_handle = crate::alpr_worker::tests::handle_after_a_marker_pass().await;
+        let alpr = state.alpr_handle.clone();
+        assert!(alpr.readiness(1).is_some());
+        seed_onvif_camera(&store, 1, None).await;
+        let mut r = Request::builder()
+            .method(Method::DELETE)
+            .uri("/api/v1/cameras/1")
+            .body(Body::empty())
+            .unwrap();
+        r.extensions_mut().insert(ConnectInfo(loopback_peer()));
+        let res = super::router(state).oneshot(r).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        assert_eq!(alpr.readiness(1), None);
     }
 
     fn remote_peer() -> SocketAddr {
