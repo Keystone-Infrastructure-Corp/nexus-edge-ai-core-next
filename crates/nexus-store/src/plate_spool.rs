@@ -57,7 +57,9 @@ impl Store {
     }
 
     /// Oldest rows first. `revision` and `is_final` in `item` are the column
-    /// values.
+    /// values. A row whose `item_json` no longer parses (written by another
+    /// engine version, say) is deleted and skipped, so it cannot stall the
+    /// uplink; one warning reports how many were dropped.
     pub async fn plate_spool_oldest(&self, limit: u32) -> Result<Vec<SpoolRow>, StoreError> {
         let rows = sqlx::query(
             "SELECT sighting_id, revision, is_final, item_json FROM plate_spool
@@ -66,21 +68,34 @@ impl Store {
         .bind(i64::from(limit))
         .fetch_all(&self.pool)
         .await?;
-        rows.iter()
-            .map(|r| {
-                let revision = u64::try_from(r.get::<i64, _>("revision")).unwrap_or(0);
-                let is_final: bool = r.get("is_final");
-                let mut item: PlateSighting = serde_json::from_str(r.get("item_json"))?;
-                item.revision = revision;
-                item.is_final = is_final;
-                Ok(SpoolRow {
-                    sighting_id: r.get("sighting_id"),
-                    revision,
-                    is_final,
-                    item,
-                })
-            })
-            .collect()
+        let mut good = Vec::with_capacity(rows.len());
+        let mut bad = Vec::new();
+        for r in &rows {
+            let sighting_id: String = r.get("sighting_id");
+            let revision = u64::try_from(r.get::<i64, _>("revision")).unwrap_or(0);
+            let is_final: bool = r.get("is_final");
+            // Never the parse error: it can quote the row.
+            let Ok(mut item) = serde_json::from_str::<PlateSighting>(r.get("item_json")) else {
+                bad.push((sighting_id, revision));
+                continue;
+            };
+            item.revision = revision;
+            item.is_final = is_final;
+            good.push(SpoolRow {
+                sighting_id,
+                revision,
+                is_final,
+                item,
+            });
+        }
+        if !bad.is_empty() {
+            self.plate_spool_delete_sent(&bad).await?;
+            tracing::warn!(
+                dropped = bad.len(),
+                "plate spool: dropped rows that no longer parse"
+            );
+        }
+        Ok(good)
     }
 
     /// Deletes each `(sighting_id, revision)` only if the row is still at
@@ -325,6 +340,38 @@ mod tests {
         assert_eq!((rows[0].item.revision, rows[0].item.is_final), (5, true));
         assert_eq!((rows[1].revision, rows[1].is_final), (7, true));
         assert_eq!(store.plate_spool_finalise_open().await.expect("fin"), 0);
+    }
+
+    #[tokio::test]
+    async fn oldest_deletes_and_skips_a_row_that_no_longer_parses() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = open(dir.path()).await;
+        store
+            .plate_spool_upsert_at(&item("a", 1, false), 10)
+            .await
+            .expect("up");
+        sqlx::query(
+            "INSERT INTO plate_spool (sighting_id, revision, is_final, item_json, created_at_ms)
+             VALUES ('b', 1, 0, '{\"sighting_id\":\"b\"}', 20)",
+        )
+        .execute(store.pool())
+        .await
+        .expect("raw insert");
+        store
+            .plate_spool_upsert_at(&item("c", 1, false), 30)
+            .await
+            .expect("up");
+        let rows = store.plate_spool_oldest(10).await.expect("oldest");
+        assert_eq!(
+            rows.into_iter().map(|r| r.item).collect::<Vec<_>>(),
+            vec![item("a", 1, false), item("c", 1, false)]
+        );
+        let left: i64 = sqlx::query("SELECT COUNT(*) FROM plate_spool WHERE sighting_id = 'b'")
+            .fetch_one(store.pool())
+            .await
+            .expect("count")
+            .get(0);
+        assert_eq!(left, 0);
     }
 
     #[tokio::test]
