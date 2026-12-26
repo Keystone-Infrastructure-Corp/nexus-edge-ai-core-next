@@ -231,7 +231,7 @@ impl EntryKey {
             url: cam.ingest.url.to_string(),
             supervisor_dims: supervisor_dims_for(cam, &args.router, args.default_detector_width),
             codec: cam.ingest.codec,
-            analysis_url: cam.ingest.analysis_url.as_ref().map(ToString::to_string),
+            analysis_url: cam.effective_analysis_url().map(ToString::to_string),
             score_threshold: cam
                 .detector
                 .model_override
@@ -347,6 +347,8 @@ fn changed_behavior_field(started: &CameraBehavior, want: &CameraBehavior) -> Op
         recording_policy: _,
         // SPEC-089: names the saved policy; applied live with it.
         recording_policy_revision: _,
+        // SPEC-252: picks the stream and frame the camera is started on.
+        alpr_mode,
     } = want;
     let raw_tiling = !*long_distance_mode && !started.long_distance_mode;
 
@@ -389,6 +391,8 @@ fn changed_behavior_field(started: &CameraBehavior, want: &CameraBehavior) -> Op
         Some("tile_discovery_revisit_secs")
     } else if *long_distance_mode != started.long_distance_mode {
         Some("long_distance_mode")
+    } else if *alpr_mode != started.alpr_mode {
+        Some("alpr_mode")
     } else {
         None
     }
@@ -1021,7 +1025,7 @@ pub(crate) async fn apply_analysis_session(
 ) -> Option<AnalysisSession> {
     let cam_id = cam.id;
     let (sup_w, sup_h) = supervisor_dims;
-    let Some(analysis_url) = cam.ingest.analysis_url.as_ref() else {
+    let Some(analysis_url) = cam.effective_analysis_url() else {
         if let Err(e) = recorder.set_camera_analysis_ingester(
             cam_id,
             None,
@@ -1676,6 +1680,25 @@ mod tests {
             recorded, None,
             "a camera with no substream records no analysis URL"
         );
+    }
+
+    /// SPEC-252 — while the ALPR mode is not off the camera analyses its
+    /// main stream at the 1536 rung: the entry wants no substream, though one
+    /// is stored, and a start tears any substream session down.
+    #[tokio::test]
+    async fn an_alpr_camera_wants_its_main_stream_at_1536() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut shadow = cam(Some("http://10.0.0.5/sub"));
+        shadow.behavior.alpr_mode = nexus_config::AlprMode::Shadow;
+        let args = reconciler_args(Arc::new(RecordingRecorder::default()), dir.path(), &[]).await;
+        let want = EntryKey::wanted(&args, &shadow);
+        assert_eq!(want.analysis_url, None);
+        assert_eq!(want.supervisor_dims, (1536, 864));
+
+        let rec = RecordingRecorder::default();
+        let recorded = apply_analysis_session(&rec, &shadow, CodecKind::H264, (1536, 864)).await;
+        assert_eq!(rec.calls.lock().clone(), vec![(7, None, CodecKind::H264)]);
+        assert_eq!(recorded, None);
     }
 
     #[test]
@@ -6468,6 +6491,9 @@ mod tests {
                 b.tile_discovery_revisit_secs = Some(8)
             }),
             ("long_distance_mode", |b| b.long_distance_mode = true),
+            ("alpr_mode", |b| {
+                b.alpr_mode = nexus_config::AlprMode::Shadow
+            }),
         ];
 
         for (field, mutate) in mutations {
@@ -6648,7 +6674,7 @@ mod tests {
         cams: &'a [CameraConfig],
     ) -> Vec<(&'a CameraConfig, CodecKind, (u32, u32), bool)> {
         cams.iter()
-            .filter(|c| c.ingest.enabled && c.ingest.analysis_url.is_some())
+            .filter(|c| c.ingest.enabled && c.effective_analysis_url().is_some())
             .map(|c| {
                 let codec = c.ingest.codec.expect("test cameras pin their codec");
                 (

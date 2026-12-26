@@ -1832,6 +1832,10 @@ async fn upsert_camera(
         refuse_unrunnable_size(&s, &cam).map_err(|why| ApiError(StatusCode::BAD_REQUEST, why))?;
     }
     compare_and_set_recording_policy(before.as_ref(), &mut cam, expected.as_deref())?;
+    // SPEC-252 — only the cloud sets the ALPR mode; a local save keeps the stored one.
+    cam.behavior.alpr_mode = before
+        .as_ref()
+        .map_or(nexus_config::AlprMode::Off, |b| b.behavior.alpr_mode);
     commit_camera_write(
         &s,
         &headers,
@@ -2020,6 +2024,8 @@ async fn create_camera(
     // regardless, but zeroing here keeps the placeholder JSON
     // honest before the post-insert rewrite.
     cam.id = 0;
+    // SPEC-252 — only the cloud sets the ALPR mode.
+    cam.behavior.alpr_mode = nexus_config::AlprMode::Off;
     validate_analysis_url(&cam.ingest)?;
     cam.validate_finite()
         .and_then(|()| refuse_unrunnable_size(&s, &cam))
@@ -3490,9 +3496,9 @@ const ZONES_READ_ERROR: ZonesReceipt = ZonesReceipt::ReadError {
     error_code: (),
 };
 
-/// A camera's (`zones_runtime`, `parking_runtime`, `long_distance`), all from
-/// one read of its saved row.
-type SavedRow = (ZonesReceipt, ZonesReceipt, LongDistanceView);
+/// A camera's (`zones_runtime`, `parking_runtime`, `long_distance`, ALPR mode
+/// not off), all from one read of its saved row.
+type SavedRow = (ZonesReceipt, ZonesReceipt, LongDistanceView, bool);
 
 /// The [`SavedRow`] of a camera whose saved row could not be read.
 fn saved_row_read_error(s: &ApiState) -> SavedRow {
@@ -3500,6 +3506,7 @@ fn saved_row_read_error(s: &ApiState) -> SavedRow {
         ZONES_READ_ERROR,
         ZONES_READ_ERROR,
         long_distance_view(&s.current_inference_model, &s.inference_router, None),
+        false,
     )
 }
 
@@ -3537,6 +3544,7 @@ async fn saved_rows(
                 ZonesReceipt::Read(receipt),
                 ZonesReceipt::Read(parking),
                 long_distance_view(&s.current_inference_model, &s.inference_router, Some(cam)),
+                !cam.behavior.alpr_mode.is_off(),
             ),
         )
     });
@@ -3593,12 +3601,15 @@ fn build_camera_stats_view(
     recording_activity: Option<RecordingActivityView>,
 ) -> CameraFrameStatsView {
     // No saved row: a camera with frames that is not saved.
-    let (zones_runtime, parking_runtime, long_distance) = match row {
-        Some((zones, parking, long_distance)) => (Some(zones), Some(parking), long_distance),
+    let (zones_runtime, parking_runtime, long_distance, alpr) = match row {
+        Some((zones, parking, long_distance, alpr)) => {
+            (Some(zones), Some(parking), long_distance, alpr)
+        }
         None => (
             None,
             None,
             long_distance_view(&s.current_inference_model, &s.inference_router, None),
+            false,
         ),
     };
     // Absent (camera has no RGB tap, or none of its frames have reached the
@@ -3615,6 +3626,13 @@ fn build_camera_stats_view(
         &decode,
         analysis.as_ref(),
     );
+    // SPEC-252 — the main stream is read on purpose, for plates.
+    let analysis = analysis.map(|mut a| {
+        if alpr && a.mode == "mainstream" {
+            a.reason = Some("alpr".into());
+        }
+        a
+    });
     let decode_ceiling_fps = capacity.as_ref().and_then(|c| {
         crate::decode_verdict::estimate_decode_ceiling_fps(
             c.binding_engine_pct,
@@ -11556,6 +11574,106 @@ mod tests {
         let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
         let body = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
         (status, body)
+    }
+
+    /// SPEC-252 — a camera whose ALPR mode is not off reads its main stream
+    /// on purpose, and its analysis stream status says why: reason `alpr`,
+    /// on both stats reads. Off, the status is the registry's as before.
+    #[tokio::test]
+    async fn an_alpr_camera_reports_its_main_stream_reason() {
+        async fn analysis(app: &axum::Router, id: nexus_types::CameraId) -> Vec<serde_json::Value> {
+            let mut out = Vec::new();
+            for uri in [
+                format!("/api/v1/cameras/{id}/stats"),
+                "/api/v1/cameras/stats".into(),
+            ] {
+                let mut req = Request::builder()
+                    .method(Method::GET)
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap();
+                req.extensions_mut().insert(ConnectInfo(loopback_peer()));
+                let res = app.clone().oneshot(req).await.unwrap();
+                assert_eq!(res.status(), StatusCode::OK);
+                let body: serde_json::Value =
+                    serde_json::from_slice(&to_bytes(res.into_body(), usize::MAX).await.unwrap())
+                        .unwrap();
+                let row = match body.as_array() {
+                    Some(rows) => rows.iter().find(|r| r["camera_id"] == id).cloned().unwrap(),
+                    None => body,
+                };
+                out.push(row["analysis_stream"].clone());
+            }
+            out
+        }
+        let (state, store, _dir, _reg, _bus) = build_test_state(None).await;
+        store_default_camera(&store, true).await;
+        let mut cam = store.list_cameras().await.unwrap()[0].clone();
+        let registry = state.analysis_stream.clone();
+        registry.observe_mainstream_by_design(cam.id);
+        state.frame_stats.observe_analysed(cam.id);
+        let app = super::router(state);
+        for read in analysis(&app, cam.id).await {
+            assert_eq!(read["mode"], "mainstream", "{read}");
+            assert!(read.get("reason").is_none(), "{read}");
+        }
+
+        cam.behavior.alpr_mode = nexus_config::AlprMode::Shadow;
+        store.upsert_camera(&cam).await.unwrap();
+        for read in analysis(&app, cam.id).await {
+            assert_eq!(read["mode"], "mainstream", "{read}");
+            assert_eq!(read["state"], "active", "{read}");
+            assert_eq!(read["reason"], "alpr", "{read}");
+        }
+    }
+
+    /// SPEC-252 — only the cloud sets a camera's ALPR mode: a local save
+    /// never changes the stored one, whatever its body says, and a local
+    /// create stores it off.
+    #[tokio::test]
+    async fn a_local_camera_write_never_changes_the_alpr_mode() {
+        use nexus_config::AlprMode;
+        async fn stored(store: &Store) -> AlprMode {
+            store.list_cameras().await.unwrap()[0].behavior.alpr_mode
+        }
+        let (app, store, _dir) = build_test_router(None).await;
+        store_default_camera(&store, true).await;
+        let saved = store.list_cameras().await.unwrap()[0].clone();
+
+        let mut edit = saved.clone();
+        edit.behavior.alpr_mode = AlprMode::Shadow;
+        let (status, body) = put_camera_expecting(app.clone(), edit, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(stored(&store).await, AlprMode::Off, "a local save set it");
+
+        let mut shadow = saved.clone();
+        shadow.behavior.alpr_mode = AlprMode::Shadow;
+        store.upsert_camera(&shadow).await.unwrap();
+        let mut edit = saved.clone();
+        edit.name = "renamed".into();
+        let (status, body) = put_camera_expecting(app.clone(), edit, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let after = store.list_cameras().await.unwrap()[0].clone();
+        assert_eq!(after.name, "renamed");
+        assert_eq!(
+            after.behavior.alpr_mode,
+            AlprMode::Shadow,
+            "a save without the key cleared it"
+        );
+
+        store.delete_camera(saved.id).await.unwrap();
+        let mut create = saved.clone();
+        create.behavior.alpr_mode = AlprMode::Live;
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/cameras")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_string(&create).unwrap()))
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(loopback_peer()));
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(stored(&store).await, AlprMode::Off, "a local create set it");
     }
 
     /// SPEC-088 — a camera save naming the zones revision it expects saves

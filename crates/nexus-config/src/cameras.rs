@@ -359,6 +359,27 @@ pub struct CameraBehavior {
     /// serialized, only before the store has assigned it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub recording_policy_revision: String,
+    /// SPEC-252 — the plate pipeline's mode, set only by the cloud. Not off,
+    /// the camera analyses its main stream at the 1536-wide rung. Never
+    /// serialized when off, so a camera that never set it keeps its shape.
+    #[serde(default, skip_serializing_if = "AlprMode::is_off")]
+    pub alpr_mode: AlprMode,
+}
+
+/// SPEC-252 per-camera ALPR mode ([`CameraBehavior::alpr_mode`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AlprMode {
+    #[default]
+    Off,
+    Shadow,
+    Live,
+}
+
+impl AlprMode {
+    pub fn is_off(&self) -> bool {
+        *self == Self::Off
+    }
 }
 
 /// SPEC-077 `parking_policy_v2` of a camera ([`CameraBehavior::parking_policy_v2`]).
@@ -429,6 +450,15 @@ impl CameraBehavior {
     /// effective detector input width and model kind (camera override, else
     /// core default), which this block does not hold. Never changes `self`.
     pub fn effective_tiling(&self, detector_width: u32, effective_kind: &str) -> EffectiveTiling {
+        let mut tiling = self.tiling_without_alpr(detector_width, effective_kind);
+        // SPEC-252: a plate needs the 1536 rung, over long distance and the raw width.
+        if !self.alpr_mode.is_off() {
+            tiling.supervisor_width = Some(LONG_DISTANCE_SUPERVISOR_WIDTH);
+        }
+        tiling
+    }
+
+    fn tiling_without_alpr(&self, detector_width: u32, effective_kind: &str) -> EffectiveTiling {
         let inactive_reason = if !self.long_distance_mode {
             None
         } else if effective_kind == "ensemble" {
@@ -582,6 +612,17 @@ pub struct CameraConfig {
 }
 
 impl CameraConfig {
+    /// SPEC-252 — the substream analysis reads: none while the ALPR mode is
+    /// not off (plates need the main stream), else the stored `analysis_url`,
+    /// which the mode never clears.
+    pub fn effective_analysis_url(&self) -> Option<&Url> {
+        if self.behavior.alpr_mode.is_off() {
+            self.ingest.analysis_url.as_ref()
+        } else {
+            None
+        }
+    }
+
     /// Refuse a float that is not a finite number: `inf`, `nan`, or a number
     /// beyond f32's range, which parses to infinity. JSON has no literal for
     /// one, so `serde_json` stores it as `null`, and no later read can decode

@@ -2646,7 +2646,7 @@ async fn register_stub_analysis_sessions(
 ) -> crate::reconciler::BootSessions {
     let pending = cameras
         .iter()
-        .filter(|c| c.ingest.enabled && c.ingest.analysis_url.is_some())
+        .filter(|c| c.ingest.enabled && c.effective_analysis_url().is_some())
         .map(|c| {
             let codec = c.ingest.codec.unwrap_or(nexus_types::CodecKind::H264);
             (c, codec, (0, 0), true)
@@ -2763,7 +2763,7 @@ async fn build_gst_recorder(
                 );
                 taps.insert(cam.id, (ing.rgb_w(), ing.rgb_h()));
                 ingesters.insert(cam.id, ing);
-                if cam.ingest.analysis_url.is_some() {
+                if cam.effective_analysis_url().is_some() {
                     boot_pending.push((cam, codec, (rgb_w, rgb_h), true));
                 }
             }
