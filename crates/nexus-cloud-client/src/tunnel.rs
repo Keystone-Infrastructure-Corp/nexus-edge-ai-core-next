@@ -376,7 +376,10 @@ impl TunnelClient {
                                             );
                                         }
                                     }
-                                    Err(e) => warn!(error = %e, "tunnel inbound parse failed"),
+                                    Err(e) => warn!(
+                                        error = %parse_error_summary(&e),
+                                        "tunnel inbound parse failed"
+                                    ),
                                 }
                             }
                             Some(Ok(Message::Ping(p))) => {
@@ -628,9 +631,40 @@ fn build_client_config(
         .map_err(|e| format!("build client config: {e}"))
 }
 
+/// The category, line and column of a parse error. Never its Display: that
+/// can quote a string from the frame, and a frame may carry the plate key.
+fn parse_error_summary(e: &serde_json::Error) -> String {
+    format!(
+        "{:?} error at line {} column {}",
+        e.classify(),
+        e.line(),
+        e.column()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_error_summary_does_not_quote_the_frame() {
+        let marker = "MARKER-not-a-number";
+        let frame = serde_json::json!({
+            "id": "00000000-0000-7000-8000-000000000001",
+            "ts": "2026-01-01T00:00:00Z",
+            "v": 1,
+            "kind": "plate_key_update",
+            "payload": {
+                "hmac_key_b64": "AAAA",
+                "key_version": marker,
+                "seal_public_key_b64": "AAAA",
+            },
+        })
+        .to_string();
+        let e = serde_json::from_str::<Envelope>(&frame).expect_err("a string is not a u64");
+        let summary = parse_error_summary(&e);
+        assert!(!summary.contains(marker), "{summary}");
+    }
 
     #[test]
     fn build_client_config_rejects_empty_ca_chain() {
