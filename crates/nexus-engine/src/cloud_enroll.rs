@@ -557,7 +557,8 @@ pub(crate) mod previous_enrollment_tests {
         enroll(accepting.uri()).await.unwrap();
         hold_plate_data(&store, &keys).await;
 
-        enroll(cloud(403).await.uri()).await.unwrap_err();
+        let refusing = cloud(403).await;
+        enroll(refusing.uri()).await.unwrap_err();
         assert_eq!(keys.version(), 1);
         assert_eq!(store.plate_spool_oldest(10).await.unwrap().len(), 1);
 
@@ -576,10 +577,19 @@ pub(crate) mod previous_enrollment_tests {
         // A folder in the file's place cannot be deleted as a file.
         std::fs::create_dir(tmp.path().join("plate-key.json")).unwrap();
         let keys = PlateKeyStore::load(tmp.path());
-        let host = cloud(200).await.uri();
-        let err = perform_enrollment(&store, "CODE", &host, Some("box"), false, 30, None, &keys)
-            .await
-            .unwrap_err();
+        let cloud = cloud(200).await;
+        let err = perform_enrollment(
+            &store,
+            "CODE",
+            &cloud.uri(),
+            Some("box"),
+            false,
+            30,
+            None,
+            &keys,
+        )
+        .await
+        .unwrap_err();
         assert!(format!("{err:#}").contains("plate key"), "{err:#}");
         assert!(store.get_cloud_enrollment().await.unwrap().is_none());
     }
