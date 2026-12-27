@@ -1190,6 +1190,7 @@ pub(crate) mod tests {
         until_rows(&store, "an interim row", |r| r.len() == 1).await;
         keys.remove().unwrap();
         store.plate_spool_clear().await.unwrap();
+        keys.begin_enrolment();
         keys.install(&update(1, &hmac(2), &seal_public(2))).unwrap();
         (store, feed, handle)
     }
@@ -1302,6 +1303,7 @@ pub(crate) mod tests {
         keys.remove().unwrap();
         sqlx::query("COMMIT").execute(&mut *lock).await.unwrap();
         store.plate_spool_clear().await.unwrap();
+        keys.begin_enrolment();
         keys.install(&update(1, &hmac(2), &seal_public(2))).unwrap();
         feed.submit(1, frame, Arc::new(Vec::new()));
         counted_pass(&handle).await;

@@ -2,7 +2,7 @@
 //! folder, never the database, a config file, a log line or the bundle.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use nexus_alpr::PlateKey;
@@ -21,6 +21,8 @@ pub enum PlateKeyError {
     SealKey,
     #[error("key file write failed: {0}")]
     Io(std::io::ErrorKind),
+    #[error("the enrolment this tunnel runs on has ended")]
+    EnrolmentEnded,
 }
 
 const FILE: &str = "plate-key.json";
@@ -43,6 +45,9 @@ pub struct PlateKeyStore {
     /// Held across a whole install so two installs never share the temp file.
     key: Mutex<Option<Arc<PlateKey>>>,
     removals: AtomicU64,
+    /// Set by [`Self::remove`]: the tunnel still runs on the ended enrolment,
+    /// whose cloud would send the removed key again. Changed under `key`.
+    ended: AtomicBool,
 }
 
 impl PlateKeyStore {
@@ -72,6 +77,7 @@ impl PlateKeyStore {
             dir: state_dir.to_path_buf(),
             key: Mutex::new(key.map(Arc::new)),
             removals: AtomicU64::new(0),
+            ended: AtomicBool::new(false),
         }
     }
 
@@ -91,6 +97,17 @@ impl PlateKeyStore {
         self.removals.load(Ordering::SeqCst)
     }
 
+    /// A tunnel starts on the stored enrolment: its org's key is welcome again.
+    pub fn begin_enrolment(&self) {
+        let _held = self.key.lock();
+        self.ended.store(false, Ordering::SeqCst);
+    }
+
+    /// Whether the tunnel's cloud is still the one whose key belongs here.
+    pub fn takes_keys(&self) -> bool {
+        !self.ended.load(Ordering::SeqCst)
+    }
+
     /// Validates, writes the file (0600 from creation), then swaps the key
     /// in memory. A refused or failed install keeps the old key.
     pub fn install(&self, update: &PlateKeyUpdatePayload) -> Result<(), PlateKeyError> {
@@ -100,6 +117,9 @@ impl PlateKeyStore {
             &update.seal_public_key_b64,
         )?;
         let mut held = self.key.lock();
+        if !self.takes_keys() {
+            return Err(PlateKeyError::EnrolmentEnded);
+        }
         let tmp = self.dir.join(TMP);
         let io = |e: std::io::Error| PlateKeyError::Io(e.kind());
         match std::fs::remove_file(&tmp) {
@@ -127,11 +147,13 @@ impl PlateKeyStore {
     }
 
     /// Forgets the key and deletes the file, a crashed install's temporary
-    /// one too; no file is not an error.
+    /// one too; no file is not an error. No key is taken again before
+    /// [`Self::begin_enrolment`].
     pub fn remove(&self) -> std::io::Result<()> {
         let mut held = self.key.lock();
         *held = None;
         self.removals.fetch_add(1, Ordering::SeqCst);
+        self.ended.store(true, Ordering::SeqCst);
         for name in [FILE, TMP] {
             match std::fs::remove_file(self.dir.join(name)) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
@@ -306,6 +328,28 @@ pub(crate) mod tests {
             .install(&update(7, &hmac(4), &seal_public(4)))
             .unwrap();
         assert_key(&PlateKeyStore::load(dir.path()), 7, 4);
+    }
+
+    /// The tunnel outlives the enrolment it runs on, and its cloud would
+    /// send the removed key again.
+    #[test]
+    fn a_removed_key_is_not_taken_back_until_a_tunnel_starts_on_an_enrolment() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PlateKeyStore::load(dir.path());
+        let key = update(2, &hmac(1), &seal_public(1));
+        store.install(&key).unwrap();
+        store.remove().unwrap();
+        assert!(!store.takes_keys());
+        assert!(matches!(
+            store.install(&key),
+            Err(PlateKeyError::EnrolmentEnded)
+        ));
+        assert!(store.current().is_none());
+        assert_eq!(files(dir.path()), Vec::<String>::new());
+
+        store.begin_enrolment();
+        store.install(&key).unwrap();
+        assert_key(&store, 2, 1);
     }
 
     #[test]

@@ -182,6 +182,7 @@ pub fn spawn_tunnel(
         let Some(enrollment) = wait_for_enrollment(
             &store,
             &enrollment_changed,
+            &plate_key,
             &mut rx,
             ENROLLMENT_POLL_INTERVAL,
         )
@@ -1539,7 +1540,7 @@ async fn pump_heartbeats<H: TunnelHandle>(
                 plate_key_version: heartbeat_plate_key_version(
                     cloud_takes_plates,
                     &alpr_modes,
-                    plate_key.version(),
+                    plate_key,
                 ),
                 queued_alerts,
                 release,
@@ -1566,14 +1567,17 @@ async fn pump_heartbeats<H: TunnelHandle>(
 
 /// `plate_key_version` for the heartbeat (SPEC-253): sent only to a cloud
 /// that advertised `plate_sighting_batch` while a camera is in live mode;
-/// `Some(0)` there means "send me the key".
+/// `Some(0)` there means "send me the key". Nothing once the tunnel's
+/// enrolment has ended.
 fn heartbeat_plate_key_version(
     cloud_takes_plates: bool,
     alpr_modes: &[nexus_config::AlprMode],
-    key_version: u32,
+    plate_key: &crate::plate_key::PlateKeyStore,
 ) -> Option<u64> {
-    (cloud_takes_plates && alpr_modes.contains(&nexus_config::AlprMode::Live))
-        .then_some(u64::from(key_version))
+    (cloud_takes_plates
+        && plate_key.takes_keys()
+        && alpr_modes.contains(&nexus_config::AlprMode::Live))
+    .then(|| plate_key.version().into())
 }
 
 /// ADR-075 Tier 2 — publish the edge's storage watermark level over the new
@@ -5724,20 +5728,29 @@ mod heartbeat_ack_tests {
     #[test]
     fn the_heartbeat_reports_the_plate_key_version_only_to_a_plate_cloud_with_a_live_camera() {
         use nexus_config::AlprMode::{Live, Off, Shadow};
-        assert_eq!(heartbeat_plate_key_version(false, &[Live], 0), None);
-        assert_eq!(heartbeat_plate_key_version(true, &[Off, Shadow], 0), None);
         let dir = tempfile::tempdir().unwrap();
         let plate_key = crate::plate_key::PlateKeyStore::load(dir.path());
         assert_eq!(
-            heartbeat_plate_key_version(true, &[Shadow, Live], plate_key.version()),
+            heartbeat_plate_key_version(false, &[Live], &plate_key),
+            None
+        );
+        assert_eq!(
+            heartbeat_plate_key_version(true, &[Off, Shadow], &plate_key),
+            None
+        );
+        assert_eq!(
+            heartbeat_plate_key_version(true, &[Shadow, Live], &plate_key),
             Some(0)
         );
         let hmac: Vec<u8> = (0..32).collect();
         plate_key.install(&plate_key_update(5, &hmac)).unwrap();
         assert_eq!(
-            heartbeat_plate_key_version(true, &[Live], plate_key.version()),
+            heartbeat_plate_key_version(true, &[Live], &plate_key),
             Some(5)
         );
+        // After an un-enrolment the old cloud is not asked for the key again.
+        plate_key.remove().unwrap();
+        assert_eq!(heartbeat_plate_key_version(true, &[Live], &plate_key), None);
     }
 
     #[derive(Clone, Default)]
@@ -5941,9 +5954,12 @@ mod heartbeat_ack_tests {
 /// lets a `nexus-engine enroll` CLI run take effect without an engine
 /// restart — that CLI is a separate process writing the same SQLite store,
 /// so it has no way to signal this process's `Notify` (BUG-201).
+///
+/// With the row, `plate_key` takes keys again: they are this org's.
 async fn wait_for_enrollment(
     store: &Store,
     enrollment_changed: &Notify,
+    plate_key: &crate::plate_key::PlateKeyStore,
     rx: &mut oneshot::Receiver<()>,
     poll_interval: Duration,
 ) -> Option<CloudEnrollment> {
@@ -5951,7 +5967,10 @@ async fn wait_for_enrollment(
     let mut err_logged = false;
     loop {
         match store.get_cloud_enrollment().await {
-            Ok(Some(e)) => return Some(e),
+            Ok(Some(e)) => {
+                plate_key.begin_enrolment();
+                return Some(e);
+            }
             Ok(None) => {
                 // INFO once, DEBUG thereafter: polling every
                 // `poll_interval` would otherwise fill the journal on a
@@ -6078,10 +6097,14 @@ mod enrollment_wait_tests {
 
         let waiter_store = Arc::clone(&store);
         let waiter_notify = Arc::clone(&notify);
+        let keys = Arc::new(crate::plate_key::PlateKeyStore::load(_tmp.path()));
+        keys.remove().unwrap();
+        let waiter_keys = Arc::clone(&keys);
         let waiter = tokio::spawn(async move {
             wait_for_enrollment(
                 &waiter_store,
                 &waiter_notify,
+                &waiter_keys,
                 &mut rx,
                 Duration::from_millis(25),
             )
@@ -6109,6 +6132,7 @@ mod enrollment_wait_tests {
             got.expect("expected an enrollment, got shutdown").core_id,
             "11111111-2222-3333-4444-555555555555",
         );
+        assert!(keys.takes_keys());
     }
 
     /// The shutdown arm must still win while unenrolled: a task parked on
@@ -6123,10 +6147,14 @@ mod enrollment_wait_tests {
 
         let waiter_store = Arc::clone(&store);
         let waiter_notify = Arc::clone(&notify);
+        let keys = Arc::new(crate::plate_key::PlateKeyStore::load(_tmp.path()));
+        keys.remove().unwrap();
+        let waiter_keys = Arc::clone(&keys);
         let waiter = tokio::spawn(async move {
             wait_for_enrollment(
                 &waiter_store,
                 &waiter_notify,
+                &waiter_keys,
                 &mut rx,
                 Duration::from_secs(3600),
             )
@@ -6142,6 +6170,7 @@ mod enrollment_wait_tests {
             .expect("shutdown did not interrupt a parked poll")
             .expect("waiter task panicked");
         assert!(got.is_none(), "shutdown must return None");
+        assert!(!keys.takes_keys());
     }
 }
 

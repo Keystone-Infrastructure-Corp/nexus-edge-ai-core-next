@@ -533,6 +533,8 @@ pub(crate) mod previous_enrollment_tests {
     /// Installs a plate key and spools one sighting (SPEC-253).
     async fn hold_plate_data(store: &Store, keys: &PlateKeyStore) {
         use crate::plate_key::tests::{hmac, seal_public, update};
+        // As the tunnel does when it starts on the stored enrollment.
+        keys.begin_enrolment();
         keys.install(&update(1, &hmac(1), &seal_public(1))).unwrap();
         store
             .plate_spool_upsert(&crate::plate_uplink::tests::item("s-1", 1))
