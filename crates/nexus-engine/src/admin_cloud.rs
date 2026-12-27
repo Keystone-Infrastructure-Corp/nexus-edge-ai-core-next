@@ -320,6 +320,7 @@ pub async fn delete_cloud_enrollment(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     admin: AdminContext,
 ) -> Result<StatusCode, ApiError> {
+    let changing = s.plate_keys.changing.lock().await;
     // Capture the non-sensitive snapshot for the audit row before we
     // clear, so the deleted row survives the operation in the audit
     // trail.
@@ -338,7 +339,6 @@ pub async fn delete_cloud_enrollment(
 
     // Before the row goes: a failure then leaves the box enrolled, and the
     // delete can be sent again.
-    let changing = s.plate_keys.changing.lock().await;
     let took_keys = s.plate_keys.takes_keys();
     let cleared = async {
         remove_plate_data(&s.store, &s.plate_keys).await?;
@@ -458,19 +458,19 @@ mod tests {
             let keys = Arc::clone(&state.plate_keys);
             // A folder in the key file's place cannot be deleted as a file.
             std::fs::create_dir(dir.path().join("plate-key.json")).unwrap();
-            if !enrolled {
-                keys.remove().unwrap_err();
-            }
             let mut request = Request::delete("/api/v1/admin/cloud/enrollment")
                 .body(Body::empty())
                 .unwrap();
             let peer = std::net::SocketAddr::from(([127, 0, 0, 1], 8089));
             request.extensions_mut().insert(super::ConnectInfo(peer));
             let mut call = std::pin::pin!(crate::api::router(state).oneshot(request));
-            // It waits for another change to be done.
+            // It waits for another change to be done, and goes by its outcome.
             let other = keys.changing.lock().await;
             let wait = std::time::Duration::from_millis(500);
             assert!(tokio::time::timeout(wait, &mut call).await.is_err());
+            if !enrolled {
+                keys.remove().unwrap_err();
+            }
             drop(other);
             let res = call.await.unwrap();
             assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);

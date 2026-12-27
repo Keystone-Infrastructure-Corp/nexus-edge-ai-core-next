@@ -5976,11 +5976,14 @@ async fn wait_for_enrollment(
     let mut idle_logged = false;
     let mut err_logged = false;
     loop {
-        match store.get_cloud_enrollment().await {
-            Ok(Some(e)) => {
-                plate_key.begin_enrolment(e.enrolled_at);
-                return Some(e);
-            }
+        let changing = plate_key.changing.lock().await;
+        let row = store.get_cloud_enrollment().await;
+        if let Ok(Some(e)) = &row {
+            plate_key.begin_enrolment(e.enrolled_at);
+        }
+        drop(changing);
+        match row {
+            Ok(Some(e)) => return Some(e),
             Ok(None) => {
                 // INFO once, DEBUG thereafter: polling every
                 // `poll_interval` would otherwise fill the journal on a
@@ -6148,6 +6151,30 @@ mod enrollment_wait_tests {
             "11111111-2222-3333-4444-555555555555",
         );
         assert!(keys.takes_keys());
+    }
+
+    /// SPEC-253: a row that an un-enrolment is about to delete does not open
+    /// the key store again.
+    #[tokio::test]
+    async fn the_wait_takes_no_row_while_the_enrolment_changes() {
+        let (store, tmp) = fresh_store().await;
+        store
+            .set_cloud_enrollment(&sample_enrollment())
+            .await
+            .unwrap();
+        let keys = crate::plate_key::PlateKeyStore::load(tmp.path());
+        let notify = Notify::new();
+        let (_tx, mut rx) = oneshot::channel::<()>();
+        let poll = Duration::from_millis(25);
+        let mut waiter = std::pin::pin!(wait_for_enrollment(&store, &notify, &keys, &mut rx, poll));
+        let wait = Duration::from_millis(500);
+        let un_enrolment = keys.changing.lock().await;
+        keys.remove().unwrap();
+        assert!(tokio::time::timeout(wait, &mut waiter).await.is_err());
+        store.clear_cloud_enrollment().await.unwrap();
+        drop(un_enrolment);
+        assert!(tokio::time::timeout(wait, &mut waiter).await.is_err());
+        assert!(!keys.takes_keys());
     }
 
     /// The shutdown arm must still win while unenrolled: a task parked on

@@ -66,7 +66,9 @@ pub struct PlateKeyStore {
     ended: AtomicBool,
     /// Held by a call that changes the enrolment from its first look at
     /// [`Self::takes_keys`] until it is done or has put that back, so that one
-    /// that fails cannot undo what another did.
+    /// that fails cannot undo what another did; and while the tunnel reads the
+    /// enrolment and begins it. A call dropped midway puts nothing back: no key
+    /// is taken until the next start.
     pub changing: tokio::sync::Mutex<()>,
 }
 

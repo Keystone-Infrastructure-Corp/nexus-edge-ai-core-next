@@ -609,12 +609,14 @@ pub(crate) mod previous_enrollment_tests {
     }
 
     /// SPEC-253: an enrolment waits for another change to be done with the key
-    /// store, so neither can undo the other's outcome.
+    /// store, and one that then fails does not undo that change.
     #[tokio::test]
     async fn enrolment_changes_take_turns() {
         let tmp = tempfile::TempDir::new().unwrap();
         let store = open_store(tmp.path()).await;
         let keys = PlateKeyStore::load(tmp.path());
+        // A folder in the key file's place cannot be deleted as a file.
+        std::fs::create_dir(tmp.path().join("plate-key.json")).unwrap();
         let cloud = cloud(200).await;
         let host = cloud.uri();
         let mut enrol = std::pin::pin!(perform_enrollment(
@@ -631,8 +633,9 @@ pub(crate) mod previous_enrollment_tests {
         let wait = std::time::Duration::from_millis(500);
         assert!(tokio::time::timeout(wait, &mut enrol).await.is_err());
         assert!(keys.takes_keys());
+        keys.remove().unwrap_err();
         drop(other);
-        enrol.await.unwrap();
+        enrol.await.unwrap_err();
         assert!(!keys.takes_keys());
     }
 
