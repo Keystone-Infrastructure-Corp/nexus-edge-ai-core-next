@@ -16,5 +16,8 @@ opentelemetry-otlp = { workspace = true }
 opentelemetry_sdk = { workspace = true }
 anyhow = { workspace = true }
 
+[dev-dependencies]
+log = "0.4"
+
 [lints]
 workspace = true

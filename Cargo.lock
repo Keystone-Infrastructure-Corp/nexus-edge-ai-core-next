@@ -2925,6 +2925,7 @@ name = "nexus-telemetry"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "log",
  "nexus-cloud-client",
  "nexus-config",
  "opentelemetry",
