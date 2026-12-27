@@ -1152,7 +1152,7 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
     // SPEC-253 — sends field crops once the tunnel installs its issuer.
     let (field_crops, crop_queue) = field_crops::FieldCrops::new(plate_keys.clone());
     tokio::spawn(field_crops.clone().run(crop_queue));
-    let (alpr_feed, alpr_handle) = alpr_worker::AlprWorker::spawn_live_with_crops(
+    let (alpr_feed, alpr_handle) = alpr_worker::AlprWorker::spawn_live(
         models,
         capability_profile.as_deref(),
         alpr_worker::Spool {
@@ -1160,7 +1160,7 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
             keys: plate_keys.clone(),
             recogniser_model: recogniser_model.unwrap_or_default(),
         },
-        field_crops.clone(),
+        Some(field_crops.clone()),
     );
     match alpr_handle.available() {
         Ok(()) => info!("alpr: plate pipeline running"),

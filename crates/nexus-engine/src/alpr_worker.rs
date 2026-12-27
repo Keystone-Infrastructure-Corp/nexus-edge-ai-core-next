@@ -57,30 +57,20 @@ impl AlprWorker {
     /// probe did not answer in time), it starts nothing: the feed drops every
     /// frame and [`AlprHandle::available`] says why. Rows an earlier run left
     /// open in the spool are made final either way.
-    pub fn spawn_live_with_crops(
+    pub fn spawn_live(
         models: Option<PlateModels>,
         profile: Option<&str>,
         spool: Spool,
-        crops: Arc<FieldCrops>,
+        crops: Option<Arc<FieldCrops>>,
     ) -> (Arc<dyn AlprFeed>, AlprHandle) {
         Self::start(
             models,
             profile,
             Some(spool),
-            Some(crops),
+            crops,
             TRACK_IDLE,
             QUEUE_FRAMES,
         )
-    }
-
-    /// The same without field crops, for the tests of other modules.
-    #[cfg(test)]
-    pub fn spawn_live(
-        models: Option<PlateModels>,
-        profile: Option<&str>,
-        spool: Spool,
-    ) -> (Arc<dyn AlprFeed>, AlprHandle) {
-        Self::start(models, profile, Some(spool), None, TRACK_IDLE, QUEUE_FRAMES)
     }
 
     /// The shadow-only worker the tests of other modules start: no spool.
