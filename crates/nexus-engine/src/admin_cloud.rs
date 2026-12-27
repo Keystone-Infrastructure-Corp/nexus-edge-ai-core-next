@@ -338,6 +338,7 @@ pub async fn delete_cloud_enrollment(
 
     // Before the row goes: a failure then leaves the box enrolled, and the
     // delete can be sent again.
+    let changing = s.plate_keys.changing.lock().await;
     let took_keys = s.plate_keys.takes_keys();
     let cleared = async {
         remove_plate_data(&s.store, &s.plate_keys).await?;
@@ -356,6 +357,7 @@ pub async fn delete_cloud_enrollment(
             format!("{e:#}"),
         ));
     }
+    drop(changing);
     // The org's talk-down library leaves with it; the next org starts at revision 0.
     // Under the library lock, so an in-flight fleet push cannot write it back.
     let sync = match s.talkdown.library() {
@@ -464,7 +466,13 @@ mod tests {
                 .unwrap();
             let peer = std::net::SocketAddr::from(([127, 0, 0, 1], 8089));
             request.extensions_mut().insert(super::ConnectInfo(peer));
-            let res = crate::api::router(state).oneshot(request).await.unwrap();
+            let mut call = std::pin::pin!(crate::api::router(state).oneshot(request));
+            // It waits for another change to be done.
+            let other = keys.changing.lock().await;
+            let wait = std::time::Duration::from_millis(500);
+            assert!(tokio::time::timeout(wait, &mut call).await.is_err());
+            drop(other);
+            let res = call.await.unwrap();
             assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
             assert_eq!(keys.takes_keys(), enrolled);
         }

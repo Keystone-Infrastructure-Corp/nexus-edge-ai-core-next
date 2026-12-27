@@ -64,6 +64,10 @@ pub struct PlateKeyStore {
     /// Set by [`Self::remove`]: the tunnel still runs on the ended enrolment,
     /// whose cloud would send the removed key again. Changed under `held`.
     ended: AtomicBool,
+    /// Held by a call that changes the enrolment from its first look at
+    /// [`Self::takes_keys`] until it is done or has put that back, so that one
+    /// that fails cannot undo what another did.
+    pub changing: tokio::sync::Mutex<()>,
 }
 
 impl PlateKeyStore {
@@ -101,6 +105,7 @@ impl PlateKeyStore {
             }),
             removals: AtomicU64::new(0),
             ended: AtomicBool::new(false),
+            changing: tokio::sync::Mutex::default(),
         }
     }
 

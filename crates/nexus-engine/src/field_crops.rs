@@ -402,14 +402,17 @@ pub(crate) mod tests {
             rig.offer(8);
             for minutes in [0, 30, 29] {
                 pass(Duration::from_secs(60 * minutes)).await;
-                rig.offer(8);
-                rig.until_taken().await;
+                // Two: the last one taken may still be in work.
+                for _ in 0..2 {
+                    rig.offer(8);
+                    rig.until_taken().await;
+                }
                 assert_eq!(asked(), 1, "{name}");
             }
             pass(Duration::from_secs(60 * 2)).await;
             rig.offer(8);
             until(name, || asked() > 1).await;
-            // The hour starts again. Two: the last one taken may be in work.
+            // The hour starts again.
             for _ in 0..2 {
                 rig.offer(8);
                 rig.until_taken().await;

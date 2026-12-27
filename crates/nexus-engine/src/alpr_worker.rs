@@ -1567,9 +1567,18 @@ pub(crate) mod tests {
         (crops, queue)
     }
 
+    /// The same, reading [`MARKER`] and spooling nothing.
+    pub(crate) fn marker_crop_worker(
+        dir: &std::path::Path,
+    ) -> (Arc<dyn AlprFeed>, AlprHandle, mpsc::Receiver<Crop>) {
+        let (crops, queue) = field_crops(dir);
+        let (feed, handle) = crop_worker(Mocks::new(true).models(), None, crops);
+        (feed, handle, queue)
+    }
+
     /// Waits until the worker is done with every frame it was sent, by one
     /// more of `camera_id`, a camera it has not seen.
-    async fn all_worked(feed: &dyn AlprFeed, handle: &AlprHandle, camera_id: CameraId) {
+    pub(crate) async fn all_worked(feed: &dyn AlprFeed, handle: &AlprHandle, camera_id: CameraId) {
         feed.submit(camera_id, frame(), Arc::new(Vec::new()));
         until("the worker", || handle.readiness(camera_id).is_some()).await;
     }
