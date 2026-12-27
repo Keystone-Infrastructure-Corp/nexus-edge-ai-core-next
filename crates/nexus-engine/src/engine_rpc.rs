@@ -446,20 +446,19 @@ impl EngineRpcHandler {
                 .await
                 .map_err(|e| EngineRpcError::Internal(format!("commit: {e}")))?;
         }
-        drop(saving);
-        if !changed_cameras.is_empty() {
-            for cam in &changed_cameras {
-                self.alpr.set_live(
-                    cam.id,
-                    cam.behavior.alpr_mode == nexus_config::AlprMode::Live,
-                );
-            }
-            for cam in changed_cameras
-                .iter()
-                .filter(|c| c.behavior.alpr_mode.is_off())
-            {
+        // Under the save lock too, so the worker hears of two calls in the
+        // order they were stored.
+        for cam in &changed_cameras {
+            self.alpr.set_live(
+                cam.id,
+                cam.behavior.alpr_mode == nexus_config::AlprMode::Live,
+            );
+            if cam.behavior.alpr_mode.is_off() {
                 self.alpr.forget(cam.id);
             }
+        }
+        drop(saving);
+        if !changed_cameras.is_empty() {
             // The reconciler applies the stored rows; the roster reports them.
             let _ = self
                 .bus

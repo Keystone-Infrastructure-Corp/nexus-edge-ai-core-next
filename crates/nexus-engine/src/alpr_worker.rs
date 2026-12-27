@@ -135,6 +135,9 @@ struct Shared {
     generation: HashMap<CameraId, u64>,
     /// Cameras whose stored mode is live.
     live: HashSet<CameraId>,
+    /// Cameras set to off or deleted since the start. Their supervisor feeds
+    /// on until the reconciler stops it.
+    off: HashSet<CameraId>,
     no_key_drops: u64,
 }
 
@@ -171,9 +174,11 @@ impl AlprHandle {
     }
 
     /// Whether the camera's stored mode is live: only a live camera's
-    /// sightings are spooled.
+    /// sightings are spooled. A camera whose mode is off is forgotten after
+    /// this call.
     pub fn set_live(&self, camera_id: CameraId, live: bool) {
         let mut shared = lock(&self.shared);
+        shared.off.remove(&camera_id);
         if live {
             shared.live.insert(camera_id);
         } else {
@@ -188,11 +193,13 @@ impl AlprHandle {
     }
 
     /// Drops the camera's counts and track state, for a camera whose mode
-    /// went back to off. Frames it queued before are dropped too.
+    /// went back to off. Frames it queued before are dropped too, and it
+    /// offers no field crop until the next [`Self::set_live`].
     pub fn forget(&self, camera_id: CameraId) {
         let mut shared = lock(&self.shared);
         shared.counts.remove(&camera_id);
         *shared.generation.entry(camera_id).or_default() += 1;
+        shared.off.insert(camera_id);
     }
 }
 
@@ -348,8 +355,8 @@ async fn finalise_left_open(spool: &Spool) {
 
 /// Keeps the plate of each sighting reported on `frame`, and offers the kept
 /// one at the sighting's final. A sighting that a tracker split reopened has
-/// none left, so it is offered once per tracked read. A forgotten camera keeps
-/// and offers nothing.
+/// none left, so it is offered once per tracked read. A camera that is off
+/// keeps and offers nothing.
 fn crop_events(
     crops: &FieldCrops,
     shared: &Mutex<Shared>,
@@ -365,13 +372,16 @@ fn crop_events(
             .and_then(|frame| cut_plate(frame, event.plate_box, crops.enrolment()?));
         // Held to the end, so that nothing is offered once `forget` returned.
         let shared = lock(shared);
-        if shared.generation(camera_id) != camera.generation {
+        if shared.off.contains(&camera_id) || shared.generation(camera_id) != camera.generation {
             return;
         }
         let kept = camera.crops.remove(&event.sighting_id);
         if event.is_final {
-            if let Some(crop) = kept {
-                crops.offer(crop);
+            let dropped = kept.and_then(|crop| crops.offer(crop));
+            // Logged without the lock, which the supervisors take per frame.
+            drop(shared);
+            if let Some(total) = dropped {
+                warn!(total, "alpr: field crops dropped, the queue is full");
             }
         } else if let Some(crop) = cut {
             camera.crops.insert(event.sighting_id, crop);
@@ -1071,6 +1081,7 @@ pub(crate) mod tests {
             cloud.until_sent("PUT", 1).await;
             // Forgotten between the two, or the second goes on from the first.
             handle.forget(CAMERA);
+            handle.set_live(CAMERA, true);
             pass_on(CAMERA, &*feed, true);
             let rows = until_rows(&store, "two final rows", |r| {
                 r.len() == 2 && r.iter().all(|r| r.is_final)
@@ -1752,6 +1763,18 @@ pub(crate) mod tests {
             feed.submit(1, frame(), Arc::new(Vec::new()));
             all_worked(&*feed, &handle, 92).await;
             assert!(queue.try_recv().is_err(), "during a frame {during_a_frame}");
+            // Its supervisor feeds on until the reconciler stops it.
+            let reads = recogniser.0.load(Ordering::SeqCst);
+            pass(&*feed, true);
+            all_worked(&*feed, &handle, 93).await;
+            assert_eq!(recogniser.0.load(Ordering::SeqCst), reads + 2);
+            assert!(queue.try_recv().is_err(), "a camera set off was fed on");
+            // Off once more, then back to shadow: it offers again.
+            handle.forget(1);
+            handle.set_live(1, false);
+            pass(&*feed, true);
+            all_worked(&*feed, &handle, 94).await;
+            assert_plate(&offered(&mut queue));
         }
     }
 
@@ -1772,6 +1795,7 @@ pub(crate) mod tests {
         all_worked(&*feed, &handle, 92).await;
         // Read under one enrolment, ended under the next.
         handle.forget(1);
+        handle.set_live(1, false);
         pass(&*feed, false);
         all_worked(&*feed, &handle, 93).await;
         keys.remove().unwrap();

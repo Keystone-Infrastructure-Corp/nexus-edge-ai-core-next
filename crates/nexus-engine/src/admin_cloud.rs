@@ -338,6 +338,7 @@ pub async fn delete_cloud_enrollment(
 
     // Before the row goes: a failure then leaves the box enrolled, and the
     // delete can be sent again.
+    let took_keys = s.plate_keys.takes_keys();
     let cleared = async {
         remove_plate_data(&s.store, &s.plate_keys).await?;
         s.store.clear_cloud_enrollment().await?;
@@ -345,8 +346,11 @@ pub async fn delete_cloud_enrollment(
     }
     .await;
     if let Err(e) = cleared {
-        // Still enrolled: the cloud may send the key again.
-        s.plate_keys.resume_enrolment();
+        // Still enrolled: the cloud may send the key again. Not so a box that
+        // had already left its org.
+        if took_keys {
+            s.plate_keys.resume_enrolment();
+        }
         return Err(ApiError(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("{e:#}"),
@@ -441,6 +445,29 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         removes_the_plate_key_and_the_spool(request, StatusCode::NO_CONTENT).await;
+    }
+
+    /// SPEC-253: a delete that fails leaves an enrolled box enrolled, and one
+    /// that had left its org out of it.
+    #[tokio::test]
+    async fn a_failed_un_enrolment_changes_nothing() {
+        for enrolled in [true, false] {
+            let (state, _store, dir, _reg, _bus) = crate::api::tests::build_test_state(None).await;
+            let keys = Arc::clone(&state.plate_keys);
+            // A folder in the key file's place cannot be deleted as a file.
+            std::fs::create_dir(dir.path().join("plate-key.json")).unwrap();
+            if !enrolled {
+                keys.remove().unwrap_err();
+            }
+            let mut request = Request::delete("/api/v1/admin/cloud/enrollment")
+                .body(Body::empty())
+                .unwrap();
+            let peer = std::net::SocketAddr::from(([127, 0, 0, 1], 8089));
+            request.extensions_mut().insert(super::ConnectInfo(peer));
+            let res = crate::api::router(state).oneshot(request).await.unwrap();
+            assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(keys.takes_keys(), enrolled);
+        }
     }
 
     #[tokio::test]

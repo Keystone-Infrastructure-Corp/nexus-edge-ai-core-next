@@ -74,11 +74,14 @@ impl FieldCrops {
         (self.issuer.lock().is_some() && self.keys.takes_keys()).then_some(removals)
     }
 
-    /// Queues a crop, or drops it when the queue is full; never waits.
-    pub fn offer(&self, crop: Crop) {
-        if let Err(mpsc::error::TrySendError::Full(_)) = self.tx.try_send(crop) {
-            let total = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
-            warn!(total, "alpr: field crops dropped, the queue is full");
+    /// Queues a crop; never waits. A full queue drops it: then the count of
+    /// all crops dropped so, for the caller to log.
+    pub fn offer(&self, crop: Crop) -> Option<u64> {
+        match self.tx.try_send(crop) {
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                Some(self.dropped.fetch_add(1, Ordering::Relaxed) + 1)
+            }
+            _ => None,
         }
     }
 
@@ -406,9 +409,11 @@ pub(crate) mod tests {
             pass(Duration::from_secs(60 * 2)).await;
             rig.offer(8);
             until(name, || asked() > 1).await;
-            // The hour starts again.
-            rig.offer(8);
-            rig.until_taken().await;
+            // The hour starts again. Two: the last one taken may be in work.
+            for _ in 0..2 {
+                rig.offer(8);
+                rig.until_taken().await;
+            }
             assert_eq!(asked(), 2, "{name}");
             assert_eq!(cloud.sent("PUT").len(), 0, "{name}");
         }

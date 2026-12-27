@@ -323,6 +323,7 @@ pub async fn perform_enrollment(
     // After the cloud accepted, so a refused code costs nothing; before the row
     // is stored, so a failure leaves the box in the old org, and a tunnel that
     // starts on the row cannot have its new key removed.
+    let took_keys = plate_keys.takes_keys();
     let stored = async {
         remove_plate_data(store, plate_keys).await?;
         store
@@ -331,8 +332,9 @@ pub async fn perform_enrollment(
             .context("persist cloud_enrollment row")
     }
     .await;
-    if stored.is_err() {
-        // Still in the old org: its cloud may send the key again.
+    if stored.is_err() && took_keys {
+        // Still in the old org: its cloud may send the key again. Not so a box
+        // that had left it, whose tunnel is up until the restart.
         plate_keys.resume_enrolment();
     }
     stored?;
@@ -590,22 +592,18 @@ pub(crate) mod previous_enrollment_tests {
         std::fs::create_dir(tmp.path().join("plate-key.json")).unwrap();
         let keys = PlateKeyStore::load(tmp.path());
         let cloud = cloud(200).await;
-        let err = perform_enrollment(
-            &store,
-            "CODE",
-            &cloud.uri(),
-            Some("box"),
-            false,
-            30,
-            None,
-            &keys,
-        )
-        .await
-        .unwrap_err();
+        let host = cloud.uri();
+        let enroll =
+            || perform_enrollment(&store, "CODE", &host, Some("box"), false, 30, None, &keys);
+        let err = enroll().await.unwrap_err();
         assert!(format!("{err:#}").contains("plate key"), "{err:#}");
         assert!(store.get_cloud_enrollment().await.unwrap().is_none());
         // Still in the old org, whose cloud may send the key again.
         assert!(keys.takes_keys());
+        // A box that had left it, its tunnel still up, stays out.
+        keys.remove().unwrap_err();
+        enroll().await.unwrap_err();
+        assert!(!keys.takes_keys());
     }
 
     /// BUG-424: the first enrollment has nothing to prove. The second, on the
