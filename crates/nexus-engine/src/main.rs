@@ -1140,7 +1140,8 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
     // roster, the heartbeat and the camera stats read. SPEC-253 — it spools
     // the sightings of live cameras, under the plate key the tunnel installs.
     let plate_keys = Arc::new(plate_key::PlateKeyStore::load(&state_dir));
-    // Before the worker starts: it clears the spool of a box without a key.
+    // Before the worker and the uplink start: without a key, the uplink clears
+    // the spool, whose rows are then a previous org's.
     match store.get_cloud_enrollment().await {
         Ok(Some(e)) => plate_keys.begin_enrolment(e.enrolled_at),
         Ok(None) => {}

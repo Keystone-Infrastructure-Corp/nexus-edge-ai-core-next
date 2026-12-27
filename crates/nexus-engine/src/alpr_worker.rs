@@ -30,8 +30,6 @@ pub type PlateModels = (Arc<dyn PlateLocaliser>, Arc<dyn PlateRecogniser>);
 const QUEUE_FRAMES: usize = 4;
 /// A camera that sends nothing for this long has its tracks ended.
 const TRACK_IDLE: Duration = Duration::from_secs(10);
-/// How often the spool is pruned.
-const PRUNE_EVERY: Duration = Duration::from_secs(60);
 /// How far back a track's re-id entity row is looked for: the longest window
 /// in which re-id itself takes a stored row for the same track. Track ids
 /// start again with each tracker, so an older row can be another vehicle's.
@@ -126,7 +124,6 @@ struct Shared {
     /// Cameras whose stored mode is live.
     live: HashSet<CameraId>,
     no_key_drops: u64,
-    spool_dropped: u64,
 }
 
 impl Shared {
@@ -176,12 +173,6 @@ impl AlprHandle {
     #[cfg_attr(not(test), allow(dead_code))] // read by tests; the count is logged
     pub fn plate_no_key_drops(&self) -> u64 {
         lock(&self.shared).no_key_drops
-    }
-
-    /// Spool rows dropped by the prune (age or row cap).
-    #[cfg_attr(not(test), allow(dead_code))] // read by tests; the count is logged
-    pub fn plate_spool_dropped(&self) -> u64 {
-        lock(&self.shared).spool_dropped
     }
 
     /// Drops the camera's counts and track state, for a camera whose mode
@@ -249,7 +240,6 @@ async fn run(
     if let Some(spool) = &spool {
         finalise_left_open(spool).await;
     }
-    let mut last_prune = tokio::time::Instant::now();
     let mut cameras: HashMap<CameraId, Camera> = HashMap::new();
     loop {
         match tokio::time::timeout(idle, rx.recv()).await {
@@ -316,50 +306,18 @@ async fn run(
                     close_open(spool, *id, camera).await;
                 }
             }
-            if last_prune.elapsed() >= PRUNE_EVERY {
-                last_prune = tokio::time::Instant::now();
-                prune(spool, &shared).await;
-            }
         }
         let shared = lock(&shared);
         cameras.retain(|id, c| c.generation == shared.generation(*id));
     }
 }
 
-/// Rows left open by a stop become final; once, at start. Rows without a key
-/// are a previous org's: `nexus-engine enroll` cleans up from its own process,
-/// and the engine it then restarts went on spooling until it stopped.
+/// Rows left open by a stop become final; once, at start.
 async fn finalise_left_open(spool: &Spool) {
-    if spool.keys.current().is_none() {
-        // Not fatal: the uplink sends nothing without a key either.
-        if let Err(e) = spool.store.plate_spool_clear().await {
-            warn!(error = %e, "alpr: plate spool rows without a key not cleared");
-        }
-        return;
-    }
     match spool.store.plate_spool_finalise_open().await {
         Ok(0) => {}
         Ok(rows) => info!(rows, "alpr: plate spool rows left open made final"),
         Err(e) => warn!(error = %e, "alpr: plate spool rows left open not made final"),
-    }
-}
-
-async fn prune(spool: &Spool, shared: &Mutex<Shared>) {
-    match spool
-        .store
-        .plate_spool_prune(chrono::Utc::now().timestamp_millis())
-        .await
-    {
-        Ok(0) => {}
-        Ok(rows) => {
-            let total = {
-                let mut shared = lock(shared);
-                shared.spool_dropped += rows;
-                shared.spool_dropped
-            };
-            warn!(rows, total, "alpr: plate spool rows dropped by age or cap");
-        }
-        Err(e) => warn!(error = %e, "alpr: plate spool prune failed"),
     }
 }
 
@@ -1311,25 +1269,5 @@ pub(crate) mod tests {
         feed.submit(1, frame, Arc::new(Vec::new()));
         counted_pass(&handle).await;
         assert_eq!(rows_of(&store).await, Vec::new());
-    }
-
-    /// `nexus-engine enroll` removes the key and clears the spool from its own
-    /// process, while the engine still spools until its restart.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn rows_without_a_key_are_cleared_at_the_next_start() {
-        for profile in ["cpu", "hailo"] {
-            let dir = tempfile::tempdir().unwrap();
-            let store = test_store(dir.path()).await;
-            let item = crate::plate_uplink::tests::item("s-1", 1);
-            store.plate_spool_upsert(&item).await.unwrap();
-            let spool = Spool {
-                store: store.clone(),
-                keys: keys(dir.path(), false),
-                recogniser_model: "rec-test".into(),
-            };
-            let mocks = Mocks::new(true);
-            let _next = AlprWorker::start(mocks.models(), Some(profile), Some(spool), WAIT, 64);
-            until_rows(&store, "the cleared spool", |r| r.is_empty()).await;
-        }
     }
 }

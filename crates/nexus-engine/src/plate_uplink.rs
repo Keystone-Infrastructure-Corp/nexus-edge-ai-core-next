@@ -1,11 +1,14 @@
 //! SPEC-253: the plate uplink. Sends the plate spool to the cloud in batches,
-//! one in flight at a time, and deletes what the cloud answered for.
+//! one in flight at a time, and deletes what the cloud answered for. As the
+//! only sender, and a task that always runs, it also clears the spool of a
+//! previous org's rows and prunes it, connected or not, before it sends.
 //!
 //! It sends only while the cloud advertises `plate_sighting_batch` and the
 //! tunnel is up. Logs carry counts and the wire's fixed reason words, never a
 //! token or a sealed value.
 
 use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,9 +16,10 @@ use std::time::Duration;
 use nexus_cloud_client::sink::build_plate_sighting_batch_envelope;
 use nexus_cloud_client::{cloud_capabilities, TunnelOutbox};
 use nexus_cloud_protocol::v1::PlateSightingBatchAckPayload;
-use nexus_store::Store;
+use nexus_store::{Store, StoreError};
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
+use tokio::time::Instant;
 use tracing::{debug, warn};
 
 use crate::plate_key::PlateKeyStore;
@@ -32,6 +36,8 @@ const REFUSED_BACKOFF: Duration = Duration::from_secs(60);
 const IDLE_POLL: Duration = Duration::from_secs(1);
 /// The pause after a store error, so a failing disk sees no tight loop.
 const STORE_BACKOFF: Duration = Duration::from_secs(30);
+/// How often the spool is pruned.
+const PRUNE_EVERY: Duration = Duration::from_secs(60);
 
 /// Shared by the uplink task and the tunnel dispatch, which hands it the acks.
 #[derive(Default)]
@@ -41,6 +47,15 @@ pub struct PlateUplink {
     waiter: Mutex<Option<(String, oneshot::Sender<PlateSightingBatchAckPayload>)>>,
     rejected: AtomicU64,
     refused_drops: AtomicU64,
+    spool_dropped: AtomicU64,
+}
+
+/// What must have worked on the spool before a row of it may be sent.
+struct Upkeep {
+    /// The [`PlateKeyStore::removals`] at which the spool was last free of a
+    /// previous org's rows; `None` until it is.
+    clean_at: Option<u64>,
+    pruned_at: Option<Instant>,
 }
 
 impl PlateUplink {
@@ -56,6 +71,12 @@ impl PlateUplink {
         self.refused_drops.load(Ordering::Relaxed)
     }
 
+    /// Spool rows dropped by the prune (age or row cap).
+    #[cfg_attr(not(test), allow(dead_code))] // read by tests; the count is logged
+    pub fn plate_spool_dropped(&self) -> u64 {
+        self.spool_dropped.load(Ordering::Relaxed)
+    }
+
     /// Hands `ack` to the batch sent as envelope `in_reply_to`. `false` when
     /// no batch waits for it (it came too late, say).
     pub fn ack(&self, in_reply_to: &str, ack: PlateSightingBatchAckPayload) -> bool {
@@ -64,17 +85,63 @@ impl PlateUplink {
     }
 
     /// Drains the spool for as long as the engine runs. Rows on a box without
-    /// a plate key are a previous org's and are never sent.
-    pub async fn run(
+    /// a plate key, and rows older than a key's removal, are a previous org's
+    /// and are never sent.
+    ///
+    /// The key is looked at in the call, not at the first poll: call it before
+    /// the tunnel that can install one starts.
+    pub fn run(
         self: Arc<Self>,
         store: Arc<Store>,
         outbox: Arc<TunnelOutbox>,
         keys: Arc<PlateKeyStore>,
-    ) {
-        loop {
-            let pause = self.send_one(&store, &outbox, &keys).await;
-            tokio::time::sleep(pause).await;
+    ) -> impl Future<Output = ()> + Send {
+        let removals = keys.removals();
+        let mut upkeep = Upkeep {
+            clean_at: keys.current().map(|_| removals),
+            pruned_at: None,
+        };
+        async move {
+            loop {
+                let pause = match self.keep_up(&store, &keys, &mut upkeep).await {
+                    Ok(clean_at) => self.send_one(&store, &outbox, &keys, clean_at).await,
+                    Err(e) => {
+                        warn!(error = %e, "plate uplink: spool clear or prune failed; sending nothing");
+                        STORE_BACKOFF
+                    }
+                };
+                tokio::time::sleep(pause).await;
+            }
         }
+    }
+
+    /// Clears and prunes the spool when due. Returns the removal count up to
+    /// which the spool is clean.
+    async fn keep_up(
+        &self,
+        store: &Store,
+        keys: &PlateKeyStore,
+        upkeep: &mut Upkeep,
+    ) -> Result<u64, StoreError> {
+        let removals = keys.removals();
+        if upkeep.clean_at != Some(removals) {
+            store.plate_spool_clear().await?;
+            upkeep.clean_at = Some(removals);
+        }
+        if upkeep
+            .pruned_at
+            .is_none_or(|at| at.elapsed() >= PRUNE_EVERY)
+        {
+            let rows = store
+                .plate_spool_prune(chrono::Utc::now().timestamp_millis())
+                .await?;
+            upkeep.pruned_at = Some(Instant::now());
+            if rows > 0 {
+                let total = self.spool_dropped.fetch_add(rows, Ordering::Relaxed) + rows;
+                warn!(rows, total, "alpr: plate spool rows dropped by age or cap");
+            }
+        }
+        Ok(removals)
     }
 
     /// Sends the oldest rows as one batch and settles them by its ack.
@@ -84,11 +151,13 @@ impl PlateUplink {
         store: &Store,
         outbox: &TunnelOutbox,
         keys: &PlateKeyStore,
+        clean_at: u64,
     ) -> Duration {
         let ready = || {
             outbox.is_connected()
                 && outbox.supports(cloud_capabilities::PLATE_SIGHTING_BATCH)
                 && keys.current().is_some()
+                && keys.removals() == clean_at
         };
         if !ready() {
             return IDLE_POLL;
@@ -101,7 +170,7 @@ impl PlateUplink {
             }
         };
         // Asked again: the tunnel may have reconnected during the read, to a
-        // cloud that has not advertised the tag.
+        // cloud that has not advertised the tag, or to another org's.
         if rows.is_empty() || !ready() {
             return IDLE_POLL;
         }
@@ -184,14 +253,12 @@ pub(crate) mod tests {
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use super::*;
+    use crate::alpr_worker::tests::{keys, test_store};
     use async_trait::async_trait;
     use nexus_cloud_client::{TunnelError, TunnelHandle};
     use nexus_cloud_protocol::v1::{Envelope, EnvelopeBody, PlateSighting, PlateSightingRejection};
     use parking_lot::Mutex;
-    use tokio::time::Instant;
-
-    use super::*;
-    use crate::alpr_worker::tests::{keys, test_store};
 
     const TAG: &str = "plate_sighting_batch";
 
@@ -277,11 +344,39 @@ pub(crate) mod tests {
         }
     }
 
-    /// A running uplink over the spool in `dir`, on paused time.
+    /// Keeps the paused clock from running on by itself.
     ///
     /// The store answers from its own threads, so an idle runtime would jump
-    /// the paused clock past the pool's timeout: a parked blocking task stops
-    /// that, and the clock moves only in [`Rig::pass`].
+    /// the clock past the pool's timeout: a parked blocking task stops that,
+    /// and the clock moves only in [`Rig::pass`].
+    type Clock = std::sync::mpsc::Sender<()>;
+
+    /// The store in `dir` with `rows` more sightings spooled, `s000` first.
+    async fn spooled(dir: &Path, rows: usize) -> (Arc<Store>, Clock) {
+        let (clock, parked) = std::sync::mpsc::channel::<()>();
+        tokio::task::spawn_blocking(move || parked.recv());
+        let store = test_store(dir).await;
+        for n in 0..rows {
+            store
+                .plate_spool_upsert(&item(&format!("s{n:03}"), 1))
+                .await
+                .unwrap();
+        }
+        (store, clock)
+    }
+
+    async fn sql(store: &Store, sql: &'static str) {
+        sqlx::query(sql).execute(store.pool()).await.unwrap();
+    }
+
+    /// Makes `s000` older than the spool keeps.
+    const EXPIRE_S000: &str = "UPDATE plate_spool SET created_at_ms = 0 WHERE sighting_id = 's000'";
+    /// Every delete of a spool row fails; reads and writes still work.
+    const BREAK_DELETES: &str = "CREATE TRIGGER broken BEFORE DELETE ON plate_spool
+         BEGIN SELECT RAISE(FAIL, 'broken'); END";
+    const MEND_DELETES: &str = "DROP TRIGGER broken";
+
+    /// A running uplink on paused time.
     struct Rig {
         store: Arc<Store>,
         outbox: Arc<TunnelOutbox>,
@@ -289,25 +384,20 @@ pub(crate) mod tests {
         uplink: Arc<PlateUplink>,
         keys: Arc<PlateKeyStore>,
         task: tokio::task::JoinHandle<()>,
-        _clock: std::sync::mpsc::Sender<()>,
+        _clock: Clock,
     }
 
     impl Rig {
         /// Spools `rows` sightings, `s000` first, and starts the uplink with
         /// no connection.
         async fn offline(dir: &Path, rows: usize) -> Self {
-            let (clock, parked) = std::sync::mpsc::channel::<()>();
-            tokio::task::spawn_blocking(move || parked.recv());
-            let store = test_store(dir).await;
-            for n in 0..rows {
-                store
-                    .plate_spool_upsert(&item(&format!("s{n:03}"), 1))
-                    .await
-                    .unwrap();
-            }
+            Self::start(spooled(dir, rows).await, keys(dir, true))
+        }
+
+        /// Starts the uplink with no connection.
+        fn start((store, clock): (Arc<Store>, Clock), keys: Arc<PlateKeyStore>) -> Self {
             let outbox = Arc::new(TunnelOutbox::new());
             let uplink = Arc::new(PlateUplink::default());
-            let keys = keys(dir, true);
             let task = tokio::spawn(uplink.clone().run(
                 store.clone(),
                 outbox.clone(),
@@ -326,9 +416,14 @@ pub(crate) mod tests {
 
         async fn online(dir: &Path, rows: usize) -> Self {
             let rig = Self::offline(dir, rows).await;
-            rig.connect();
-            rig.outbox.update_caps(Some(&[TAG.to_string()]));
+            rig.go_online();
             rig
+        }
+
+        /// Connects to a cloud that takes plate batches.
+        fn go_online(&self) {
+            self.connect();
+            self.outbox.update_caps(Some(&[TAG.to_string()]));
         }
 
         fn connect(&self) {
@@ -585,5 +680,103 @@ pub(crate) mod tests {
         assert_eq!(next.ids(), ["s032", "s033"]);
         rig.uplink.ack(&next.id, stored(next.ids()));
         rig.until_left(&[]).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_row_is_not_in_the_first_batch_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, clock) = spooled(dir.path(), 2).await;
+        sql(&store, EXPIRE_S000).await;
+        let rig = Rig::start((store, clock), keys(dir.path(), true));
+        rig.go_online();
+        assert_eq!(rig.batch(1).await.ids(), ["s001"]);
+        rig.until_left(&[("s001", 1)]).await;
+        assert_eq!(rig.uplink.plate_spool_dropped(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_rows_are_pruned_without_plate_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, clock) = spooled(dir.path(), 2).await;
+        sql(&store, EXPIRE_S000).await;
+        let keys = keys(dir.path(), true);
+        let spool = crate::alpr_worker::Spool {
+            store: store.clone(),
+            keys: keys.clone(),
+            recogniser_model: String::new(),
+        };
+        let (_feed, handle) = crate::alpr_worker::AlprWorker::spawn_live(None, Some("cpu"), spool);
+        assert_eq!(handle.available(), Err("models_missing"));
+        let rig = Rig::start((store, clock), keys);
+        rig.pass(Duration::from_secs(5)).await;
+        assert_eq!(rig.left().await.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rows_that_expire_while_not_connected_are_pruned_every_minute() {
+        let dir = tempfile::tempdir().unwrap();
+        let rig = Rig::offline(dir.path(), 2).await;
+        rig.pass(Duration::from_secs(5)).await;
+        assert_eq!(rig.left().await.len(), 2);
+        sql(&rig.store, EXPIRE_S000).await;
+        rig.pass(Duration::from_secs(65)).await;
+        assert_eq!(rig.left().await, [("s001".to_string(), 1)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_sent_until_a_failed_prune_has_worked() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, clock) = spooled(dir.path(), 2).await;
+        sql(&store, EXPIRE_S000).await;
+        sql(&store, BREAK_DELETES).await;
+        let rig = Rig::start((store, clock), keys(dir.path(), true));
+        rig.go_online();
+        rig.pass(Duration::from_secs(5)).await;
+        assert_eq!(rig.cloud.sent().len(), 0);
+        sql(&rig.store, MEND_DELETES).await;
+        assert_eq!(rig.batch(1).await.ids(), ["s001"]);
+    }
+
+    /// `nexus-engine enroll` removes the key and clears the spool from its own
+    /// process, while the engine still spools until its restart.
+    #[tokio::test(start_paused = true)]
+    async fn a_previous_orgs_rows_are_not_sent_when_their_clear_failed_at_start() {
+        use crate::plate_key::tests::{hmac, seal_public, update};
+        let dir = tempfile::tempdir().unwrap();
+        let (store, clock) = spooled(dir.path(), 2).await;
+        sql(&store, BREAK_DELETES).await;
+        let rig = Rig::start((store, clock), keys(dir.path(), false));
+        rig.pass(Duration::from_secs(1)).await;
+        rig.keys
+            .install(&update(1, &hmac(2), &seal_public(2)))
+            .unwrap();
+        rig.go_online();
+        rig.pass(Duration::from_secs(5)).await;
+        assert_eq!(rig.cloud.sent().len(), 0);
+        sql(&rig.store, MEND_DELETES).await;
+        rig.pass(Duration::from_secs(35)).await;
+        assert_eq!(rig.cloud.sent().len(), 0);
+        assert_eq!(rig.left().await, []);
+        // The new org's own sightings go out.
+        rig.store.plate_spool_upsert(&item("new", 1)).await.unwrap();
+        assert_eq!(rig.batch(1).await.ids(), ["new"]);
+    }
+
+    /// The enrolment was unreadable at start, so the previous org's key goes
+    /// only when the tunnel starts.
+    #[tokio::test(start_paused = true)]
+    async fn a_previous_orgs_rows_are_not_sent_when_its_key_is_replaced_late() {
+        use crate::plate_key::tests::{hmac, seal_public, update};
+        let dir = tempfile::tempdir().unwrap();
+        let rig = Rig::offline(dir.path(), 2).await;
+        rig.pass(Duration::from_secs(1)).await;
+        rig.keys.begin_enrolment(chrono::Utc::now());
+        rig.keys
+            .install(&update(1, &hmac(2), &seal_public(2)))
+            .unwrap();
+        rig.go_online();
+        rig.pass(Duration::from_secs(5)).await;
+        assert_eq!(rig.cloud.sent().len(), 0);
+        assert_eq!(rig.left().await, []);
     }
 }
