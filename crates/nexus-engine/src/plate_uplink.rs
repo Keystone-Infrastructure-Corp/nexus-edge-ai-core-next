@@ -695,7 +695,8 @@ pub(crate) mod tests {
             keys: keys.clone(),
             recogniser_model: String::new(),
         };
-        let (_feed, handle) = crate::alpr_worker::AlprWorker::spawn_live(None, Some("cpu"), spool);
+        let (_feed, handle) =
+            crate::alpr_worker::AlprWorker::spawn_live(None, Some("cpu"), spool, None);
         assert_eq!(handle.available(), Err("models_missing"));
         let rig = Rig::start((store, clock), keys);
         rig.pass(Duration::from_secs(5)).await;

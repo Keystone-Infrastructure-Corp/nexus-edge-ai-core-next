@@ -150,6 +150,7 @@ pub fn spawn_tunnel(
     alpr: crate::alpr_worker::AlprHandle,
     plate_key: Arc<crate::plate_key::PlateKeyStore>,
     plate_uplink: Arc<crate::plate_uplink::PlateUplink>,
+    field_crops: Arc<crate::field_crops::FieldCrops>,
 ) -> (oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
     ALPR_AVAILABLE.store(
         alpr.available().is_ok(),
@@ -202,6 +203,7 @@ pub fn spawn_tunnel(
             &replicator_kick,
             &snapshot_uploader_slot,
             &stills_uploader_slot,
+            &field_crops,
         )
         .await;
         if let Some(trace_rx) = trace_rx {
@@ -395,6 +397,7 @@ async fn install_cloud_blob_backend(
     replicator_kick: &Arc<Notify>,
     snapshot_uploader_slot: &crate::cloud_alert_sink::SnapshotUploaderSlot,
     stills_uploader_slot: &crate::cold_replicator::StillsUploaderSlot,
+    field_crops: &crate::field_crops::FieldCrops,
 ) {
     // Reuse the trace-uploader's mTLS recipe verbatim for the SAS
     // issuance hop; the gateway authenticates the edge by client
@@ -449,6 +452,8 @@ async fn install_cloud_blob_backend(
             issuer: (*issuer).clone(),
         })
             as Arc<dyn crate::cloud_alert_sink::SnapshotUploader>);
+    // SPEC-253 — field crops ask for their upload URLs the same way.
+    field_crops.install((*issuer).clone());
     let azure = Arc::new(AzureBlobBackend::new(
         crate::cold_replicator::CLOUD_HANDLE,
         issuer,
@@ -5971,11 +5976,14 @@ async fn wait_for_enrollment(
     let mut idle_logged = false;
     let mut err_logged = false;
     loop {
-        match store.get_cloud_enrollment().await {
-            Ok(Some(e)) => {
-                plate_key.begin_enrolment(e.enrolled_at);
-                return Some(e);
-            }
+        let changing = plate_key.changing.lock().await;
+        let row = store.get_cloud_enrollment().await;
+        if let Ok(Some(e)) = &row {
+            plate_key.begin_enrolment(e.enrolled_at);
+        }
+        drop(changing);
+        match row {
+            Ok(Some(e)) => return Some(e),
             Ok(None) => {
                 // INFO once, DEBUG thereafter: polling every
                 // `poll_interval` would otherwise fill the journal on a
@@ -6073,6 +6081,9 @@ mod enrollment_wait_tests {
             ca_chain_pem: cert.pem(),
             ..sample_enrollment()
         };
+        let keys = crate::alpr_worker::tests::keys(_tmp.path(), false);
+        let (field_crops, _queue) = crate::field_crops::FieldCrops::new(keys);
+        assert_eq!(field_crops.enrolment(), None);
         install_cloud_blob_backend(
             &enrollment,
             &store,
@@ -6080,6 +6091,7 @@ mod enrollment_wait_tests {
             &Arc::new(Notify::new()),
             &Default::default(),
             &Default::default(),
+            &field_crops,
         )
         .await;
         let rows = store.list_storage_backends().await.unwrap();
@@ -6088,6 +6100,7 @@ mod enrollment_wait_tests {
             .find(|r| r.handle == crate::cold_replicator::CLOUD_HANDLE)
             .expect("the tunnel's row");
         assert_eq!(row.kind, crate::cold_replicator::CLOUD_KIND);
+        assert_eq!(field_crops.enrolment(), Some(0));
     }
 
     /// BUG-201 — `nexus-engine enroll` runs in its OWN process, so it can
@@ -6138,6 +6151,30 @@ mod enrollment_wait_tests {
             "11111111-2222-3333-4444-555555555555",
         );
         assert!(keys.takes_keys());
+    }
+
+    /// SPEC-253: a row that an un-enrolment is about to delete does not open
+    /// the key store again.
+    #[tokio::test]
+    async fn the_wait_takes_no_row_while_the_enrolment_changes() {
+        let (store, tmp) = fresh_store().await;
+        store
+            .set_cloud_enrollment(&sample_enrollment())
+            .await
+            .unwrap();
+        let keys = crate::plate_key::PlateKeyStore::load(tmp.path());
+        let notify = Notify::new();
+        let (_tx, mut rx) = oneshot::channel::<()>();
+        let poll = Duration::from_millis(25);
+        let mut waiter = std::pin::pin!(wait_for_enrollment(&store, &notify, &keys, &mut rx, poll));
+        let wait = Duration::from_millis(500);
+        let un_enrolment = keys.changing.lock().await;
+        keys.remove().unwrap();
+        assert!(tokio::time::timeout(wait, &mut waiter).await.is_err());
+        store.clear_cloud_enrollment().await.unwrap();
+        drop(un_enrolment);
+        assert!(tokio::time::timeout(wait, &mut waiter).await.is_err());
+        assert!(!keys.takes_keys());
     }
 
     /// The shutdown arm must still win while unenrolled: a task parked on

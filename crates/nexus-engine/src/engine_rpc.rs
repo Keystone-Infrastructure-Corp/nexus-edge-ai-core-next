@@ -412,16 +412,17 @@ impl EngineRpcHandler {
             .await
             .map_err(|e| EngineRpcError::Internal(format!("list_cameras: {e}")))?;
         let (mut changed, mut unknown, mut refused) = (Vec::new(), Vec::new(), Vec::new());
+        let mut told = Vec::new();
         for (id, mode) in items {
             match cameras.iter_mut().find(|c| c.id == id) {
                 None => unknown.push(id),
                 Some(_) if !mode.is_off() && unavailable.is_some() => refused.push(id),
-                Some(cam) if cam.behavior.alpr_mode == mode => {}
                 Some(cam) => {
-                    cam.behavior.alpr_mode = mode;
-                    if !changed.contains(&id) {
+                    told.push(id);
+                    if cam.behavior.alpr_mode != mode && !changed.contains(&id) {
                         changed.push(id);
                     }
+                    cam.behavior.alpr_mode = mode;
                 }
             }
         }
@@ -446,20 +447,20 @@ impl EngineRpcHandler {
                 .await
                 .map_err(|e| EngineRpcError::Internal(format!("commit: {e}")))?;
         }
-        drop(saving);
-        if !changed_cameras.is_empty() {
-            for cam in &changed_cameras {
-                self.alpr.set_live(
-                    cam.id,
-                    cam.behavior.alpr_mode == nexus_config::AlprMode::Live,
-                );
-            }
-            for cam in changed_cameras
-                .iter()
-                .filter(|c| c.behavior.alpr_mode.is_off())
-            {
+        // Under the save lock too, so the worker hears of two calls in the
+        // order they were stored. Of an unchanged mode as well: a call cut off
+        // after its commit left the worker untold, and the cloud sends it again.
+        for cam in cameras.iter().filter(|c| told.contains(&c.id)) {
+            self.alpr.set_live(
+                cam.id,
+                cam.behavior.alpr_mode == nexus_config::AlprMode::Live,
+            );
+            if cam.behavior.alpr_mode.is_off() {
                 self.alpr.forget(cam.id);
             }
+        }
+        drop(saving);
+        if !changed_cameras.is_empty() {
             // The reconciler applies the stored rows; the roster reports them.
             let _ = self
                 .bus
@@ -2757,6 +2758,38 @@ mod tests {
         .unwrap();
         pass(&*feed, true);
         until_rows(&handler.store, "a spooled row", |r| r.len() == 1).await;
+    }
+
+    /// Off stops the field crops though the supervisor still feeds; shadow
+    /// brings them back, also when the row says shadow already and a call that
+    /// was cut off left the worker untold.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_mode_call_turns_the_cameras_field_crops_off_and_on() {
+        use crate::alpr_worker::tests::{all_worked, marker_crop_worker, pass};
+        let (handler, _changes, dir) = alpr_handler(hailo_alpr(), &[1]).await;
+        let (feed, alpr, mut queue) = marker_crop_worker(dir.path());
+        let handler = EngineRpcHandler {
+            alpr: alpr.clone(),
+            ..handler
+        };
+        let set = |mode: &'static str| {
+            let body = json!({ "mode": mode });
+            post_alpr(&handler, "/admin/cameras/1/alpr-mode", body)
+        };
+        set("shadow").await.unwrap();
+        pass(&*feed, true);
+        all_worked(&*feed, &alpr, 91).await;
+        assert!(queue.try_recv().is_ok());
+        set("off").await.unwrap();
+        pass(&*feed, true);
+        all_worked(&*feed, &alpr, 92).await;
+        assert!(queue.try_recv().is_err());
+        set("shadow").await.unwrap();
+        alpr.forget(1);
+        set("shadow").await.unwrap();
+        pass(&*feed, true);
+        all_worked(&*feed, &alpr, 93).await;
+        assert!(queue.try_recv().is_ok());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

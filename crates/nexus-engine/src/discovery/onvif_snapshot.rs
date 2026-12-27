@@ -87,7 +87,16 @@ pub async fn fetch_snapshot(
 /// blob PUT requires the `x-ms-blob-type: BlockBlob` header; without
 /// it the service returns `400`.
 pub async fn put_snapshot_to_sas(sas_url: &str, jpeg: &[u8]) -> Result<usize, String> {
-    let client = build_http_client()?;
+    put_jpeg_to_sas(&build_http_client()?, sas_url, jpeg).await
+}
+
+/// [`put_snapshot_to_sas`] with the caller's client: the camera client takes
+/// any server certificate.
+pub async fn put_jpeg_to_sas(
+    client: &reqwest::Client,
+    sas_url: &str,
+    jpeg: &[u8],
+) -> Result<usize, String> {
     let resp = client
         .put(sas_url)
         .header("x-ms-blob-type", "BlockBlob")

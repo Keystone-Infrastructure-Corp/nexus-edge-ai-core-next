@@ -323,6 +323,8 @@ pub async fn perform_enrollment(
     // After the cloud accepted, so a refused code costs nothing; before the row
     // is stored, so a failure leaves the box in the old org, and a tunnel that
     // starts on the row cannot have its new key removed.
+    let changing = plate_keys.changing.lock().await;
+    let took_keys = plate_keys.takes_keys();
     let stored = async {
         remove_plate_data(store, plate_keys).await?;
         store
@@ -331,10 +333,12 @@ pub async fn perform_enrollment(
             .context("persist cloud_enrollment row")
     }
     .await;
-    if stored.is_err() {
-        // Still in the old org: its cloud may send the key again.
+    if stored.is_err() && took_keys {
+        // Still in the old org: its cloud may send the key again. Not so a box
+        // that had left it, whose tunnel is up until the restart.
         plate_keys.resume_enrolment();
     }
+    drop(changing);
     stored?;
     // A previous org's talk-down library and revision would make every push
     // from this enrolment stale.
@@ -590,22 +594,49 @@ pub(crate) mod previous_enrollment_tests {
         std::fs::create_dir(tmp.path().join("plate-key.json")).unwrap();
         let keys = PlateKeyStore::load(tmp.path());
         let cloud = cloud(200).await;
-        let err = perform_enrollment(
-            &store,
-            "CODE",
-            &cloud.uri(),
-            Some("box"),
-            false,
-            30,
-            None,
-            &keys,
-        )
-        .await
-        .unwrap_err();
+        let host = cloud.uri();
+        let enroll =
+            || perform_enrollment(&store, "CODE", &host, Some("box"), false, 30, None, &keys);
+        let err = enroll().await.unwrap_err();
         assert!(format!("{err:#}").contains("plate key"), "{err:#}");
         assert!(store.get_cloud_enrollment().await.unwrap().is_none());
         // Still in the old org, whose cloud may send the key again.
         assert!(keys.takes_keys());
+        // A box that had left it, its tunnel still up, stays out.
+        keys.remove().unwrap_err();
+        enroll().await.unwrap_err();
+        assert!(!keys.takes_keys());
+    }
+
+    /// SPEC-253: an enrolment waits for another change to be done with the key
+    /// store, and one that then fails does not undo that change.
+    #[tokio::test]
+    async fn enrolment_changes_take_turns() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = open_store(tmp.path()).await;
+        let keys = PlateKeyStore::load(tmp.path());
+        // A folder in the key file's place cannot be deleted as a file.
+        std::fs::create_dir(tmp.path().join("plate-key.json")).unwrap();
+        let cloud = cloud(200).await;
+        let host = cloud.uri();
+        let mut enrol = std::pin::pin!(perform_enrollment(
+            &store,
+            "CODE",
+            &host,
+            Some("box"),
+            false,
+            30,
+            None,
+            &keys
+        ));
+        let other = keys.changing.lock().await;
+        let wait = std::time::Duration::from_millis(500);
+        assert!(tokio::time::timeout(wait, &mut enrol).await.is_err());
+        assert!(keys.takes_keys());
+        keys.remove().unwrap_err();
+        drop(other);
+        enrol.await.unwrap_err();
+        assert!(!keys.takes_keys());
     }
 
     /// BUG-424: the first enrollment has nothing to prove. The second, on the

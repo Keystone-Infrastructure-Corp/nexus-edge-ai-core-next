@@ -44,6 +44,7 @@ mod engine_rpc;
 mod entity_local_persist;
 #[cfg(unix)]
 mod fd_limit;
+mod field_crops;
 mod fleet_apply;
 mod fleet_hash;
 mod gpu;
@@ -1148,6 +1149,9 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
         Err(e) => warn!(error = %e, "alpr: enrolment unreadable; plate key not checked against it"),
     }
     let (models, recogniser_model) = plate_models(cfg.inference.model.pack_path.as_deref()).unzip();
+    // SPEC-253 — sends field crops once the tunnel installs its issuer.
+    let (field_crops, crop_queue) = field_crops::FieldCrops::new(plate_keys.clone());
+    tokio::spawn(field_crops.clone().run(crop_queue));
     let (alpr_feed, alpr_handle) = alpr_worker::AlprWorker::spawn_live(
         models,
         capability_profile.as_deref(),
@@ -1156,6 +1160,7 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
             keys: plate_keys.clone(),
             recogniser_model: recogniser_model.unwrap_or_default(),
         },
+        Some(field_crops.clone()),
     );
     match alpr_handle.available() {
         Ok(()) => info!("alpr: plate pipeline running"),
@@ -1769,6 +1774,7 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
         alpr_handle.clone(),
         plate_keys.clone(),
         plate_uplink,
+        field_crops,
     );
 
     // Phase 9 (M_OTA) — boot-time finalize of any update that was

@@ -4,8 +4,10 @@
 //! (through [`AlprFeed`]); it runs one [`AlprCamera`] per camera and keeps
 //! readiness counts where others can read them ([`AlprHandle`]). Plate text
 //! never leaves this worker: a live camera's sightings leave it tokened and
-//! sealed, into the plate spool only. It holds no outbox, bus or tunnel, and
-//! logs counts and camera ids only.
+//! sealed, into the plate spool only. The one other way out is
+//! [`FieldCrops`]: the plate's bare pixels, once per read track, while the
+//! cloud may take them. It holds no outbox, bus or tunnel, and logs counts and
+//! camera ids only.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -16,10 +18,11 @@ use nexus_alpr::{AlprCamera, PlateLocaliser, PlateRecogniser, ReadinessCounts, S
 use nexus_cloud_protocol::v1::PlateSighting;
 use nexus_pipeline::{AlprFeed, NoopAlprFeed};
 use nexus_store::Store;
-use nexus_types::{CameraId, Frame, TrackedObject};
+use nexus_types::{BBox, CameraId, Frame, TrackedObject};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+use crate::field_crops::{Crop, FieldCrops};
 use crate::plate_key::PlateKeyStore;
 
 /// The plate localiser and recogniser.
@@ -49,17 +52,25 @@ pub struct Spool {
 
 impl AlprWorker {
     /// Starts the worker, which spools the sightings of the cameras set live
-    /// through [`AlprHandle::set_live`]. Without models, on a Hailo profile,
-    /// or with no profile (the probe did not answer in time), it starts
-    /// nothing: the feed drops every frame and [`AlprHandle::available`] says
-    /// why. Rows an earlier run left open in the spool are made final either
-    /// way.
+    /// through [`AlprHandle::set_live`] and offers the field crops of every
+    /// camera. Without models, on a Hailo profile, or with no profile (the
+    /// probe did not answer in time), it starts nothing: the feed drops every
+    /// frame and [`AlprHandle::available`] says why. Rows an earlier run left
+    /// open in the spool are made final either way.
     pub fn spawn_live(
         models: Option<PlateModels>,
         profile: Option<&str>,
         spool: Spool,
+        crops: Option<Arc<FieldCrops>>,
     ) -> (Arc<dyn AlprFeed>, AlprHandle) {
-        Self::start(models, profile, Some(spool), TRACK_IDLE, QUEUE_FRAMES)
+        Self::start(
+            models,
+            profile,
+            Some(spool),
+            crops,
+            TRACK_IDLE,
+            QUEUE_FRAMES,
+        )
     }
 
     /// The shadow-only worker the tests of other modules start: no spool.
@@ -78,13 +89,14 @@ impl AlprWorker {
         idle: Duration,
         queue: usize,
     ) -> (Arc<dyn AlprFeed>, AlprHandle) {
-        Self::start(models, profile, None, idle, queue)
+        Self::start(models, profile, None, None, idle, queue)
     }
 
     fn start(
         models: Option<PlateModels>,
         profile: Option<&str>,
         spool: Option<Spool>,
+        crops: Option<Arc<FieldCrops>>,
         idle: Duration,
         queue: usize,
     ) -> (Arc<dyn AlprFeed>, AlprHandle) {
@@ -110,7 +122,7 @@ impl AlprWorker {
             return (Arc::new(NoopAlprFeed), handle);
         };
         let (tx, rx) = mpsc::channel(queue.max(1));
-        tokio::spawn(run(models, rx, shared.clone(), idle, spool));
+        tokio::spawn(run(models, rx, shared.clone(), idle, spool, crops));
         (Arc::new(Feed { tx, shared }), handle)
     }
 }
@@ -123,6 +135,9 @@ struct Shared {
     generation: HashMap<CameraId, u64>,
     /// Cameras whose stored mode is live.
     live: HashSet<CameraId>,
+    /// Cameras set to off or deleted since the start. Their supervisor feeds
+    /// on until the reconciler stops it.
+    off: HashSet<CameraId>,
     no_key_drops: u64,
 }
 
@@ -159,9 +174,11 @@ impl AlprHandle {
     }
 
     /// Whether the camera's stored mode is live: only a live camera's
-    /// sightings are spooled.
+    /// sightings are spooled. A camera whose mode is off is forgotten after
+    /// this call.
     pub fn set_live(&self, camera_id: CameraId, live: bool) {
         let mut shared = lock(&self.shared);
+        shared.off.remove(&camera_id);
         if live {
             shared.live.insert(camera_id);
         } else {
@@ -176,11 +193,13 @@ impl AlprHandle {
     }
 
     /// Drops the camera's counts and track state, for a camera whose mode
-    /// went back to off. Frames it queued before are dropped too.
+    /// went back to off. Frames it queued before are dropped too, and it
+    /// offers no field crop until the next [`Self::set_live`].
     pub fn forget(&self, camera_id: CameraId) {
         let mut shared = lock(&self.shared);
         shared.counts.remove(&camera_id);
         *shared.generation.entry(camera_id).or_default() += 1;
+        shared.off.insert(camera_id);
     }
 }
 
@@ -228,6 +247,8 @@ struct Camera {
     closed: HashSet<uuid::Uuid>,
     /// The re-id entity id a sighting used, kept for its later revisions.
     entities: HashMap<uuid::Uuid, String>,
+    /// The plate of each sighting without its final yet, as last reported.
+    crops: HashMap<uuid::Uuid, Crop>,
 }
 
 async fn run(
@@ -236,6 +257,7 @@ async fn run(
     shared: Arc<Mutex<Shared>>,
     idle: Duration,
     spool: Option<Spool>,
+    crops: Option<Arc<FieldCrops>>,
 ) {
     if let Some(spool) = &spool {
         finalise_left_open(spool).await;
@@ -264,18 +286,24 @@ async fn run(
                     open: HashMap::new(),
                     closed: HashSet::new(),
                     entities: HashMap::new(),
+                    crops: HashMap::new(),
                 });
                 camera.last_frame = tokio::time::Instant::now();
                 camera.last_mono = q.frame.captured_mono;
-                let ended = tokio::task::block_in_place(|| {
-                    camera
+                let (ended, events) = tokio::task::block_in_place(|| {
+                    let ended = camera
                         .alpr
                         .on_frame(&q.frame, &q.tracked, q.frame.captured_mono)
-                        .len()
+                        .len();
+                    let events = camera.alpr.take_events();
+                    if let Some(crops) = &crops {
+                        crop_events(crops, &shared, q.camera_id, camera, &events, Some(&q.frame));
+                    }
+                    (ended, events)
                 });
                 // Spooled before the counts show the track, so a reader of the
                 // counts sees the spool already written.
-                spool_events(spool.as_ref(), &shared, q.camera_id, camera).await;
+                spool_events(spool.as_ref(), &shared, q.camera_id, camera, events).await;
                 publish(&shared, q.camera_id, camera, ended);
             }
             Err(_) => {}
@@ -287,7 +315,11 @@ async fn run(
             camera.alpr.expire(std::time::Instant::now());
             if camera.last_frame.elapsed() >= idle {
                 let ended = camera.alpr.end_tracks(camera.last_mono).len();
-                spool_events(spool.as_ref(), &shared, *id, camera).await;
+                let events = camera.alpr.take_events();
+                if let Some(crops) = &crops {
+                    crop_events(crops, &shared, *id, camera, &events, None);
+                }
+                spool_events(spool.as_ref(), &shared, *id, camera, events).await;
                 if ended > 0 {
                     publish(&shared, *id, camera, ended);
                 }
@@ -321,6 +353,73 @@ async fn finalise_left_open(spool: &Spool) {
     }
 }
 
+/// Keeps the plate of each sighting reported on `frame`, and offers the kept
+/// one at the sighting's final. A sighting that a tracker split reopened has
+/// none left, so it is offered once per tracked read. A camera that is off
+/// keeps and offers nothing.
+fn crop_events(
+    crops: &FieldCrops,
+    shared: &Mutex<Shared>,
+    camera_id: CameraId,
+    camera: &mut Camera,
+    events: &[SightingEvent],
+    frame: Option<&Frame>,
+) {
+    for event in events {
+        // A report before the final comes of a read on `frame` itself.
+        let cut = frame
+            .filter(|_| !event.is_final)
+            .and_then(|frame| cut_plate(frame, event.plate_box, crops.enrolment()?));
+        // Held to the end, so that nothing is offered once `forget` returned.
+        let shared = lock(shared);
+        if shared.off.contains(&camera_id) || shared.generation(camera_id) != camera.generation {
+            return;
+        }
+        let kept = camera.crops.remove(&event.sighting_id);
+        if event.is_final {
+            let dropped = kept.and_then(|crop| crops.offer(crop));
+            // Logged without the lock, which the supervisors take per frame.
+            drop(shared);
+            if let Some(total) = dropped {
+                warn!(total, "alpr: field crops dropped, the queue is full");
+            }
+        } else if let Some(crop) = cut {
+            camera.crops.insert(event.sighting_id, crop);
+        }
+    }
+}
+
+/// The pixels of `frame` under `plate_box` (x, y, w, h), at their own size.
+fn cut_plate(frame: &Frame, [x, y, w, h]: [u32; 4], enrolment: u64) -> Option<Crop> {
+    let (x2, y2) = (
+        x.saturating_add(w).min(frame.width),
+        y.saturating_add(h).min(frame.height),
+    );
+    let (width, height) = (x2.checked_sub(x)?, y2.checked_sub(y)?);
+    let bbox = BBox {
+        x1: x as f32,
+        y1: y as f32,
+        x2: x2 as f32,
+        y2: y2 as f32,
+    };
+    let rgb = nexus_reid::frame_to_rgb_borrowed_or_owned(frame).ok()?;
+    let rgb = nexus_reid::crop_and_resize(
+        rgb.as_slice(),
+        frame.width,
+        frame.height,
+        &bbox,
+        width,
+        height,
+    )
+    .ok()?;
+    Some(Crop {
+        rgb,
+        width,
+        height,
+        enrolment,
+    })
+}
+
 /// Spools the camera's new sighting events when its stored mode is live;
 /// otherwise drops them.
 async fn spool_events(
@@ -328,8 +427,8 @@ async fn spool_events(
     shared: &Mutex<Shared>,
     camera_id: CameraId,
     camera: &mut Camera,
+    events: Vec<SightingEvent>,
 ) {
-    let events = camera.alpr.take_events();
     let Some(spool) = spool.filter(|_| lock(shared).live.contains(&camera_id)) else {
         return;
     };
@@ -559,12 +658,12 @@ pub(crate) mod tests {
         }
     }
 
-    /// A sharp 1536-wide frame, the narrowest the pipeline works on.
+    /// A sharp 1536-wide frame, the narrowest the pipeline works on. Green and
+    /// blue tell a pixel's column and row.
     fn frame() -> Arc<Frame> {
         let (width, height) = (1536u32, 240u32);
         let data = (0..height)
-            .flat_map(|y| (0..width).map(move |x| if (x + y) % 2 == 0 { 255 } else { 0 }))
-            .flat_map(|v| [v, v, v])
+            .flat_map(|y| (0..width).flat_map(move |x| pixel(x, y)))
             .collect();
         Arc::new(Frame {
             camera_id: 1,
@@ -577,6 +676,11 @@ pub(crate) mod tests {
             data: Arc::new(data),
             trace_id: String::new(),
         })
+    }
+
+    fn pixel(x: u32, y: u32) -> [u8; 3] {
+        let sharp = if (x + y).is_multiple_of(2) { 255 } else { 0 };
+        [sharp, (x % 251) as u8, y as u8]
     }
 
     fn vehicle(age_frames: u32) -> Arc<Vec<TrackedObject>> {
@@ -614,16 +718,20 @@ pub(crate) mod tests {
     /// One vehicle seen for 20 frames, then, with `trailing`, the empty
     /// frame that tells the worker it left.
     pub(crate) fn pass(feed: &dyn AlprFeed, trailing: bool) {
+        pass_on(1, feed, trailing);
+    }
+
+    fn pass_on(camera_id: CameraId, feed: &dyn AlprFeed, trailing: bool) {
         let frame = frame();
         for age in 0..20 {
-            feed.submit(1, frame.clone(), vehicle(age));
+            feed.submit(camera_id, frame.clone(), vehicle(age));
         }
         if trailing {
-            feed.submit(1, frame, Arc::new(Vec::new()));
+            feed.submit(camera_id, frame, Arc::new(Vec::new()));
         }
     }
 
-    async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    pub(crate) async fn until(what: &str, mut done: impl FnMut() -> bool) {
         let start = Instant::now();
         while !done() {
             assert!(start.elapsed() < WAIT, "timed out waiting for {what}");
@@ -805,11 +913,14 @@ pub(crate) mod tests {
             leak_test_child();
             return;
         }
+        run_leak_child("plate_text_reaches_no_debug_json_log_or_file");
+    }
+
+    /// Runs `test` of this module in a child process and looks for the marker
+    /// in what it printed and wrote.
+    fn run_leak_child(test: &str) {
         let dir = tempfile::tempdir().unwrap();
-        let name = concat!(
-            module_path!(),
-            "::plate_text_reaches_no_debug_json_log_or_file"
-        );
+        let name = format!("{}::{test}", module_path!());
         let name = name.split_once("::").unwrap().1;
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args([name, "--exact", "--nocapture", "--test-threads=1"])
@@ -830,7 +941,20 @@ pub(crate) mod tests {
         for out in [&stdout, &stderr] {
             assert!(!out.contains(MARKER) && !out.contains(&lower), "{out}");
         }
-        let mut stack = vec![dir.path().to_path_buf()];
+        for (path, bytes) in files_under(dir.path()) {
+            // The database and its -wal and -shm files too.
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(
+                !text.contains(MARKER) && !text.contains(&lower),
+                "{}",
+                path.display()
+            );
+        }
+    }
+
+    fn files_under(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        let mut files = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
         while let Some(path) = stack.pop() {
             if path.is_dir() {
                 for entry in std::fs::read_dir(&path).unwrap() {
@@ -838,29 +962,35 @@ pub(crate) mod tests {
                 }
             } else {
                 let bytes = std::fs::read(&path).unwrap();
-                // The database and its -wal and -shm files too.
-                let text = String::from_utf8_lossy(&bytes);
-                assert!(
-                    !text.contains(MARKER) && !text.contains(&lower),
-                    "{}",
-                    path.display()
-                );
+                files.push((path, bytes));
             }
         }
+        files
     }
 
-    fn leak_test_child() {
+    /// Captures every log line of this child process, one JSON object each.
+    fn capture_logs() -> LogBuffer {
         let logs = LogBuffer::default();
         let writer = logs.clone();
         tracing_subscriber::fmt()
+            .json()
             .with_max_level(tracing::Level::TRACE)
             .with_writer(move || writer.clone())
             .init();
-        let runtime = tokio::runtime::Builder::new_multi_thread()
+        logs
+    }
+
+    fn child_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
-            .unwrap();
+            .unwrap()
+    }
+
+    fn leak_test_child() {
+        let logs = capture_logs();
+        let runtime = child_runtime();
         runtime.block_on(async {
             let dir = std::env::current_dir().unwrap();
             let store = test_store(&dir).await;
@@ -901,6 +1031,132 @@ pub(crate) mod tests {
         let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
         assert!(!logs.is_empty(), "the subscriber captured nothing");
         assert!(!logs.contains(MARKER), "{logs}");
+    }
+
+    /// The same for the way out the field crops have: neither the cloud, a log
+    /// line nor a file gets what ties a crop to its plate,
+    /// camera or sighting, and only the cloud gets the crop. A live camera,
+    /// so the worker holds the token and spools the sighting; the database is
+    /// where those two belong.
+    #[test]
+    fn a_field_crop_leaves_with_nothing_that_names_it() {
+        if std::env::var_os(LEAK_CHILD).is_some() {
+            crop_leak_child();
+            return;
+        }
+        run_leak_child("a_field_crop_leaves_with_nothing_that_names_it");
+    }
+
+    fn crop_leak_child() {
+        use crate::field_crops::tests::{crop_id, grant, Cloud, SIGNATURE};
+        /// Long enough to be found by its digits.
+        const CAMERA: CameraId = 7_654_321;
+        let logs = capture_logs();
+        let runtime = child_runtime();
+        let dir = std::env::current_dir().unwrap();
+        let (rows, posts, puts) = runtime.block_on(async {
+            let store = test_store(&dir).await;
+            let keys = keys(&dir, true);
+            let cloud = Cloud::start(|base, before, req| {
+                if req.method == "POST" && before == 1 {
+                    let id = crop_id(req);
+                    return wiremock::ResponseTemplate::new(403)
+                        .set_body_string(format!("{id} sig={SIGNATURE}"));
+                }
+                grant(base, before, req)
+            })
+            .await;
+            let (crops, queue) = FieldCrops::new(keys.clone());
+            crops.install(cloud.issuer());
+            tokio::spawn(crops.clone().run(queue));
+            let spool = Spool {
+                store: store.clone(),
+                keys,
+                recogniser_model: "rec-test".into(),
+            };
+            let models = Mocks::new(true).models();
+            let (feed, handle) = crop_worker(models, Some(spool), crops);
+            handle.set_live(CAMERA, true);
+            pass_on(CAMERA, &*feed, true);
+            cloud.until_sent("PUT", 1).await;
+            // Forgotten between the two, or the second goes on from the first.
+            handle.forget(CAMERA);
+            handle.set_live(CAMERA, true);
+            pass_on(CAMERA, &*feed, true);
+            let rows = until_rows(&store, "two final rows", |r| {
+                r.len() == 2 && r.iter().all(|r| r.is_final)
+            })
+            .await;
+            cloud.until_sent("POST", 2).await;
+            until("the refusal's log line", || {
+                String::from_utf8_lossy(&logs.0.lock().unwrap()).contains("in an hour")
+            })
+            .await;
+            (rows, cloud.sent("POST"), cloud.sent("PUT"))
+        });
+        assert_eq!((posts.len(), puts.len()), (2, 1));
+
+        let mut names = vec![MARKER.to_lowercase()];
+        for row in &rows {
+            let item = &row.item;
+            names.extend([
+                item.sighting_id.clone(),
+                item.sighting_id.replace('-', ""),
+                item.plate_token.to_lowercase(),
+                item.plate_token_folded.to_lowercase(),
+            ]);
+        }
+        let camera = CAMERA.to_string();
+        let holds =
+            |bytes: &[u8], name: &str| String::from_utf8_lossy(bytes).to_lowercase().contains(name);
+        for req in posts.iter().chain(&puts) {
+            let head = format!("{} {} {:?}", req.method, req.url, req.headers);
+            for name in names.iter().chain([&camera]) {
+                assert!(!holds(head.as_bytes(), name) && !holds(&req.body, name));
+            }
+        }
+
+        // What the crop's own requests carry goes nowhere else.
+        let mut own: Vec<String> = posts.iter().map(crop_id).collect();
+        own.push(SIGNATURE.to_lowercase());
+        let logs = logs.0.lock().unwrap().clone();
+        let lines: Vec<serde_json::Value> = logs
+            .split(|b| *b == b'\n')
+            .filter(|l| !l.is_empty())
+            .map(|l| serde_json::from_slice(l).unwrap())
+            .collect();
+        let mut from_the_sender = 0;
+        for line in lines {
+            let target = line["target"].as_str().unwrap();
+            let text = line.to_string();
+            for name in names.iter().chain(&own) {
+                assert!(!holds(text.as_bytes(), name), "{text}");
+            }
+            if target.ends_with("::field_crops") {
+                from_the_sender += 1;
+                assert!(!text.contains(&camera), "{text}");
+            }
+        }
+        assert!(from_the_sender > 0, "the sender logged nothing");
+
+        for (path, bytes) in files_under(&dir) {
+            let shown = path.display();
+            for name in &own {
+                assert!(!holds(&bytes, name), "{shown}");
+            }
+            let jpeg = &puts[0].body;
+            assert!(!bytes.windows(jpeg.len()).any(|w| w == jpeg), "{shown}");
+            if !path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("nexus.db")
+            {
+                for name in names.iter().chain([&camera]) {
+                    assert!(!holds(&bytes, name), "{shown}");
+                }
+            }
+        }
     }
 
     // ── SPEC-253: the spool of live cameras ──
@@ -948,7 +1204,7 @@ pub(crate) mod tests {
             keys,
             recogniser_model: "rec-test".into(),
         };
-        AlprWorker::start(Some(models), Some("cpu"), Some(spool), WAIT, 64)
+        AlprWorker::start(Some(models), Some("cpu"), Some(spool), None, WAIT, 64)
     }
 
     async fn rows_of(store: &Store) -> Vec<nexus_store::plate_spool::SpoolRow> {
@@ -1086,7 +1342,8 @@ pub(crate) mod tests {
                 recogniser_model: "rec-test".into(),
             };
             let mocks = Mocks::new(true);
-            let _next = AlprWorker::start(mocks.models(), Some(profile), Some(spool), WAIT, 64);
+            let _next =
+                AlprWorker::start(mocks.models(), Some(profile), Some(spool), None, WAIT, 64);
             let done = until_rows(&store, "the row made final", |r| {
                 r.first().is_some_and(|r| r.is_final)
             })
@@ -1287,5 +1544,300 @@ pub(crate) mod tests {
         feed.submit(1, frame, Arc::new(Vec::new()));
         counted_pass(&handle).await;
         assert_eq!(rows_of(&store).await, Vec::new());
+    }
+
+    // ── SPEC-253: field crops ──
+
+    /// A running worker that offers field crops.
+    fn crop_worker(
+        models: Option<PlateModels>,
+        spool: Option<Spool>,
+        crops: Arc<FieldCrops>,
+    ) -> (Arc<dyn AlprFeed>, AlprHandle) {
+        AlprWorker::start(models, Some("cpu"), spool, Some(crops), WAIT, 64)
+    }
+
+    /// The field crops of a box that may ask for upload URLs, and its queue.
+    fn field_crops(dir: &std::path::Path) -> (Arc<FieldCrops>, mpsc::Receiver<Crop>) {
+        let (crops, queue) = FieldCrops::new(keys(dir, true));
+        crops.install(nexus_storage_cloud::GatewaySasIssuer::new(
+            reqwest::Client::new(),
+            "http://127.0.0.1:9",
+        ));
+        (crops, queue)
+    }
+
+    /// The same, reading [`MARKER`] and spooling nothing.
+    pub(crate) fn marker_crop_worker(
+        dir: &std::path::Path,
+    ) -> (Arc<dyn AlprFeed>, AlprHandle, mpsc::Receiver<Crop>) {
+        let (crops, queue) = field_crops(dir);
+        let (feed, handle) = crop_worker(Mocks::new(true).models(), None, crops);
+        (feed, handle, queue)
+    }
+
+    /// Waits until the worker is done with every frame it was sent, by one
+    /// more of `camera_id`, a camera it has not seen.
+    pub(crate) async fn all_worked(feed: &dyn AlprFeed, handle: &AlprHandle, camera_id: CameraId) {
+        feed.submit(camera_id, frame(), Arc::new(Vec::new()));
+        until("the worker", || handle.readiness(camera_id).is_some()).await;
+    }
+
+    /// The next crop offered; a `Crop` has no `Debug` to unwrap with.
+    fn offered(queue: &mut mpsc::Receiver<Crop>) -> Crop {
+        let Ok(crop) = queue.try_recv() else {
+            panic!("no crop was offered");
+        };
+        crop
+    }
+
+    /// The plate's own pixels, as the mock localiser places it in the vehicle.
+    fn assert_plate(crop: &Crop) {
+        assert_eq!((crop.width, crop.height), (300, 60));
+        let want: Vec<u8> = (70..130)
+            .flat_map(|y| (200..500).flat_map(move |x| pixel(x, y)))
+            .collect();
+        assert!(crop.rgb == want, "other pixels than the plate's");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_live_and_a_shadow_camera_offer_one_crop_per_track_at_its_final() {
+        for live in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (crops, mut queue) = field_crops(dir.path());
+            let spool = Spool {
+                store: test_store(dir.path()).await,
+                keys: keys(dir.path(), true),
+                recogniser_model: "rec-test".into(),
+            };
+            let mocks = Mocks::new(true);
+            let (feed, handle) = crop_worker(mocks.models(), Some(spool), crops);
+            handle.set_live(1, live);
+            pass(&*feed, false);
+            all_worked(&*feed, &handle, 91).await;
+            assert_eq!(mocks.recogniser.0.load(Ordering::SeqCst), 2);
+            assert!(queue.try_recv().is_err(), "offered before the final");
+            feed.submit(1, frame(), Arc::new(Vec::new()));
+            all_worked(&*feed, &handle, 92).await;
+            let crop = offered(&mut queue);
+            assert_plate(&crop);
+            assert_eq!(crop.enrolment, 0);
+            // The same track, split by the tracker: its sighting goes on.
+            pass(&*feed, true);
+            all_worked(&*feed, &handle, 93).await;
+            assert!(queue.try_recv().is_err(), "offered twice, live {live}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_idle_tracks_final_offers_its_crop() {
+        let dir = tempfile::tempdir().unwrap();
+        let (crops, mut queue) = field_crops(dir.path());
+        let idle = Duration::from_millis(50);
+        let models = Mocks::new(true).models();
+        let (feed, handle) = AlprWorker::start(models, Some("cpu"), None, Some(crops), idle, 64);
+        pass(&*feed, false);
+        counted_pass(&handle).await;
+        assert_plate(&offered(&mut queue));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_tracks_offer_two_crops_and_one_without_a_read_none() {
+        let two = |age| {
+            let mut tracked = (*vehicle(age)).clone();
+            let mut other = tracked[0].clone();
+            other.track_id = 2;
+            let bbox = BBox {
+                x1: VEHICLE.x1 + 700.0,
+                x2: VEHICLE.x2 + 700.0,
+                ..VEHICLE
+            };
+            (other.bbox, other.detection_bbox) = (bbox, Some(bbox));
+            tracked.push(other);
+            Arc::new(tracked)
+        };
+        for (plates, want) in [(true, 2), (false, 0)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (crops, mut queue) = field_crops(dir.path());
+            let (feed, handle) = crop_worker(Mocks::new(plates).models(), None, crops);
+            let frame = frame();
+            for age in 0..20 {
+                feed.submit(1, frame.clone(), two(age));
+            }
+            feed.submit(1, frame, Arc::new(Vec::new()));
+            all_worked(&*feed, &handle, 91).await;
+            let mut offered = 0;
+            while queue.try_recv().is_ok() {
+                offered += 1;
+            }
+            assert_eq!(offered, want);
+        }
+    }
+
+    /// The last report before the final is the one whose plate is sent.
+    #[test]
+    fn a_later_report_replaces_the_kept_crop() {
+        let dir = tempfile::tempdir().unwrap();
+        let (crops, mut queue) = field_crops(dir.path());
+        let shared = Mutex::default();
+        let mut camera = Camera {
+            alpr: AlprCamera::new(
+                Arc::new(ParkOnDemand::default()),
+                Arc::new(Recogniser::default()),
+            ),
+            generation: 0,
+            last_frame: tokio::time::Instant::now(),
+            last_mono: Instant::now(),
+            open: HashMap::new(),
+            closed: HashSet::new(),
+            entities: HashMap::new(),
+            crops: HashMap::new(),
+        };
+        let report = |plate_box, is_final| SightingEvent {
+            sighting_id: uuid::Uuid::nil(),
+            track_id: 1,
+            text: nexus_alpr::PlateText::new(MARKER.into()),
+            confidence: 1.0,
+            plate_px: 0,
+            plate_box,
+            frame_w: 1536,
+            frame_h: 240,
+            started_at: Utc::now(),
+            at: Utc::now(),
+            revision: 1,
+            is_final,
+        };
+        // The second reaches over the frame's corner by 6 and 10.
+        let events = [
+            report([10, 10, 40, 20], false),
+            report([1502, 230, 40, 20], false),
+            report([10, 10, 40, 20], true),
+        ];
+        crop_events(&crops, &shared, 1, &mut camera, &events, Some(&frame()));
+        let crop = offered(&mut queue);
+        assert_eq!((crop.width, crop.height), (34, 10));
+        assert_eq!(crop.rgb[..3], pixel(1502, 230));
+        assert!(queue.try_recv().is_err());
+    }
+
+    /// Finds the mock plate; once armed, its next call parks until released.
+    #[derive(Default)]
+    struct ParkOnDemand {
+        armed: std::sync::atomic::AtomicBool,
+        parked: std::sync::atomic::AtomicBool,
+    }
+
+    impl PlateLocaliser for ParkOnDemand {
+        fn locate(&self, rgb: &[u8], w: u32, h: u32) -> Result<Vec<PlateBox>, AlprError> {
+            while self.armed.load(Ordering::SeqCst) {
+                self.parked.store(true, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let localiser = Localiser {
+                plates: true,
+                calls: AtomicU32::new(0),
+            };
+            localiser.locate(rgb, w, h)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_camera_set_off_offers_nothing_not_even_from_the_frame_being_worked() {
+        for during_a_frame in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (crops, mut queue) = field_crops(dir.path());
+            let localiser = Arc::new(ParkOnDemand::default());
+            let recogniser = Arc::new(Recogniser::default());
+            let models: PlateModels = (localiser.clone(), recogniser.clone());
+            let (feed, handle) = crop_worker(Some(models), None, crops);
+            pass(&*feed, false);
+            all_worked(&*feed, &handle, 91).await;
+            assert_eq!(recogniser.0.load(Ordering::SeqCst), 2);
+            if during_a_frame {
+                localiser.armed.store(true, Ordering::SeqCst);
+                // The first vehicle left, another came: its final is made, then
+                // the localiser is called.
+                let mut next = (*vehicle(10)).clone();
+                next[0].track_id = 2;
+                next[0].detection_bbox = Some(BBox {
+                    x1: 900.0,
+                    x2: 1500.0,
+                    ..VEHICLE
+                });
+                feed.submit(1, frame(), Arc::new(next));
+                until("the localiser", || localiser.parked.load(Ordering::SeqCst)).await;
+            }
+            handle.forget(1);
+            localiser.armed.store(false, Ordering::SeqCst);
+            feed.submit(1, frame(), Arc::new(Vec::new()));
+            all_worked(&*feed, &handle, 92).await;
+            assert!(queue.try_recv().is_err(), "during a frame {during_a_frame}");
+            // Its supervisor feeds on until the reconciler stops it.
+            let reads = recogniser.0.load(Ordering::SeqCst);
+            pass(&*feed, true);
+            all_worked(&*feed, &handle, 93).await;
+            assert_eq!(recogniser.0.load(Ordering::SeqCst), reads + 2);
+            assert!(queue.try_recv().is_err(), "a camera set off was fed on");
+            // Off once more, then back to shadow: it offers again.
+            handle.forget(1);
+            handle.set_live(1, false);
+            pass(&*feed, true);
+            all_worked(&*feed, &handle, 94).await;
+            assert_plate(&offered(&mut queue));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_kept_crop_does_not_leave_without_an_issuer_or_after_the_enrolment_ended() {
+        use crate::field_crops::tests::{grant, size, Cloud};
+        let dir = tempfile::tempdir().unwrap();
+        let cloud = Cloud::start(grant).await;
+        let keys = keys(dir.path(), true);
+        let (crops, queue) = FieldCrops::new(keys.clone());
+        tokio::spawn(crops.clone().run(queue));
+        let (feed, handle) = crop_worker(Mocks::new(true).models(), None, crops.clone());
+        // Read without an issuer, ended with one.
+        pass(&*feed, false);
+        all_worked(&*feed, &handle, 91).await;
+        crops.install(cloud.issuer());
+        feed.submit(1, frame(), Arc::new(Vec::new()));
+        all_worked(&*feed, &handle, 92).await;
+        // Read under one enrolment, ended under the next.
+        handle.forget(1);
+        handle.set_live(1, false);
+        pass(&*feed, false);
+        all_worked(&*feed, &handle, 93).await;
+        keys.remove().unwrap();
+        keys.begin_enrolment(Utc::now());
+        feed.submit(1, frame(), Arc::new(Vec::new()));
+        all_worked(&*feed, &handle, 94).await;
+        // One the sender comes to after those two: the only one sent.
+        crops.offer(Crop {
+            rgb: vec![0; 3],
+            width: 1,
+            height: 1,
+            enrolment: crops.enrolment().unwrap(),
+        });
+        cloud.until_sent("PUT", 1).await;
+        assert_eq!(size(&cloud.sent("PUT")[0]), (1, 1));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_full_crop_queue_does_not_hold_the_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let (crops, _queue) = field_crops(dir.path());
+        // One more than it holds.
+        for _ in 0..17 {
+            crops.offer(Crop {
+                rgb: Vec::new(),
+                width: 0,
+                height: 0,
+                enrolment: 0,
+            });
+        }
+        let (feed, handle) = crop_worker(Mocks::new(true).models(), None, crops.clone());
+        pass(&*feed, true);
+        assert_eq!(counted_pass(&handle).await.tracks_read, 1);
+        assert_eq!(crops.crops_dropped(), 2);
     }
 }
