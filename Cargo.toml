@@ -54,7 +54,7 @@ bytes = "1"
 # Errors / IDs / time
 anyhow = "1"
 thiserror = "2"
-uuid = { version = "1", features = ["v7", "serde"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 # IANA timezone DB. Used by M7 alert-delivery scheduler to resolve
 # weekly schedules into the operator-configured local timezone.
