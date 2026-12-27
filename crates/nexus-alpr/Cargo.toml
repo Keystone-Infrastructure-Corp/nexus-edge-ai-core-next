@@ -21,12 +21,23 @@ nexus-reid = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+nexus-cloud-protocol = { workspace = true }
+hmac = { workspace = true }
+sha2 = { workspace = true }
+p256 = { workspace = true }
+hkdf = { workspace = true }
+aes-gcm = { workspace = true }
+rand_core = { workspace = true }
+zeroize = { workspace = true }
+base64 = { workspace = true }
+hex = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
 
 ort = { workspace = true, optional = true }
 nexus-inference = { workspace = true, optional = true }
 
 [dev-dependencies]
-chrono = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

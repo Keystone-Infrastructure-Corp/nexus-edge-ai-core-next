@@ -855,4 +855,56 @@ mod tests {
             "unexpected sqlite entry: {names:?}"
         );
     }
+
+    /// SPEC-253 P-14: neither the plate key nor the plate spool leaves the
+    /// box in the bundle, the optional database copy included.
+    #[tokio::test]
+    async fn the_bundle_holds_neither_the_plate_key_nor_the_spool() {
+        use crate::plate_key::tests::{hmac, seal_public, update};
+        use base64::Engine as _;
+        use std::io::Read as _;
+
+        let (state, store, _dir, _reg, _bus) = crate::api::tests::build_test_state(None).await;
+        crate::plate_key::PlateKeyStore::load(&state.state_dir)
+            .install(&update(1, &hmac(1), &seal_public(1)))
+            .unwrap();
+        assert!(state.state_dir.join("plate-key.json").exists());
+        let item = nexus_cloud_protocol::v1::PlateSighting {
+            plate_token: "1a".repeat(32),
+            plate_token_folded: "2b".repeat(32),
+            plate_text_sealed_b64: "U0VBTEVELU5PVC1SRUFM".into(),
+            ..crate::plate_uplink::tests::item("s-1", 1)
+        };
+        store.plate_spool_upsert(&item).await.unwrap();
+
+        let snap = build_snapshot(&state, 100, 100, true, 0).await;
+        assert_eq!(snap.sqlite_status, SqliteSnapshotStatus::Included);
+        let mut tar = tar::Builder::new(Vec::new());
+        write_tar_entries(&mut tar, &snap).unwrap();
+        let bundle = tar.into_inner().unwrap();
+
+        let secrets = [
+            hmac(1),
+            hex::encode(hmac(1)).into_bytes(),
+            base64::engine::general_purpose::STANDARD
+                .encode(hmac(1))
+                .into_bytes(),
+            item.plate_token.into_bytes(),
+            item.plate_token_folded.into_bytes(),
+            item.plate_text_sealed_b64.into_bytes(),
+        ];
+        for entry in tar::Archive::new(&bundle[..]).entries().unwrap() {
+            let mut entry = entry.unwrap();
+            let name = entry.path().unwrap().display().to_string();
+            assert!(!name.contains("plate-key"), "{name} is in the bundle");
+            let mut body = Vec::new();
+            entry.read_to_end(&mut body).unwrap();
+            for (n, secret) in secrets.iter().enumerate() {
+                assert!(
+                    !body.windows(secret.len()).any(|w| w == secret),
+                    "{name} holds secret {n}"
+                );
+            }
+        }
+    }
 }

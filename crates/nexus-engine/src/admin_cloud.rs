@@ -60,7 +60,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::{ApiError, ApiState};
 use crate::auth::require_role::AdminContext;
-use crate::cloud_enroll::perform_enrollment;
+use crate::cloud_enroll::{perform_enrollment, remove_plate_data};
 
 /// Redacted view of the local `cloud_enrollment` row. Used by both the
 /// status probe and the post-enroll response so the UI can keep a
@@ -249,6 +249,7 @@ pub async fn post_cloud_enroll(
         req.keep_history,
         req.history_days,
         s.talkdown.library(),
+        &s.plate_keys,
     )
     .await
     .map_err(|e| enrollment_failure(&e))?;
@@ -335,10 +336,22 @@ pub async fn delete_cloud_enrollment(
         })
     });
 
-    s.store
-        .clear_cloud_enrollment()
-        .await
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    // Before the row goes: a failure then leaves the box enrolled, and the
+    // delete can be sent again.
+    let cleared = async {
+        remove_plate_data(&s.store, &s.plate_keys).await?;
+        s.store.clear_cloud_enrollment().await?;
+        anyhow::Ok(())
+    }
+    .await;
+    if let Err(e) = cleared {
+        // Still enrolled: the cloud may send the key again.
+        s.plate_keys.resume_enrolment();
+        return Err(ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("{e:#}"),
+        ));
+    }
     // The org's talk-down library leaves with it; the next org starts at revision 0.
     // Under the library lock, so an in-flight fleet push cannot write it back.
     let sync = match s.talkdown.library() {
@@ -389,9 +402,57 @@ pub async fn delete_cloud_enrollment(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::{ApiError, StatusCode};
     use anyhow::Context as _;
+    use axum::body::Body;
+    use axum::http::Request;
     use nexus_cloud_client::EnrollmentError;
+    use tower::ServiceExt as _;
+
+    /// SPEC-253: sends `request` to an engine that holds a plate key and a
+    /// spooled sighting. The key the plate worker and the tunnel share, the
+    /// key file and the spool must all be gone after it.
+    async fn removes_the_plate_key_and_the_spool(request: Request<Body>, expected: StatusCode) {
+        use crate::plate_key::tests::{hmac, seal_public, update};
+        let (state, store, dir, _reg, _bus) = crate::api::tests::build_test_state(None).await;
+        let keys = Arc::clone(&state.plate_keys);
+        keys.install(&update(1, &hmac(1), &seal_public(1))).unwrap();
+        store
+            .plate_spool_upsert(&crate::plate_uplink::tests::item("s-1", 1))
+            .await
+            .unwrap();
+
+        let mut request = request;
+        let peer = std::net::SocketAddr::from(([127, 0, 0, 1], 8089));
+        request.extensions_mut().insert(super::ConnectInfo(peer));
+        let res = crate::api::router(state).oneshot(request).await.unwrap();
+
+        assert_eq!(res.status(), expected);
+        assert!(keys.current().is_none(), "the key is still in memory");
+        assert!(!dir.path().join("plate-key.json").exists());
+        assert_eq!(store.plate_spool_oldest(10).await.unwrap(), Vec::new());
+    }
+
+    #[tokio::test]
+    async fn un_enrolment_removes_the_plate_key_and_the_spool() {
+        let request = Request::delete("/api/v1/admin/cloud/enrollment")
+            .body(Body::empty())
+            .unwrap();
+        removes_the_plate_key_and_the_spool(request, StatusCode::NO_CONTENT).await;
+    }
+
+    #[tokio::test]
+    async fn enrolment_removes_the_plate_key_and_the_spool() {
+        let cloud = crate::cloud_enroll::previous_enrollment_tests::cloud(200).await;
+        let body = serde_json::json!({ "code": "CODE-1", "cloud_host": cloud.uri() });
+        let request = Request::post("/api/v1/admin/cloud/enroll")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        removes_the_plate_key_and_the_spool(request, StatusCode::OK).await;
+    }
 
     /// BUG-145 — the operator has to be told WHY the cloud refused. The
     /// status and error envelope live in the source chain, so a formatter

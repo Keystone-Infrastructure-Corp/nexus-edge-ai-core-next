@@ -510,4 +510,53 @@ mod tests {
         .unwrap();
         assert_eq!(api_secret.as_deref(), Some(REDACTED));
     }
+
+    /// SPEC-253 P-14: the plate spool stays on the box.
+    #[tokio::test]
+    async fn snapshot_holds_nothing_of_the_plate_spool() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::Store::open(&nexus_config::StoreConfig {
+            url: format!("sqlite:{}?mode=rwc", dir.path().join("nexus.db").display()),
+            seed_from_config: false,
+            duckdb_attach: false,
+            duckdb_path: dir.path().join("unused.duckdb"),
+        })
+        .await
+        .unwrap();
+        let (token, folded, sealed) = ("1a".repeat(32), "2b".repeat(32), "U0VBTEVELU5PVC1SRUFM");
+        sqlx::query(
+            "INSERT INTO plate_spool (sighting_id, revision, is_final, item_json, created_at_ms)
+             VALUES ('s-1', 1, 0, ?, 1)",
+        )
+        .bind(format!(
+            "{{\"plate_token\":\"{token}\",\"plate_token_folded\":\"{folded}\",\"plate_text_sealed_b64\":\"{sealed}\"}}"
+        ))
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        let bytes = export_scrubbed_snapshot(store.pool()).await.unwrap();
+
+        for spooled in [&token, &folded, sealed] {
+            let needle = spooled.as_bytes();
+            assert!(
+                !bytes.windows(needle.len()).any(|w| w == needle),
+                "a spooled value is in the snapshot: {spooled}"
+            );
+        }
+        let out = dir.path().join("snapshot.sqlite");
+        std::fs::write(&out, &bytes).unwrap();
+        let mut snap = SqliteConnectOptions::new()
+            .filename(&out)
+            .connect()
+            .await
+            .unwrap();
+        let tables: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table'")
+                .fetch_all(&mut snap)
+                .await
+                .unwrap();
+        assert!(tables.contains(&"cameras".to_string()), "{tables:?}");
+        assert!(!tables.contains(&"plate_spool".to_string()), "{tables:?}");
+    }
 }

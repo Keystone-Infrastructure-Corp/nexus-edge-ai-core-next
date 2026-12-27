@@ -1,20 +1,26 @@
-//! SPEC-252 shadow mode: the in-memory plate pipeline worker.
+//! SPEC-252 shadow mode and SPEC-253 live mode: the plate pipeline worker.
 //!
 //! The supervisors hand it the frames of cameras whose ALPR mode is not off
 //! (through [`AlprFeed`]); it runs one [`AlprCamera`] per camera and keeps
-//! only readiness counts where others can read them ([`AlprHandle`]). Reads
-//! never leave this worker: it holds no outbox, bus, store or path, and logs
-//! counts and camera ids only.
+//! readiness counts where others can read them ([`AlprHandle`]). Plate text
+//! never leaves this worker: a live camera's sightings leave it tokened and
+//! sealed, into the plate spool only. It holds no outbox, bus or tunnel, and
+//! logs counts and camera ids only.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use nexus_alpr::{AlprCamera, PlateLocaliser, PlateRecogniser, ReadinessCounts};
+use nexus_alpr::sighting::{self, SightingMeta};
+use nexus_alpr::{AlprCamera, PlateLocaliser, PlateRecogniser, ReadinessCounts, SightingEvent};
+use nexus_cloud_protocol::v1::PlateSighting;
 use nexus_pipeline::{AlprFeed, NoopAlprFeed};
+use nexus_store::Store;
 use nexus_types::{CameraId, Frame, TrackedObject};
 use tokio::sync::mpsc;
-use tracing::debug;
+use tracing::{debug, info, warn};
+
+use crate::plate_key::PlateKeyStore;
 
 /// The plate localiser and recogniser.
 pub type PlateModels = (Arc<dyn PlateLocaliser>, Arc<dyn PlateRecogniser>);
@@ -24,13 +30,40 @@ pub type PlateModels = (Arc<dyn PlateLocaliser>, Arc<dyn PlateRecogniser>);
 const QUEUE_FRAMES: usize = 4;
 /// A camera that sends nothing for this long has its tracks ended.
 const TRACK_IDLE: Duration = Duration::from_secs(10);
+/// How far back a track's re-id entity row is looked for: the longest window
+/// in which re-id itself takes a stored row for the same track. Track ids
+/// start again with each tracker, so an older row can be another vehicle's.
+const ENTITY_LOOKBACK: chrono::TimeDelta = chrono::TimeDelta::minutes(5);
 
 pub struct AlprWorker;
 
+/// What the worker needs to spool the sightings of live cameras (SPEC-253).
+/// No tunnel and no outbox: the spool is written whether or not the cloud is
+/// reachable.
+pub struct Spool {
+    pub store: Arc<Store>,
+    pub keys: Arc<PlateKeyStore>,
+    /// A short public name of the recogniser, 1 to 64 characters.
+    pub recogniser_model: String,
+}
+
 impl AlprWorker {
-    /// Starts the worker. Without models, on a Hailo profile, or with no
-    /// profile (the probe did not answer in time), it starts nothing: the
-    /// feed drops every frame and [`AlprHandle::available`] says why.
+    /// Starts the worker, which spools the sightings of the cameras set live
+    /// through [`AlprHandle::set_live`]. Without models, on a Hailo profile,
+    /// or with no profile (the probe did not answer in time), it starts
+    /// nothing: the feed drops every frame and [`AlprHandle::available`] says
+    /// why. Rows an earlier run left open in the spool are made final either
+    /// way.
+    pub fn spawn_live(
+        models: Option<PlateModels>,
+        profile: Option<&str>,
+        spool: Spool,
+    ) -> (Arc<dyn AlprFeed>, AlprHandle) {
+        Self::start(models, profile, Some(spool), TRACK_IDLE, QUEUE_FRAMES)
+    }
+
+    /// The shadow-only worker the tests of other modules start: no spool.
+    #[cfg(test)]
     pub fn spawn(
         models: Option<PlateModels>,
         profile: Option<&str>,
@@ -38,9 +71,20 @@ impl AlprWorker {
         Self::spawn_with(models, profile, TRACK_IDLE, QUEUE_FRAMES)
     }
 
+    #[cfg(test)]
     fn spawn_with(
         models: Option<PlateModels>,
         profile: Option<&str>,
+        idle: Duration,
+        queue: usize,
+    ) -> (Arc<dyn AlprFeed>, AlprHandle) {
+        Self::start(models, profile, None, idle, queue)
+    }
+
+    fn start(
+        models: Option<PlateModels>,
+        profile: Option<&str>,
+        spool: Option<Spool>,
         idle: Duration,
         queue: usize,
     ) -> (Arc<dyn AlprFeed>, AlprHandle) {
@@ -59,10 +103,14 @@ impl AlprWorker {
             shared: shared.clone(),
         };
         let Some(models) = models.filter(|_| unavailable.is_none()) else {
+            // Rows an earlier run left open still become final.
+            if let Some(spool) = spool {
+                tokio::spawn(async move { finalise_left_open(&spool).await });
+            }
             return (Arc::new(NoopAlprFeed), handle);
         };
         let (tx, rx) = mpsc::channel(queue.max(1));
-        tokio::spawn(run(models, rx, shared.clone(), idle));
+        tokio::spawn(run(models, rx, shared.clone(), idle, spool));
         (Arc::new(Feed { tx, shared }), handle)
     }
 }
@@ -73,6 +121,9 @@ struct Shared {
     /// Bumped by [`AlprHandle::forget`]: a frame or a state of an earlier
     /// generation is stale.
     generation: HashMap<CameraId, u64>,
+    /// Cameras whose stored mode is live.
+    live: HashSet<CameraId>,
+    no_key_drops: u64,
 }
 
 impl Shared {
@@ -105,6 +156,23 @@ impl AlprHandle {
     /// The camera's counts, kept from its first frame until it is forgotten.
     pub fn readiness(&self, camera_id: CameraId) -> Option<ReadinessCounts> {
         lock(&self.shared).counts.get(&camera_id).cloned()
+    }
+
+    /// Whether the camera's stored mode is live: only a live camera's
+    /// sightings are spooled.
+    pub fn set_live(&self, camera_id: CameraId, live: bool) {
+        let mut shared = lock(&self.shared);
+        if live {
+            shared.live.insert(camera_id);
+        } else {
+            shared.live.remove(&camera_id);
+        }
+    }
+
+    /// Live reads dropped for want of a plate key.
+    #[cfg_attr(not(test), allow(dead_code))] // read by tests; the count is logged
+    pub fn plate_no_key_drops(&self) -> u64 {
+        lock(&self.shared).no_key_drops
     }
 
     /// Drops the camera's counts and track state, for a camera whose mode
@@ -152,6 +220,14 @@ struct Camera {
     last_frame: tokio::time::Instant,
     /// The monotonic time of the last frame, at which idle tracks end.
     last_mono: std::time::Instant,
+    /// Live sightings without their final yet, as last built, each with
+    /// the [`PlateKeyStore::removals`] its key was read at.
+    open: HashMap<uuid::Uuid, (u64, PlateSighting)>,
+    /// Sightings the worker made final when the camera left live; their
+    /// later events are dropped, up to their own final.
+    closed: HashSet<uuid::Uuid>,
+    /// The re-id entity id a sighting used, kept for its later revisions.
+    entities: HashMap<uuid::Uuid, String>,
 }
 
 async fn run(
@@ -159,7 +235,11 @@ async fn run(
     mut rx: mpsc::Receiver<Queued>,
     shared: Arc<Mutex<Shared>>,
     idle: Duration,
+    spool: Option<Spool>,
 ) {
+    if let Some(spool) = &spool {
+        finalise_left_open(spool).await;
+    }
     let mut cameras: HashMap<CameraId, Camera> = HashMap::new();
     loop {
         match tokio::time::timeout(idle, rx.recv()).await {
@@ -168,20 +248,23 @@ async fn run(
                 if q.generation != lock(&shared).generation(q.camera_id) {
                     continue;
                 }
-                let camera = cameras
-                    .entry(q.camera_id)
-                    .and_modify(|c| {
-                        if c.generation != q.generation {
-                            c.alpr = AlprCamera::new(localiser.clone(), recogniser.clone());
-                            c.generation = q.generation;
-                        }
-                    })
-                    .or_insert_with(|| Camera {
-                        alpr: AlprCamera::new(localiser.clone(), recogniser.clone()),
-                        generation: q.generation,
-                        last_frame: tokio::time::Instant::now(),
-                        last_mono: q.frame.captured_mono,
-                    });
+                // State of an earlier generation goes, its open sightings final.
+                if let Some(mut stale) = cameras.remove(&q.camera_id) {
+                    if stale.generation == q.generation {
+                        cameras.insert(q.camera_id, stale);
+                    } else if let Some(spool) = &spool {
+                        close_open(spool, q.camera_id, &mut stale).await;
+                    }
+                }
+                let camera = cameras.entry(q.camera_id).or_insert_with(|| Camera {
+                    alpr: AlprCamera::new(localiser.clone(), recogniser.clone()),
+                    generation: q.generation,
+                    last_frame: tokio::time::Instant::now(),
+                    last_mono: q.frame.captured_mono,
+                    open: HashMap::new(),
+                    closed: HashSet::new(),
+                    entities: HashMap::new(),
+                });
                 camera.last_frame = tokio::time::Instant::now();
                 camera.last_mono = q.frame.captured_mono;
                 let ended = tokio::task::block_in_place(|| {
@@ -190,6 +273,9 @@ async fn run(
                         .on_frame(&q.frame, &q.tracked, q.frame.captured_mono)
                         .len()
                 });
+                // Spooled before the counts show the track, so a reader of the
+                // counts sees the spool already written.
+                spool_events(spool.as_ref(), &shared, q.camera_id, camera).await;
                 publish(&shared, q.camera_id, camera, ended);
             }
             Err(_) => {}
@@ -201,14 +287,177 @@ async fn run(
             camera.alpr.expire(std::time::Instant::now());
             if camera.last_frame.elapsed() >= idle {
                 let ended = camera.alpr.end_tracks(camera.last_mono).len();
+                spool_events(spool.as_ref(), &shared, *id, camera).await;
                 if ended > 0 {
                     publish(&shared, *id, camera, ended);
+                }
+            }
+        }
+        if let Some(spool) = &spool {
+            // A camera that left live (off included, even if it is live again
+            // by now) has its open sightings made final before its state may
+            // be dropped below.
+            for (id, camera) in &mut cameras {
+                let left = {
+                    let shared = lock(&shared);
+                    !shared.live.contains(id) || camera.generation != shared.generation(*id)
+                };
+                if left {
+                    close_open(spool, *id, camera).await;
                 }
             }
         }
         let shared = lock(&shared);
         cameras.retain(|id, c| c.generation == shared.generation(*id));
     }
+}
+
+/// Rows left open by a stop become final; once, at start.
+async fn finalise_left_open(spool: &Spool) {
+    match spool.store.plate_spool_finalise_open().await {
+        Ok(0) => {}
+        Ok(rows) => info!(rows, "alpr: plate spool rows left open made final"),
+        Err(e) => warn!(error = %e, "alpr: plate spool rows left open not made final"),
+    }
+}
+
+/// Spools the camera's new sighting events when its stored mode is live;
+/// otherwise drops them.
+async fn spool_events(
+    spool: Option<&Spool>,
+    shared: &Mutex<Shared>,
+    camera_id: CameraId,
+    camera: &mut Camera,
+) {
+    let events = camera.alpr.take_events();
+    let Some(spool) = spool.filter(|_| lock(shared).live.contains(&camera_id)) else {
+        return;
+    };
+    for event in events {
+        // The open sightings of a removed key end here, unwritten.
+        let removals = spool.keys.removals();
+        if camera.open.values().any(|(at, _)| *at != removals) {
+            close_open(spool, camera_id, camera).await;
+        }
+        let id = event.sighting_id;
+        if camera.closed.contains(&id) {
+            if event.is_final {
+                camera.closed.remove(&id);
+            }
+            continue;
+        }
+        let Some(key) = spool.keys.current() else {
+            let drops = {
+                let mut shared = lock(shared);
+                shared.no_key_drops += 1;
+                shared.no_key_drops
+            };
+            warn!(camera_id, drops, "alpr: a live read dropped: no plate key");
+            continue;
+        };
+        let meta = SightingMeta {
+            sighting_id: id.to_string(),
+            camera_id: u64::try_from(camera_id).unwrap_or_default(),
+            entity_local_id: entity_id(spool, camera_id, camera, &event).await,
+            revision: event.revision,
+            is_final: event.is_final,
+            confidence: event.confidence.into(),
+            plate_px_width: event.plate_px,
+            bbox: event.plate_box,
+            frame_w: event.frame_w,
+            frame_h: event.frame_h,
+            started_ts: rfc3339(event.started_at),
+            ts: rfc3339(event.at),
+            recogniser_model: spool.recogniser_model.clone(),
+        };
+        let Some(sealed) = sighting::build(&key, &event.text, meta) else {
+            debug!(camera_id, "alpr: a read the plate rules refuse was dropped");
+            continue;
+        };
+        let item = PlateSighting::from(sealed);
+        let written = write(spool, camera_id, removals, &item).await;
+        if !event.is_final {
+            // Open even when refused, so that it ends above and does not go
+            // on under the next key.
+            camera.open.insert(id, (removals, item));
+        } else if written {
+            camera.open.remove(&id);
+            camera.entities.remove(&id);
+        }
+    }
+}
+
+/// The re-id entity id of the event's track, else the sighting id. A
+/// sighting that used a re-id id keeps it.
+async fn entity_id(
+    spool: &Spool,
+    camera_id: CameraId,
+    camera: &mut Camera,
+    event: &SightingEvent,
+) -> String {
+    if let Some(entity) = camera.entities.get(&event.sighting_id) {
+        return entity.clone();
+    }
+    let since = chrono::Utc::now() - ENTITY_LOOKBACK;
+    match spool
+        .store
+        .load_recent_entity_locals_for_camera(camera_id, since)
+        .await
+    {
+        Ok(rows) => {
+            // The wire takes 1 to 64 characters.
+            if let Some(row) = rows.into_iter().find(|r| {
+                r.track_id == event.track_id && (1..=64).contains(&r.entity_local_id.len())
+            }) {
+                camera
+                    .entities
+                    .insert(event.sighting_id, row.entity_local_id.clone());
+                return row.entity_local_id;
+            }
+        }
+        Err(e) => debug!(camera_id, error = %e, "alpr: re-id entity lookup failed"),
+    }
+    event.sighting_id.to_string()
+}
+
+/// Writes an item built with the key read at `removals`, unless that key was
+/// removed since: the item must not reach the next org. `false` when nothing
+/// was kept.
+async fn write(spool: &Spool, camera_id: CameraId, removals: u64, item: &PlateSighting) -> bool {
+    if removals != spool.keys.removals() {
+        return false;
+    }
+    if let Err(e) = spool.store.plate_spool_upsert(item).await {
+        warn!(camera_id, error = %e, "alpr: plate spool write failed");
+        return false;
+    }
+    if removals == spool.keys.removals() {
+        return true;
+    }
+    // The key went while the write waited for the database, so the write may
+    // have landed after the spool was cleared.
+    let landed = [(item.sighting_id.clone(), item.revision)];
+    if let Err(e) = spool.store.plate_spool_delete_sent(&landed).await {
+        warn!(camera_id, error = %e, "alpr: a removed key's plate spool row not deleted");
+        spool.keys.taint_spool();
+    }
+    false
+}
+
+/// Makes the camera's open sightings final in the spool, one revision up;
+/// those of a removed key are dropped.
+async fn close_open(spool: &Spool, camera_id: CameraId, camera: &mut Camera) {
+    for (id, (removals, mut item)) in camera.open.drain() {
+        item.revision += 1;
+        item.is_final = true;
+        write(spool, camera_id, removals, &item).await;
+        camera.entities.remove(&id);
+        camera.closed.insert(id);
+    }
+}
+
+fn rfc3339(at: chrono::DateTime<chrono::Utc>) -> String {
+    at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 /// Stores the camera's counts, unless it was forgotten meanwhile.
@@ -266,15 +515,21 @@ pub(crate) mod tests {
         }
     }
 
-    /// Reads [`MARKER`] with full confidence; counts calls.
-    #[derive(Default)]
-    struct Recogniser(AtomicU32);
+    /// Reads its text, [`MARKER`] by default, with full confidence; counts
+    /// calls.
+    struct Recogniser(AtomicU32, &'static str);
+
+    impl Default for Recogniser {
+        fn default() -> Self {
+            Self(AtomicU32::new(0), MARKER)
+        }
+    }
 
     impl PlateRecogniser for Recogniser {
         fn read(&self, _rgb: &[u8], _w: u32, _h: u32) -> Result<RawRead, AlprError> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(RawRead {
-                chars: MARKER.chars().map(|c| (c, 0.99)).collect(),
+                chars: self.1.chars().map(|c| (c, 0.99)).collect(),
             })
         }
     }
@@ -358,7 +613,7 @@ pub(crate) mod tests {
 
     /// One vehicle seen for 20 frames, then, with `trailing`, the empty
     /// frame that tells the worker it left.
-    fn pass(feed: &dyn AlprFeed, trailing: bool) {
+    pub(crate) fn pass(feed: &dyn AlprFeed, trailing: bool) {
         let frame = frame();
         for age in 0..20 {
             feed.submit(1, frame.clone(), vehicle(age));
@@ -538,7 +793,9 @@ pub(crate) mod tests {
     const LEAK_CHILD: &str = "NEXUS_ALPR_LEAK_TEST_CHILD";
 
     /// The plate text reaches no `Debug` output of what the handle returns,
-    /// no JSON of the counts, no log line at any level, and no file. The
+    /// no JSON of the counts, no spooled item, no log line at any level, and
+    /// no file, the store's database files included; nor does a text the
+    /// plate rules refuse. The
     /// pass runs in a child process whose working, home and temporary
     /// folders are one fresh folder, so the process-wide subscriber and
     /// working folder touch no other test; this process then walks it.
@@ -569,8 +826,10 @@ pub(crate) mod tests {
             stdout.contains("1 passed"),
             "the child ran no test: {stdout}"
         );
-        assert!(!stdout.contains(MARKER), "{stdout}");
-        assert!(!stderr.contains(MARKER), "{stderr}");
+        let lower = MARKER.to_lowercase();
+        for out in [&stdout, &stderr] {
+            assert!(!out.contains(MARKER) && !out.contains(&lower), "{out}");
+        }
         let mut stack = vec![dir.path().to_path_buf()];
         while let Some(path) = stack.pop() {
             if path.is_dir() {
@@ -579,8 +838,13 @@ pub(crate) mod tests {
                 }
             } else {
                 let bytes = std::fs::read(&path).unwrap();
+                // The database and its -wal and -shm files too.
                 let text = String::from_utf8_lossy(&bytes);
-                assert!(!text.contains(MARKER), "{}", path.display());
+                assert!(
+                    !text.contains(MARKER) && !text.contains(&lower),
+                    "{}",
+                    path.display()
+                );
             }
         }
     }
@@ -598,10 +862,29 @@ pub(crate) mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let mocks = Mocks::new(true);
-            let (feed, handle) = AlprWorker::spawn_with(mocks.models(), Some("cpu"), WAIT, 64);
+            let dir = std::env::current_dir().unwrap();
+            let store = test_store(&dir).await;
+            let (feed, handle) = live_worker(store.clone(), keys(&dir, true), MARKER);
+            handle.set_live(1, true);
             pass(&*feed, true);
             let counts = counted_pass(&handle).await;
+            let rows = until_rows(&store, "the final row", |r| {
+                r.first().is_some_and(|r| r.is_final)
+            })
+            .await;
+            for row in &rows {
+                let json = serde_json::to_string(&row.item).unwrap();
+                assert!(
+                    !json.to_lowercase().contains(&MARKER.to_lowercase()),
+                    "{json}"
+                );
+            }
+            // A read the plate rules refuse is dropped without naming it.
+            let (refused, refusing) = live_worker(store.clone(), keys(&dir, true), REFUSED);
+            refusing.set_live(1, true);
+            pass(&*refused, true);
+            counted_pass(&refusing).await;
+            assert_eq!(rows_of(&store).await.len(), 1);
             // The marker was read, so there was something to leak.
             assert_eq!(counts.tracks_read, 1);
             let shown = [
@@ -618,5 +901,391 @@ pub(crate) mod tests {
         let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
         assert!(!logs.is_empty(), "the subscriber captured nothing");
         assert!(!logs.contains(MARKER), "{logs}");
+    }
+
+    // ── SPEC-253: the spool of live cameras ──
+
+    /// Too long to be a plate: the plate rules refuse it.
+    const REFUSED: &str = "QZ7MARKER9QZ7MARKER9";
+
+    pub(crate) async fn test_store(dir: &std::path::Path) -> Arc<Store> {
+        Arc::new(
+            Store::open(&nexus_config::StoreConfig {
+                url: format!("sqlite:{}?mode=rwc", dir.join("nexus.db").display()),
+                seed_from_config: false,
+                duckdb_attach: false,
+                duckdb_path: dir.join("unused.duckdb"),
+            })
+            .await
+            .unwrap(),
+        )
+    }
+
+    /// A plate key store in `dir`, holding a key when `with_key`.
+    pub(crate) fn keys(dir: &std::path::Path, with_key: bool) -> Arc<PlateKeyStore> {
+        use crate::plate_key::tests::{hmac, seal_public, update};
+        let keys = PlateKeyStore::load(dir);
+        if with_key {
+            keys.install(&update(1, &hmac(1), &seal_public(1))).unwrap();
+        }
+        Arc::new(keys)
+    }
+
+    /// A running worker whose recogniser reads `text`, spooling to `store`.
+    /// It has no tunnel: none can be given.
+    pub(crate) fn live_worker(
+        store: Arc<Store>,
+        keys: Arc<PlateKeyStore>,
+        text: &'static str,
+    ) -> (Arc<dyn AlprFeed>, AlprHandle) {
+        let mocks = Mocks::new(true);
+        let models: PlateModels = (
+            mocks.localiser.clone(),
+            Arc::new(Recogniser(AtomicU32::new(0), text)),
+        );
+        let spool = Spool {
+            store,
+            keys,
+            recogniser_model: "rec-test".into(),
+        };
+        AlprWorker::start(Some(models), Some("cpu"), Some(spool), WAIT, 64)
+    }
+
+    async fn rows_of(store: &Store) -> Vec<nexus_store::plate_spool::SpoolRow> {
+        store.plate_spool_oldest(100).await.unwrap()
+    }
+
+    pub(crate) async fn until_rows(
+        store: &Store,
+        what: &str,
+        done: impl Fn(&[nexus_store::plate_spool::SpoolRow]) -> bool,
+    ) -> Vec<nexus_store::plate_spool::SpoolRow> {
+        let start = Instant::now();
+        loop {
+            let rows = rows_of(store).await;
+            if done(&rows) {
+                return rows;
+            }
+            assert!(start.elapsed() < WAIT, "timed out waiting for {what}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_live_camera_spools_an_interim_then_a_final_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path()).await;
+        // No tunnel exists in this test: the worker writes the spool alone.
+        let (feed, handle) = live_worker(store.clone(), keys(dir.path(), true), MARKER);
+        handle.set_live(1, true);
+        pass(&*feed, false);
+        let open = until_rows(&store, "an interim row", |r| r.len() == 1).await;
+        let id = open[0].sighting_id.clone();
+        assert_eq!((open[0].revision, open[0].is_final), (1, false));
+        assert_eq!(open[0].item.entity_local_id, id);
+        assert_eq!(open[0].item.camera_id, 1);
+        assert_eq!(open[0].item.recogniser_model, "rec-test");
+        assert_eq!(open[0].item.bbox, vec![200, 70, 300, 60]);
+        feed.submit(1, frame(), Arc::new(Vec::new()));
+        let done = until_rows(&store, "the final row", |r| {
+            r.first().is_some_and(|r| r.is_final)
+        })
+        .await;
+        assert_eq!(done.len(), 1);
+        assert_eq!(
+            (done[0].sighting_id.as_str(), done[0].revision),
+            (id.as_str(), 2)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_live_row_carries_the_re_id_entity_of_its_track() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path()).await;
+        store
+            .upsert_entity_local(&nexus_store::entity::EntityLocalUpsert {
+                camera_id: 1,
+                track_id: 1,
+                entity_local_id: "ent-7".into(),
+                started_ts: Utc::now(),
+                last_seen_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+        let (feed, handle) = live_worker(store.clone(), keys(dir.path(), true), MARKER);
+        handle.set_live(1, true);
+        pass(&*feed, true);
+        let done = until_rows(&store, "the final row", |r| {
+            r.first().is_some_and(|r| r.is_final)
+        })
+        .await;
+        assert_eq!(done[0].item.entity_local_id, "ent-7");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_shadow_camera_spools_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path()).await;
+        let (feed, handle) = live_worker(store.clone(), keys(dir.path(), true), MARKER);
+        pass(&*feed, true);
+        assert_eq!(counted_pass(&handle).await.tracks_read, 1);
+        assert_eq!(rows_of(&store).await, Vec::new());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_live_camera_without_a_key_spools_nothing_and_counts_the_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path()).await;
+        let (feed, handle) = live_worker(store.clone(), keys(dir.path(), false), MARKER);
+        handle.set_live(1, true);
+        pass(&*feed, true);
+        assert_eq!(counted_pass(&handle).await.tracks_read, 1);
+        assert_eq!(rows_of(&store).await, Vec::new());
+        // The interim and the final.
+        assert_eq!(handle.plate_no_key_drops(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_track_that_never_ends_is_final_after_the_final_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path()).await;
+        let (feed, handle) = live_worker(store.clone(), keys(dir.path(), true), MARKER);
+        handle.set_live(1, true);
+        let frame = frame();
+        for age in 0..20 {
+            feed.submit(1, frame.clone(), vehicle(age));
+        }
+        until_rows(&store, "an interim row", |r| r.len() == 1).await;
+        // The camera's clock, not the test's, reaches the timeout.
+        let later = Arc::new(Frame {
+            captured_mono: frame.captured_mono + nexus_alpr::FINAL_TIMEOUT,
+            ..(*frame).clone()
+        });
+        feed.submit(1, later, vehicle(20));
+        let done = until_rows(&store, "the final row", |r| {
+            r.first().is_some_and(|r| r.is_final)
+        })
+        .await;
+        assert_eq!(done[0].revision, 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rows_left_open_by_a_stop_are_final_after_the_next_start() {
+        for profile in ["cpu", "hailo"] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = test_store(dir.path()).await;
+            let (feed, handle) = live_worker(store.clone(), keys(dir.path(), true), MARKER);
+            handle.set_live(1, true);
+            pass(&*feed, false);
+            until_rows(&store, "an interim row", |r| r.len() == 1).await;
+            // The worker stops with its feed.
+            drop(feed);
+            let spool = Spool {
+                store: store.clone(),
+                keys: keys(dir.path(), true),
+                recogniser_model: "rec-test".into(),
+            };
+            let mocks = Mocks::new(true);
+            let _next = AlprWorker::start(mocks.models(), Some(profile), Some(spool), WAIT, 64);
+            let done = until_rows(&store, "the row made final", |r| {
+                r.first().is_some_and(|r| r.is_final)
+            })
+            .await;
+            assert_eq!(done[0].revision, 2, "{profile}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_camera_that_leaves_live_stops_spooling_and_finalises_its_open_sighting() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path()).await;
+        let (feed, handle) = live_worker(store.clone(), keys(dir.path(), true), MARKER);
+        handle.set_live(1, true);
+        pass(&*feed, false);
+        until_rows(&store, "an interim row", |r| r.len() == 1).await;
+        handle.set_live(1, false);
+        // A frame wakes the worker; the track goes on.
+        feed.submit(1, frame(), vehicle(20));
+        let done = until_rows(&store, "the row made final", |r| {
+            r.first().is_some_and(|r| r.is_final)
+        })
+        .await;
+        assert_eq!(done[0].revision, 2);
+        // The track's own end reaches the spool no more.
+        feed.submit(1, frame(), Arc::new(Vec::new()));
+        counted_pass(&handle).await;
+        assert_eq!(rows_of(&store).await, done);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_camera_set_off_and_live_again_at_once_finalises_its_open_sighting() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path()).await;
+        let (feed, handle) = live_worker(store.clone(), keys(dir.path(), true), MARKER);
+        handle.set_live(1, true);
+        pass(&*feed, false);
+        until_rows(&store, "an interim row", |r| r.len() == 1).await;
+        // What the mode calls do, before the worker sees a frame.
+        handle.set_live(1, false);
+        handle.forget(1);
+        handle.set_live(1, true);
+        feed.submit(1, frame(), vehicle(0));
+        let done = until_rows(&store, "the row made final", |r| {
+            r.first().is_some_and(|r| r.is_final)
+        })
+        .await;
+        assert_eq!((done.len(), done[0].revision), (1, 2));
+    }
+
+    /// A worker with an open interim row, whose org's key was removed and its
+    /// spool cleared, and that then got the next org's key: the same version,
+    /// other bytes.
+    async fn after_a_change_of_org(
+        dir: &std::path::Path,
+    ) -> (Arc<Store>, Arc<dyn AlprFeed>, AlprHandle) {
+        use crate::plate_key::tests::{hmac, seal_public, update};
+        let store = test_store(dir).await;
+        let keys = keys(dir, true);
+        let (feed, handle) = live_worker(store.clone(), keys.clone(), MARKER);
+        handle.set_live(1, true);
+        pass(&*feed, false);
+        until_rows(&store, "an interim row", |r| r.len() == 1).await;
+        keys.remove().unwrap();
+        store.plate_spool_clear().await.unwrap();
+        keys.spool_cleared(keys.removals());
+        keys.begin_enrolment(Utc::now());
+        keys.install(&update(1, &hmac(2), &seal_public(2))).unwrap();
+        (store, feed, handle)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sighting_of_the_removed_key_is_not_made_final_when_the_camera_leaves_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, feed, handle) = after_a_change_of_org(dir.path()).await;
+        handle.set_live(1, false);
+        feed.submit(1, frame(), vehicle(20));
+        // The track's end is counted only after that frame was dealt with.
+        feed.submit(1, frame(), Arc::new(Vec::new()));
+        counted_pass(&handle).await;
+        assert_eq!(rows_of(&store).await, Vec::new());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sighting_of_the_removed_key_does_not_go_on_under_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, feed, handle) = after_a_change_of_org(dir.path()).await;
+        feed.submit(1, frame(), Arc::new(Vec::new()));
+        counted_pass(&handle).await;
+        assert_eq!(rows_of(&store).await, Vec::new());
+        // The next vehicle is the next org's.
+        pass(&*feed, true);
+        until_rows(&store, "the next sighting", |r| r.len() == 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_key_rotation_still_finalises_the_open_sighting() {
+        use crate::plate_key::tests::{hmac, seal_public, update};
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path()).await;
+        let keys = keys(dir.path(), true);
+        let (feed, handle) = live_worker(store.clone(), keys.clone(), MARKER);
+        handle.set_live(1, true);
+        pass(&*feed, false);
+        until_rows(&store, "an interim row", |r| r.len() == 1).await;
+        keys.install(&update(2, &hmac(2), &seal_public(2))).unwrap();
+        handle.set_live(1, false);
+        feed.submit(1, frame(), vehicle(20));
+        let done = until_rows(&store, "the row made final", |r| {
+            r.first().is_some_and(|r| r.is_final)
+        })
+        .await;
+        assert_eq!(done[0].revision, 2);
+    }
+
+    /// A write that waits for the database while the key is removed and the
+    /// spool is cleared lands after the clear.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_write_that_lands_after_the_removal_is_taken_back() {
+        for deletes_work in [true, false] {
+            a_write_lands_after_the_removal(deletes_work).await;
+        }
+    }
+
+    /// Where the row cannot be taken back, the spool needs its clear again.
+    async fn a_write_lands_after_the_removal(deletes_work: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path()).await;
+        let spool = Spool {
+            store: store.clone(),
+            keys: keys(dir.path(), true),
+            recogniser_model: "rec-test".into(),
+        };
+        let item = crate::plate_uplink::tests::item("s-1", 1);
+        if !deletes_work {
+            sqlx::query(crate::plate_uplink::tests::BREAK_DELETES)
+                .execute(store.pool())
+                .await
+                .unwrap();
+        }
+        let mut lock = store.pool().acquire().await.unwrap();
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        let removals = spool.keys.removals();
+        let (_, written) = tokio::join!(
+            async {
+                // Long enough for the write to be waiting; too short would
+                // only make it refuse at once.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                spool.keys.remove().unwrap();
+                spool.keys.spool_cleared(spool.keys.removals());
+                sqlx::query("COMMIT").execute(&mut *lock).await.unwrap();
+            },
+            write(&spool, 1, removals, &item),
+        );
+        assert!(!written);
+        assert_eq!(rows_of(&store).await.is_empty(), deletes_work);
+        assert_eq!(spool.keys.spool_is_clean(), deletes_work);
+    }
+
+    /// The same in the running worker: the sighting whose first row was taken
+    /// back does not go on under the next org's key.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sighting_whose_write_was_taken_back_does_not_go_on() {
+        use crate::plate_key::tests::{hmac, seal_public, update};
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path()).await;
+        let keys = keys(dir.path(), true);
+        let (feed, handle) = live_worker(store.clone(), keys.clone(), MARKER);
+        handle.set_live(1, true);
+        let frame = frame();
+        // The worker's own write at its start is done once it counts.
+        feed.submit(1, frame.clone(), vehicle(0));
+        until("the first frame", || handle.readiness(1).is_some()).await;
+        let mut lock = store.pool().acquire().await.unwrap();
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        for age in 1..20 {
+            feed.submit(1, frame.clone(), vehicle(age));
+        }
+        let mut waiting = 0;
+        until("the interim row to wait for the database", || {
+            let in_use = store.pool().size() as usize - store.pool().num_idle();
+            waiting = if in_use == 2 { waiting + 1 } else { 0 };
+            waiting == 10
+        })
+        .await;
+        keys.remove().unwrap();
+        sqlx::query("COMMIT").execute(&mut *lock).await.unwrap();
+        store.plate_spool_clear().await.unwrap();
+        keys.spool_cleared(keys.removals());
+        keys.begin_enrolment(Utc::now());
+        keys.install(&update(1, &hmac(2), &seal_public(2))).unwrap();
+        feed.submit(1, frame, Arc::new(Vec::new()));
+        counted_pass(&handle).await;
+        assert_eq!(rows_of(&store).await, Vec::new());
     }
 }

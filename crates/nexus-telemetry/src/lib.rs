@@ -25,11 +25,13 @@ use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_otlp::WithExportConfig;
 use opentelemetry_sdk::{trace::Sampler, Resource};
 use std::io::IsTerminal;
-use tracing::{Event, Level, Subscriber};
+use tracing::{Event, Level, Metadata, Subscriber};
 use tracing_subscriber::fmt::format::{FormatEvent, FormatFields, Writer};
 use tracing_subscriber::fmt::FmtContext;
 use tracing_subscriber::registry::LookupSpan;
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter, Layer};
+use tracing_subscriber::{
+    filter::filter_fn, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter, Layer,
+};
 
 pub struct TelemetryGuard {
     provider: Option<opentelemetry_sdk::trace::TracerProvider>,
@@ -87,6 +89,22 @@ where
     }
 }
 
+/// The WebSocket library logs each frame in clear at trace level, and a frame
+/// can carry the plate key (SPEC-253). No `log_level` turns those lines on.
+fn not_a_raw_frame(meta: &Metadata<'_>) -> bool {
+    *meta.level() != Level::TRACE || !meta.target().starts_with("tungstenite")
+}
+
+fn filtered_registry(
+    log_level: &str,
+) -> impl Subscriber + for<'a> LookupSpan<'a> + Send + Sync + 'static {
+    let env_filter =
+        EnvFilter::try_new(log_level).unwrap_or_else(|_| EnvFilter::new("info,nexus=info"));
+    tracing_subscriber::registry()
+        .with(env_filter)
+        .with(filter_fn(not_a_raw_frame))
+}
+
 /// Set up the tracing subscriber. Returns a guard that flushes OTLP on
 /// drop.
 ///
@@ -99,10 +117,7 @@ pub fn init(
     cfg: &TelemetryConfig,
     trace_handle: Option<TraceUploaderHandle>,
 ) -> Result<TelemetryGuard> {
-    let env_filter =
-        EnvFilter::try_new(&cfg.log_level).unwrap_or_else(|_| EnvFilter::new("info,nexus=info"));
-
-    let registry = tracing_subscriber::registry().with(env_filter);
+    let registry = filtered_registry(&cfg.log_level);
 
     // ANSI only when stderr is a real terminal. Under systemd stderr is a
     // journald socket, and `tracing-subscriber` colourises unconditionally
@@ -211,6 +226,45 @@ pub fn init(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Clone, Default)]
+    struct Buffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Buffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Through the `log` bridge, as the WebSocket library's own lines come.
+    #[test]
+    fn no_log_level_shows_the_websocket_librarys_frames() {
+        for level in [
+            "trace",
+            "tungstenite=trace,tungstenite::protocol=trace,info",
+        ] {
+            let logs = Buffer::default();
+            let writer = logs.clone();
+            let _guard = filtered_registry(level)
+                .with(tracing_subscriber::fmt::layer().with_writer(move || writer.clone()))
+                .set_default();
+            log::trace!(target: "tungstenite::protocol", "Received message a-frame");
+            log::trace!(target: "tungstenite::protocol::frame", "received frame a-frame");
+            log::debug!(target: "tungstenite::protocol", "a close");
+            log::info!(target: "other", "a line");
+            let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+            assert!(!logs.contains("a-frame"), "{level}: {logs}");
+            assert!(
+                logs.contains("a close") && logs.contains("a line"),
+                "{level}: {logs}"
+            );
+        }
+    }
 
     #[test]
     fn syslog_prefix_maps_every_level() {

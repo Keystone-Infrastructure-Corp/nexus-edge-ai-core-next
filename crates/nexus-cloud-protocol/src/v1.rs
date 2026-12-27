@@ -463,7 +463,7 @@ pub struct EvidenceClipRef {
 pub struct HeartbeatAckPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cert_rotate: Option<HeartbeatAckPayloadCertRotate>,
-    /// Phase M_PERF_CROWD A: advertised gateway capabilities. Edge enables a feature only if the corresponding tag is present. Defined tags so far: `entity_sighting_batch` (gateway routes batched envelopes), `embedding_dtype_f16` (gateway decodes FP16 embeddings), `camera_roster_alpr` (gateway accepts the `alpr` property of a `CameraRosterEntry`; the edge sends it only after seeing this tag). Unknown tags are ignored; missing field is treated identically to an empty array (pre-Phase-A gateway).
+    /// Phase M_PERF_CROWD A: advertised gateway capabilities. Edge enables a feature only if the corresponding tag is present. Defined tags so far: `entity_sighting_batch` (gateway routes batched envelopes), `embedding_dtype_f16` (gateway decodes FP16 embeddings), `camera_roster_alpr` (gateway accepts the `alpr` property of a `CameraRosterEntry`; the edge sends it only after seeing this tag), `plate_sighting_batch` (gateway accepts `plate_sighting_batch` and `HeartbeatPayload.plate_key_version`, and sends `plate_sighting_batch_ack` and `plate_key_update`; the edge sends neither before seeing this tag). Unknown tags are ignored; missing field is treated identically to an empty array (pre-Phase-A gateway).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_capabilities: Option<Vec<String>>,
     pub server_ts: Timestamp,
@@ -498,6 +498,9 @@ pub struct HeartbeatPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub online_cameras: u64,
+    /// Additive on v=1. The plate key version the core holds, 0 for none. Sent only after the cloud advertised `plate_sighting_batch` and only while at least one camera's stored ALPR mode is live. Omitted means the core asks for nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plate_key_version: Option<u64>,
     pub queued_alerts: u64,
     /// Phase 7: OTA-update status block. Omitted by pre-Phase-7 edges.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -686,6 +689,72 @@ pub struct ModelCatalogPayload {
     pub default_kind: String,
     /// One entry per detector kind the engine knows how to build, regardless of whether the router currently has a layer for it (loaded distinguishes).
     pub kinds: Vec<DetectorVocabEntry>,
+}
+
+/// Cloud → Edge. Additive on v=1. The org's current plate key. Sent only to a core whose heartbeat carried `plate_key_version` and only when that version is not the current one. The core writes it to its key file and never to its database, config or logs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlateKeyUpdatePayload {
+    /// Standard base64 of the 32-byte HMAC-SHA256 key.
+    pub hmac_key_b64: String,
+    pub key_version: u64,
+    /// Standard base64 of the 65-byte uncompressed SEC1 P-256 public key.
+    pub seal_public_key_b64: String,
+}
+
+/// Additive on v=1. One plate read on one vehicle track. It carries two keyed tokens and the plate text sealed to the org's public key. It never carries plate text or a crop.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlateSighting {
+    /// [x, y, w, h] of the plate in the analysis frame.
+    pub bbox: Vec<u64>,
+    /// Per-core integer id (matches cameras.edge_camera_id).
+    pub camera_id: u64,
+    pub confidence: f64,
+    pub entity_local_id: String,
+    pub frame_h: u64,
+    pub frame_w: u64,
+    pub is_final: bool,
+    pub plate_px_width: u64,
+    /// Standard base64 of the 98-byte sealed box, format 1.
+    pub plate_text_sealed_b64: String,
+    pub plate_token: String,
+    pub plate_token_folded: String,
+    pub recogniser_model: String,
+    /// The cloud keeps the highest revision it has seen for a sighting_id.
+    pub revision: u64,
+    /// UUIDv7 made by the edge. The same for every revision of one sighting.
+    pub sighting_id: String,
+    pub started_ts: Timestamp,
+    pub token_key_version: u64,
+    pub ts: Timestamp,
+}
+
+/// Cloud → Edge. Additive on v=1. Reply to `plate_sighting_batch`, matched by `in_reply_to`. An id in `stored` or `rejected` leaves the spool. `refused` means the whole batch was refused and nothing was stored.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlateSightingBatchAckPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejected: Option<Vec<PlateSightingRejection>>,
+    /// Ids now held at the sent revision or a higher one.
+    pub stored: Vec<String>,
+}
+
+/// Edge → Cloud. Additive on v=1. 1 to 32 plate sightings from the edge's durable spool. Sent only after the cloud advertised `plate_sighting_batch` in `HeartbeatAckPayload.cloud_capabilities`. The edge sends one batch, waits for its ack, then sends the next.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlateSightingBatchPayload {
+    pub items: Vec<PlateSighting>,
+}
+
+/// Additive on v=1. One sighting of a `plate_sighting_batch` the cloud did not store, and why.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlateSightingRejection {
+    pub reason: String,
+    pub sighting_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1005,6 +1074,9 @@ pub enum EnvelopeBody {
     CameraRosterAck(CameraRosterAckPayload),
     EntitySighting(EntitySightingPayload),
     EntitySightingBatch(EntitySightingBatchPayload),
+    PlateSightingBatch(PlateSightingBatchPayload),
+    PlateSightingBatchAck(PlateSightingBatchAckPayload),
+    PlateKeyUpdate(PlateKeyUpdatePayload),
     DiagCollect(DiagCollectPayload),
     DiagReady(DiagReadyPayload),
     ShellSessionOpen(ShellSessionOpenPayload),

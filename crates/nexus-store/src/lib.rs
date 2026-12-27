@@ -17,6 +17,7 @@ pub mod fleet;
 pub mod metrics;
 pub mod motion;
 pub mod outbox;
+pub mod plate_spool;
 pub mod recording_activity;
 pub mod recording_delivery;
 pub mod sessions;
@@ -260,6 +261,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0046_delivery_override",
         include_str!("../migrations/0046_delivery_override.sql"),
+    ),
+    (
+        "0047_plate_spool",
+        include_str!("../migrations/0047_plate_spool.sql"),
     ),
 ];
 
