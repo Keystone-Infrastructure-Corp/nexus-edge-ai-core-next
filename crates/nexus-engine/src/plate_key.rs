@@ -24,6 +24,8 @@ pub enum PlateKeyError {
     Io(std::io::ErrorKind),
     #[error("the enrolment this tunnel runs on has ended")]
     EnrolmentEnded,
+    #[error("the plate spool may still hold a previous org's sightings")]
+    SpoolNotCleared,
 }
 
 const FILE: &str = "plate-key.json";
@@ -46,6 +48,10 @@ struct Held {
     /// When the enrolment the store is on was stored. New at each enrolment,
     /// also where the core's id stays the same.
     enrolment: Option<i64>,
+    /// The [`PlateKeyStore::removals`] at which the plate spool was last free
+    /// of a previous org's rows. A key is taken only while that is now, so a
+    /// key file at start also says that the spool is this org's.
+    spool_clean_at: u64,
 }
 
 /// Shared (`Arc<PlateKeyStore>`): the tunnel installs, the plate worker and
@@ -91,6 +97,7 @@ impl PlateKeyStore {
             held: Mutex::new(Held {
                 key: key.map(Arc::new),
                 enrolment: enrolment.flatten(),
+                spool_clean_at: 0,
             }),
             removals: AtomicU64::new(0),
             ended: AtomicBool::new(false),
@@ -106,11 +113,27 @@ impl PlateKeyStore {
         self.held.lock().key.as_ref().map_or(0, |k| k.version)
     }
 
-    /// How often [`Self::remove`] ran. Two orgs' keys can share a version, so
-    /// this, not the version, tells a sighting of a removed key. Read it
-    /// before [`Self::current`].
+    /// How often [`Self::remove`] or [`Self::taint_spool`] ran. Two orgs' keys
+    /// can share a version, so this, not the version, tells a sighting of a
+    /// removed key. Read it before [`Self::current`].
     pub fn removals(&self) -> u64 {
         self.removals.load(Ordering::SeqCst)
+    }
+
+    /// The plate spool may hold a previous org's rows: no key is taken until
+    /// [`Self::spool_cleared`].
+    pub fn taint_spool(&self) {
+        let _held = self.held.lock();
+        self.removals.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn spool_is_clean(&self) -> bool {
+        self.held.lock().spool_clean_at == self.removals()
+    }
+
+    /// The spool was cleared after `removals` was read.
+    pub fn spool_cleared(&self, removals: u64) {
+        self.held.lock().spool_clean_at = removals;
     }
 
     /// The engine or its tunnel starts on the enrolment stored at
@@ -153,6 +176,9 @@ impl PlateKeyStore {
         let mut held = self.held.lock();
         if !self.takes_keys() {
             return Err(PlateKeyError::EnrolmentEnded);
+        }
+        if held.spool_clean_at != self.removals() {
+            return Err(PlateKeyError::SpoolNotCleared);
         }
         let tmp = self.dir.join(TMP);
         let io = |e: std::io::Error| PlateKeyError::Io(e.kind());
@@ -386,6 +412,11 @@ pub(crate) mod tests {
         assert_eq!(files(dir.path()), Vec::<String>::new());
 
         store.begin_enrolment(Utc::now());
+        assert!(matches!(
+            store.install(&key),
+            Err(PlateKeyError::SpoolNotCleared)
+        ));
+        store.spool_cleared(store.removals());
         store.install(&key).unwrap();
         assert_key(&store, 2, 1);
     }

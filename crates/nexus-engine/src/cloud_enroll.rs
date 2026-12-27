@@ -354,10 +354,12 @@ pub async fn perform_enrollment(
 /// with the rest, or refused by the worker.
 pub async fn remove_plate_data(store: &Store, plate_keys: &PlateKeyStore) -> Result<()> {
     plate_keys.remove().context("remove the plate key")?;
+    let removals = plate_keys.removals();
     store
         .plate_spool_clear()
         .await
         .context("clear the plate spool")?;
+    plate_keys.spool_cleared(removals);
     Ok(())
 }
 

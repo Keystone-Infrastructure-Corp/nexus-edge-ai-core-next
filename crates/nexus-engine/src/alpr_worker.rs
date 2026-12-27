@@ -439,6 +439,7 @@ async fn write(spool: &Spool, camera_id: CameraId, removals: u64, item: &PlateSi
     let landed = [(item.sighting_id.clone(), item.revision)];
     if let Err(e) = spool.store.plate_spool_delete_sent(&landed).await {
         warn!(camera_id, error = %e, "alpr: a removed key's plate spool row not deleted");
+        spool.keys.taint_spool();
     }
     false
 }
@@ -1151,6 +1152,7 @@ pub(crate) mod tests {
         until_rows(&store, "an interim row", |r| r.len() == 1).await;
         keys.remove().unwrap();
         store.plate_spool_clear().await.unwrap();
+        keys.spool_cleared(keys.removals());
         keys.begin_enrolment(Utc::now());
         keys.install(&update(1, &hmac(2), &seal_public(2))).unwrap();
         (store, feed, handle)
@@ -1204,6 +1206,13 @@ pub(crate) mod tests {
     /// spool is cleared lands after the clear.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_write_that_lands_after_the_removal_is_taken_back() {
+        for deletes_work in [true, false] {
+            a_write_lands_after_the_removal(deletes_work).await;
+        }
+    }
+
+    /// Where the row cannot be taken back, the spool needs its clear again.
+    async fn a_write_lands_after_the_removal(deletes_work: bool) {
         let dir = tempfile::tempdir().unwrap();
         let store = test_store(dir.path()).await;
         let spool = Spool {
@@ -1212,6 +1221,12 @@ pub(crate) mod tests {
             recogniser_model: "rec-test".into(),
         };
         let item = crate::plate_uplink::tests::item("s-1", 1);
+        if !deletes_work {
+            sqlx::query(crate::plate_uplink::tests::BREAK_DELETES)
+                .execute(store.pool())
+                .await
+                .unwrap();
+        }
         let mut lock = store.pool().acquire().await.unwrap();
         sqlx::query("BEGIN IMMEDIATE")
             .execute(&mut *lock)
@@ -1224,12 +1239,14 @@ pub(crate) mod tests {
                 // only make it refuse at once.
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 spool.keys.remove().unwrap();
+                spool.keys.spool_cleared(spool.keys.removals());
                 sqlx::query("COMMIT").execute(&mut *lock).await.unwrap();
             },
             write(&spool, 1, removals, &item),
         );
         assert!(!written);
-        assert_eq!(rows_of(&store).await, Vec::new());
+        assert_eq!(rows_of(&store).await.is_empty(), deletes_work);
+        assert_eq!(spool.keys.spool_is_clean(), deletes_work);
     }
 
     /// The same in the running worker: the sighting whose first row was taken
@@ -1264,6 +1281,7 @@ pub(crate) mod tests {
         keys.remove().unwrap();
         sqlx::query("COMMIT").execute(&mut *lock).await.unwrap();
         store.plate_spool_clear().await.unwrap();
+        keys.spool_cleared(keys.removals());
         keys.begin_enrolment(Utc::now());
         keys.install(&update(1, &hmac(2), &seal_public(2))).unwrap();
         feed.submit(1, frame, Arc::new(Vec::new()));

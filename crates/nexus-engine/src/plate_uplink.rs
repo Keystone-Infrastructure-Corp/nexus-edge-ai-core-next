@@ -50,14 +50,6 @@ pub struct PlateUplink {
     spool_dropped: AtomicU64,
 }
 
-/// What must have worked on the spool before a row of it may be sent.
-struct Upkeep {
-    /// The [`PlateKeyStore::removals`] at which the spool was last free of a
-    /// previous org's rows; `None` until it is.
-    clean_at: Option<u64>,
-    pruned_at: Option<Instant>,
-}
-
 impl PlateUplink {
     /// Sightings the cloud rejected one by one.
     #[cfg_attr(not(test), allow(dead_code))] // read by tests; the count is logged
@@ -88,22 +80,21 @@ impl PlateUplink {
     /// a plate key, and rows older than a key's removal, are a previous org's
     /// and are never sent.
     ///
-    /// The key is looked at in the call, not at the first poll: call it before
-    /// the tunnel that can install one starts.
+    /// A missing key is noted in the call, not at the first poll: call it
+    /// before the tunnel that can install one starts.
     pub fn run(
         self: Arc<Self>,
         store: Arc<Store>,
         outbox: Arc<TunnelOutbox>,
         keys: Arc<PlateKeyStore>,
     ) -> impl Future<Output = ()> + Send {
-        let removals = keys.removals();
-        let mut upkeep = Upkeep {
-            clean_at: keys.current().map(|_| removals),
-            pruned_at: None,
-        };
+        if keys.current().is_none() {
+            keys.taint_spool();
+        }
         async move {
+            let mut pruned_at = None;
             loop {
-                let pause = match self.keep_up(&store, &keys, &mut upkeep).await {
+                let pause = match self.keep_up(&store, &keys, &mut pruned_at).await {
                     Ok(clean_at) => self.send_one(&store, &outbox, &keys, clean_at).await,
                     Err(e) => {
                         warn!(error = %e, "plate uplink: spool clear or prune failed; sending nothing");
@@ -121,21 +112,18 @@ impl PlateUplink {
         &self,
         store: &Store,
         keys: &PlateKeyStore,
-        upkeep: &mut Upkeep,
+        pruned_at: &mut Option<Instant>,
     ) -> Result<u64, StoreError> {
         let removals = keys.removals();
-        if upkeep.clean_at != Some(removals) {
+        if !keys.spool_is_clean() {
             store.plate_spool_clear().await?;
-            upkeep.clean_at = Some(removals);
+            keys.spool_cleared(removals);
         }
-        if upkeep
-            .pruned_at
-            .is_none_or(|at| at.elapsed() >= PRUNE_EVERY)
-        {
+        if pruned_at.is_none_or(|at| at.elapsed() >= PRUNE_EVERY) {
             let rows = store
                 .plate_spool_prune(chrono::Utc::now().timestamp_millis())
                 .await?;
-            upkeep.pruned_at = Some(Instant::now());
+            *pruned_at = Some(Instant::now());
             if rows > 0 {
                 let total = self.spool_dropped.fetch_add(rows, Ordering::Relaxed) + rows;
                 warn!(rows, total, "alpr: plate spool rows dropped by age or cap");
@@ -372,7 +360,7 @@ pub(crate) mod tests {
     /// Makes `s000` older than the spool keeps.
     const EXPIRE_S000: &str = "UPDATE plate_spool SET created_at_ms = 0 WHERE sighting_id = 's000'";
     /// Every delete of a spool row fails; reads and writes still work.
-    const BREAK_DELETES: &str = "CREATE TRIGGER broken BEFORE DELETE ON plate_spool
+    pub(crate) const BREAK_DELETES: &str = "CREATE TRIGGER broken BEFORE DELETE ON plate_spool
          BEGIN SELECT RAISE(FAIL, 'broken'); END";
     const MEND_DELETES: &str = "DROP TRIGGER broken";
 
@@ -494,9 +482,11 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let rig = Rig::offline(dir.path(), 2).await;
         rig.keys.remove().unwrap();
-        rig.outbox.update_caps(Some(&[TAG.to_string()]));
-        rig.connect();
-        rig.pass(Duration::from_secs(10)).await;
+        rig.go_online();
+        rig.pass(Duration::from_secs(5)).await;
+        // One that comes after the clear stays unsent too.
+        rig.store.plate_spool_upsert(&item("s-1", 1)).await.unwrap();
+        rig.pass(Duration::from_secs(5)).await;
         assert_eq!(rig.cloud.sent().len(), 0);
     }
 
@@ -747,16 +737,28 @@ pub(crate) mod tests {
         sql(&store, BREAK_DELETES).await;
         let rig = Rig::start((store, clock), keys(dir.path(), false));
         rig.pass(Duration::from_secs(1)).await;
-        rig.keys
-            .install(&update(1, &hmac(2), &seal_public(2)))
-            .unwrap();
+        let key = update(1, &hmac(2), &seal_public(2));
+        // A key taken now would vouch for the rows after a restart.
+        let refused = rig.keys.install(&key).is_err();
         rig.go_online();
         rig.pass(Duration::from_secs(5)).await;
         assert_eq!(rig.cloud.sent().len(), 0);
+        rig.task.abort();
         sql(&rig.store, MEND_DELETES).await;
-        rig.pass(Duration::from_secs(35)).await;
+        rig.store.pool().close().await;
+        drop(rig);
+
+        let rig = Rig::start(
+            spooled(dir.path(), 0).await,
+            Arc::new(PlateKeyStore::load(dir.path())),
+        );
+        rig.go_online();
+        rig.pass(Duration::from_secs(5)).await;
         assert_eq!(rig.cloud.sent().len(), 0);
         assert_eq!(rig.left().await, []);
+        assert!(refused);
+        // The cloud offers the key again.
+        rig.keys.install(&key).unwrap();
         // The new org's own sightings go out.
         rig.store.plate_spool_upsert(&item("new", 1)).await.unwrap();
         assert_eq!(rig.batch(1).await.ids(), ["new"]);
@@ -771,10 +773,11 @@ pub(crate) mod tests {
         let rig = Rig::offline(dir.path(), 2).await;
         rig.pass(Duration::from_secs(1)).await;
         rig.keys.begin_enrolment(chrono::Utc::now());
-        rig.keys
-            .install(&update(1, &hmac(2), &seal_public(2)))
-            .unwrap();
+        let key = update(1, &hmac(2), &seal_public(2));
+        rig.keys.install(&key).unwrap_err();
         rig.go_online();
+        rig.pass(Duration::from_secs(5)).await;
+        rig.keys.install(&key).unwrap();
         rig.pass(Duration::from_secs(5)).await;
         assert_eq!(rig.cloud.sent().len(), 0);
         assert_eq!(rig.left().await, []);
