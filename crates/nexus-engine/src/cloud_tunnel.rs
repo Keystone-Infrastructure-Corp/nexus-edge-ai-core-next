@@ -5866,7 +5866,12 @@ mod heartbeat_ack_tests {
         outbox.set_handle(Some(cloud.clone()));
         outbox.update_caps(Some(&["plate_sighting_batch".to_string()]));
         let uplink = Arc::new(crate::plate_uplink::PlateUplink::default());
-        let task = tokio::spawn(uplink.clone().run(store.clone(), outbox.clone()));
+        let plate_keys = crate::alpr_worker::tests::keys(_dir.path(), true);
+        let task = tokio::spawn(
+            uplink
+                .clone()
+                .run(store.clone(), outbox.clone(), plate_keys),
+        );
         let sent = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if let Some(batch) = cloud.sent().first() {
@@ -5968,7 +5973,7 @@ async fn wait_for_enrollment(
     loop {
         match store.get_cloud_enrollment().await {
             Ok(Some(e)) => {
-                plate_key.begin_enrolment();
+                plate_key.begin_enrolment(e.enrolled_at);
                 return Some(e);
             }
             Ok(None) => {

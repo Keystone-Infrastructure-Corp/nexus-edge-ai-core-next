@@ -323,11 +323,19 @@ pub async fn perform_enrollment(
     // After the cloud accepted, so a refused code costs nothing; before the row
     // is stored, so a failure leaves the box in the old org, and a tunnel that
     // starts on the row cannot have its new key removed.
-    remove_plate_data(store, plate_keys).await?;
-    store
-        .set_cloud_enrollment(&persisted)
-        .await
-        .context("persist cloud_enrollment row")?;
+    let stored = async {
+        remove_plate_data(store, plate_keys).await?;
+        store
+            .set_cloud_enrollment(&persisted)
+            .await
+            .context("persist cloud_enrollment row")
+    }
+    .await;
+    if stored.is_err() {
+        // Still in the old org: its cloud may send the key again.
+        plate_keys.resume_enrolment();
+    }
+    stored?;
     // A previous org's talk-down library and revision would make every push
     // from this enrolment stale.
     let _sync = match library {
@@ -534,7 +542,7 @@ pub(crate) mod previous_enrollment_tests {
     async fn hold_plate_data(store: &Store, keys: &PlateKeyStore) {
         use crate::plate_key::tests::{hmac, seal_public, update};
         // As the tunnel does when it starts on the stored enrollment.
-        keys.begin_enrolment();
+        keys.begin_enrolment(chrono::Utc::now());
         keys.install(&update(1, &hmac(1), &seal_public(1))).unwrap();
         store
             .plate_spool_upsert(&crate::plate_uplink::tests::item("s-1", 1))
@@ -594,6 +602,8 @@ pub(crate) mod previous_enrollment_tests {
         .unwrap_err();
         assert!(format!("{err:#}").contains("plate key"), "{err:#}");
         assert!(store.get_cloud_enrollment().await.unwrap().is_none());
+        // Still in the old org, whose cloud may send the key again.
+        assert!(keys.takes_keys());
     }
 
     /// BUG-424: the first enrollment has nothing to prove. The second, on the

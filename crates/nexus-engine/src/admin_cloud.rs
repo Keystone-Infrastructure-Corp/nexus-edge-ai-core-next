@@ -338,13 +338,20 @@ pub async fn delete_cloud_enrollment(
 
     // Before the row goes: a failure then leaves the box enrolled, and the
     // delete can be sent again.
-    remove_plate_data(&s.store, &s.plate_keys)
-        .await
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
-    s.store
-        .clear_cloud_enrollment()
-        .await
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let cleared = async {
+        remove_plate_data(&s.store, &s.plate_keys).await?;
+        s.store.clear_cloud_enrollment().await?;
+        anyhow::Ok(())
+    }
+    .await;
+    if let Err(e) = cleared {
+        // Still enrolled: the cloud may send the key again.
+        s.plate_keys.resume_enrolment();
+        return Err(ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("{e:#}"),
+        ));
+    }
     // The org's talk-down library leaves with it; the next org starts at revision 0.
     // Under the library lock, so an in-flight fleet push cannot write it back.
     let sync = match s.talkdown.library() {

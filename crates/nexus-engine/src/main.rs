@@ -1140,6 +1140,12 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
     // roster, the heartbeat and the camera stats read. SPEC-253 — it spools
     // the sightings of live cameras, under the plate key the tunnel installs.
     let plate_keys = Arc::new(plate_key::PlateKeyStore::load(&state_dir));
+    // Before the worker starts: it clears the spool of a box without a key.
+    match store.get_cloud_enrollment().await {
+        Ok(Some(e)) => plate_keys.begin_enrolment(e.enrolled_at),
+        Ok(None) => {}
+        Err(e) => warn!(error = %e, "alpr: enrolment unreadable; plate key not checked against it"),
+    }
     let (models, recogniser_model) = plate_models(cfg.inference.model.pack_path.as_deref()).unzip();
     let (alpr_feed, alpr_handle) = alpr_worker::AlprWorker::spawn_live(
         models,
@@ -1730,7 +1736,7 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
     tokio::spawn(
         plate_uplink
             .clone()
-            .run(store.clone(), cloud_outbox.clone()),
+            .run(store.clone(), cloud_outbox.clone(), plate_keys.clone()),
     );
 
     let (cloud_tunnel_shutdown_tx, cloud_tunnel_handle) = cloud_tunnel::spawn_tunnel(

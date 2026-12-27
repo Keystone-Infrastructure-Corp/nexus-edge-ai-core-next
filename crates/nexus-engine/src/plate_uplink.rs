@@ -18,6 +18,8 @@ use parking_lot::Mutex;
 use tokio::sync::oneshot;
 use tracing::{debug, warn};
 
+use crate::plate_key::PlateKeyStore;
+
 /// The most items the wire takes in one batch.
 const BATCH_ROWS: u32 = 32;
 /// How long a batch waits for its ack before its rows are sent again.
@@ -61,19 +63,33 @@ impl PlateUplink {
         waiter.is_some_and(|(_, tx)| tx.send(ack).is_ok())
     }
 
-    /// Drains the spool for as long as the engine runs.
-    pub async fn run(self: Arc<Self>, store: Arc<Store>, outbox: Arc<TunnelOutbox>) {
+    /// Drains the spool for as long as the engine runs. Rows on a box without
+    /// a plate key are a previous org's and are never sent.
+    pub async fn run(
+        self: Arc<Self>,
+        store: Arc<Store>,
+        outbox: Arc<TunnelOutbox>,
+        keys: Arc<PlateKeyStore>,
+    ) {
         loop {
-            let pause = self.send_one(&store, &outbox).await;
+            let pause = self.send_one(&store, &outbox, &keys).await;
             tokio::time::sleep(pause).await;
         }
     }
 
     /// Sends the oldest rows as one batch and settles them by its ack.
     /// Returns how long to wait before the next batch.
-    async fn send_one(&self, store: &Store, outbox: &TunnelOutbox) -> Duration {
-        let ready =
-            || outbox.is_connected() && outbox.supports(cloud_capabilities::PLATE_SIGHTING_BATCH);
+    async fn send_one(
+        &self,
+        store: &Store,
+        outbox: &TunnelOutbox,
+        keys: &PlateKeyStore,
+    ) -> Duration {
+        let ready = || {
+            outbox.is_connected()
+                && outbox.supports(cloud_capabilities::PLATE_SIGHTING_BATCH)
+                && keys.current().is_some()
+        };
         if !ready() {
             return IDLE_POLL;
         }
@@ -155,6 +171,10 @@ impl PlateUplink {
                 total, reason, "plate uplink: sightings rejected, rows dropped"
             );
         }
+        if settled.is_empty() {
+            // The same rows are next: treat it as no ack.
+            return ACK_TIMEOUT;
+        }
         SEND_INTERVAL
     }
 }
@@ -171,7 +191,7 @@ pub(crate) mod tests {
     use tokio::time::Instant;
 
     use super::*;
-    use crate::alpr_worker::tests::test_store;
+    use crate::alpr_worker::tests::{keys, test_store};
 
     const TAG: &str = "plate_sighting_batch";
 
@@ -267,6 +287,7 @@ pub(crate) mod tests {
         outbox: Arc<TunnelOutbox>,
         cloud: Arc<FakeCloud>,
         uplink: Arc<PlateUplink>,
+        keys: Arc<PlateKeyStore>,
         task: tokio::task::JoinHandle<()>,
         _clock: std::sync::mpsc::Sender<()>,
     }
@@ -286,12 +307,18 @@ pub(crate) mod tests {
             }
             let outbox = Arc::new(TunnelOutbox::new());
             let uplink = Arc::new(PlateUplink::default());
-            let task = tokio::spawn(uplink.clone().run(store.clone(), outbox.clone()));
+            let keys = keys(dir, true);
+            let task = tokio::spawn(uplink.clone().run(
+                store.clone(),
+                outbox.clone(),
+                keys.clone(),
+            ));
             Self {
                 store,
                 outbox,
                 cloud: Arc::default(),
                 uplink,
+                keys,
                 task,
                 _clock: clock,
             }
@@ -368,6 +395,17 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn without_a_plate_key_nothing_is_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let rig = Rig::offline(dir.path(), 2).await;
+        rig.keys.remove().unwrap();
+        rig.outbox.update_caps(Some(&[TAG.to_string()]));
+        rig.connect();
+        rig.pass(Duration::from_secs(10)).await;
+        assert_eq!(rig.cloud.sent().len(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn an_outage_of_100_rows_drains_in_four_batches_one_at_a_time() {
         let dir = tempfile::tempdir().unwrap();
         let rig = Rig::offline(dir.path(), 100).await;
@@ -408,6 +446,17 @@ pub(crate) mod tests {
             .ack(&first.id, stored(vec!["s000".into(), "s002".into()]));
         assert_eq!(rig.batch(2).await.ids(), ["s001"]);
         rig.until_left(&[("s001", 1)]).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_ack_that_settles_nothing_is_not_answered_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let rig = Rig::online(dir.path(), 1).await;
+        let first = rig.batch(1).await;
+        rig.uplink.ack(&first.id, stored(Vec::new()));
+        let second = rig.batch(2).await;
+        assert_eq!(second.rows, first.rows);
+        assert!(second.at - first.at >= Duration::from_secs(30));
     }
 
     #[tokio::test(start_paused = true)]

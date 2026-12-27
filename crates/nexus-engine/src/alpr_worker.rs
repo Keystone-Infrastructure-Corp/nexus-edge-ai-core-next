@@ -32,8 +32,10 @@ const QUEUE_FRAMES: usize = 4;
 const TRACK_IDLE: Duration = Duration::from_secs(10);
 /// How often the spool is pruned.
 const PRUNE_EVERY: Duration = Duration::from_secs(60);
-/// How far back a track's re-id entity row is looked for.
-const ENTITY_LOOKBACK: chrono::TimeDelta = chrono::TimeDelta::hours(1);
+/// How far back a track's re-id entity row is looked for: the longest window
+/// in which re-id itself takes a stored row for the same track. Track ids
+/// start again with each tracker, so an older row can be another vehicle's.
+const ENTITY_LOOKBACK: chrono::TimeDelta = chrono::TimeDelta::minutes(5);
 
 pub struct AlprWorker;
 
@@ -329,6 +331,7 @@ async fn run(
 /// and the engine it then restarts went on spooling until it stopped.
 async fn finalise_left_open(spool: &Spool) {
     if spool.keys.current().is_none() {
+        // Not fatal: the uplink sends nothing without a key either.
         if let Err(e) = spool.store.plate_spool_clear().await {
             warn!(error = %e, "alpr: plate spool rows without a key not cleared");
         }
@@ -1190,7 +1193,7 @@ pub(crate) mod tests {
         until_rows(&store, "an interim row", |r| r.len() == 1).await;
         keys.remove().unwrap();
         store.plate_spool_clear().await.unwrap();
-        keys.begin_enrolment();
+        keys.begin_enrolment(Utc::now());
         keys.install(&update(1, &hmac(2), &seal_public(2))).unwrap();
         (store, feed, handle)
     }
@@ -1303,7 +1306,7 @@ pub(crate) mod tests {
         keys.remove().unwrap();
         sqlx::query("COMMIT").execute(&mut *lock).await.unwrap();
         store.plate_spool_clear().await.unwrap();
-        keys.begin_enrolment();
+        keys.begin_enrolment(Utc::now());
         keys.install(&update(1, &hmac(2), &seal_public(2))).unwrap();
         feed.submit(1, frame, Arc::new(Vec::new()));
         counted_pass(&handle).await;

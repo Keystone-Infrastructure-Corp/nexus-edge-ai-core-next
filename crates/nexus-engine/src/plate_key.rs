@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use nexus_alpr::PlateKey;
 use nexus_cloud_protocol::v1::PlateKeyUpdatePayload;
 use parking_lot::Mutex;
@@ -36,6 +37,15 @@ struct KeyFile<'a> {
     version: u32,
     hmac_key_b64: &'a str,
     seal_public_key_b64: &'a str,
+    /// The enrolment the key came under; see [`Held::enrolment`].
+    enrolled_at_ms: Option<i64>,
+}
+
+struct Held {
+    key: Option<Arc<PlateKey>>,
+    /// When the enrolment the store is on was stored. New at each enrolment,
+    /// also where the core's id stays the same.
+    enrolment: Option<i64>,
 }
 
 /// Shared (`Arc<PlateKeyStore>`): the tunnel installs, the plate worker and
@@ -43,10 +53,10 @@ struct KeyFile<'a> {
 pub struct PlateKeyStore {
     dir: PathBuf,
     /// Held across a whole install so two installs never share the temp file.
-    key: Mutex<Option<Arc<PlateKey>>>,
+    held: Mutex<Held>,
     removals: AtomicU64,
     /// Set by [`Self::remove`]: the tunnel still runs on the ended enrolment,
-    /// whose cloud would send the removed key again. Changed under `key`.
+    /// whose cloud would send the removed key again. Changed under `held`.
     ended: AtomicBool,
 }
 
@@ -59,7 +69,9 @@ impl PlateKeyStore {
                 let key = serde_json::from_slice::<KeyFile>(&bytes)
                     .ok()
                     .and_then(|f| {
-                        decode(f.version.into(), f.hmac_key_b64, f.seal_public_key_b64).ok()
+                        let key =
+                            decode(f.version.into(), f.hmac_key_b64, f.seal_public_key_b64).ok()?;
+                        Some((key, f.enrolled_at_ms))
                     });
                 if key.is_none() {
                     // Never the parse error: it can quote the content.
@@ -73,21 +85,25 @@ impl PlateKeyStore {
                 None
             }
         };
+        let (key, enrolment) = key.unzip();
         Self {
             dir: state_dir.to_path_buf(),
-            key: Mutex::new(key.map(Arc::new)),
+            held: Mutex::new(Held {
+                key: key.map(Arc::new),
+                enrolment: enrolment.flatten(),
+            }),
             removals: AtomicU64::new(0),
             ended: AtomicBool::new(false),
         }
     }
 
     pub fn current(&self) -> Option<Arc<PlateKey>> {
-        self.key.lock().clone()
+        self.held.lock().key.clone()
     }
 
     /// 0 for no key.
     pub fn version(&self) -> u32 {
-        self.key.lock().as_ref().map_or(0, |k| k.version)
+        self.held.lock().key.as_ref().map_or(0, |k| k.version)
     }
 
     /// How often [`Self::remove`] ran. Two orgs' keys can share a version, so
@@ -97,9 +113,27 @@ impl PlateKeyStore {
         self.removals.load(Ordering::SeqCst)
     }
 
-    /// A tunnel starts on the stored enrolment: its org's key is welcome again.
-    pub fn begin_enrolment(&self) {
-        let _held = self.key.lock();
+    /// The engine or its tunnel starts on the enrolment stored at
+    /// `enrolled_at`: its org's key is welcome again. A key that came under
+    /// another one goes. `nexus-engine enroll` removes the key from its own
+    /// process, and the engine it then restarts could still have written the
+    /// old one.
+    pub fn begin_enrolment(&self, enrolled_at: DateTime<Utc>) {
+        let mut held = self.held.lock();
+        let enrolment = Some(enrolled_at.timestamp_millis());
+        if held.key.is_some() && held.enrolment != enrolment {
+            if let Err(e) = self.remove_held(&mut held) {
+                warn!(error = %e.kind(), "plate key file of a replaced enrolment not deleted");
+            }
+        }
+        held.enrolment = enrolment;
+        self.ended.store(false, Ordering::SeqCst);
+    }
+
+    /// After a removal whose enrolment change failed: the box is still in the
+    /// old org, whose cloud may send the key again.
+    pub fn resume_enrolment(&self) {
+        let _held = self.held.lock();
         self.ended.store(false, Ordering::SeqCst);
     }
 
@@ -116,7 +150,7 @@ impl PlateKeyStore {
             &update.hmac_key_b64,
             &update.seal_public_key_b64,
         )?;
-        let mut held = self.key.lock();
+        let mut held = self.held.lock();
         if !self.takes_keys() {
             return Err(PlateKeyError::EnrolmentEnded);
         }
@@ -135,6 +169,7 @@ impl PlateKeyStore {
             version: key.version,
             hmac_key_b64: &update.hmac_key_b64,
             seal_public_key_b64: &update.seal_public_key_b64,
+            enrolled_at_ms: held.enrolment,
         };
         serde_json::to_writer(&mut file, &content).map_err(|e| {
             PlateKeyError::Io(e.io_error_kind().unwrap_or(std::io::ErrorKind::Other))
@@ -142,7 +177,7 @@ impl PlateKeyStore {
         file.sync_all().map_err(io)?;
         drop(file);
         std::fs::rename(&tmp, self.dir.join(FILE)).map_err(io)?;
-        *held = Some(Arc::new(key));
+        held.key = Some(Arc::new(key));
         Ok(())
     }
 
@@ -150,8 +185,11 @@ impl PlateKeyStore {
     /// one too; no file is not an error. No key is taken again before
     /// [`Self::begin_enrolment`].
     pub fn remove(&self) -> std::io::Result<()> {
-        let mut held = self.key.lock();
-        *held = None;
+        self.remove_held(&mut self.held.lock())
+    }
+
+    fn remove_held(&self, held: &mut Held) -> std::io::Result<()> {
+        held.key = None;
         self.removals.fetch_add(1, Ordering::SeqCst);
         self.ended.store(true, Ordering::SeqCst);
         for name in [FILE, TMP] {
@@ -347,9 +385,34 @@ pub(crate) mod tests {
         assert!(store.current().is_none());
         assert_eq!(files(dir.path()), Vec::<String>::new());
 
-        store.begin_enrolment();
+        store.begin_enrolment(Utc::now());
         store.install(&key).unwrap();
         assert_key(&store, 2, 1);
+    }
+
+    /// `nexus-engine enroll` removes the key from its own process, and the
+    /// running engine's tunnel, still on the old enrolment, writes it again.
+    #[test]
+    fn a_key_written_under_a_replaced_enrolment_is_dropped_at_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = Utc::now();
+        let engine = PlateKeyStore::load(dir.path());
+        engine.begin_enrolment(old);
+        PlateKeyStore::load(dir.path()).remove().unwrap();
+        engine
+            .install(&update(1, &hmac(1), &seal_public(1)))
+            .unwrap();
+
+        // A plain restart keeps it.
+        let restarted = PlateKeyStore::load(dir.path());
+        restarted.begin_enrolment(old);
+        assert_key(&restarted, 1, 1);
+
+        let next = PlateKeyStore::load(dir.path());
+        next.begin_enrolment(old + chrono::TimeDelta::seconds(5));
+        assert!(next.current().is_none());
+        assert_eq!(files(dir.path()), Vec::<String>::new());
+        assert!(next.takes_keys());
     }
 
     #[test]
