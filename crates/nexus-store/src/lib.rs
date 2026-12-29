@@ -844,7 +844,7 @@ impl Store {
                     OR EXISTS (SELECT 1 FROM alert_clips WHERE camera_id = c.id)
                     OR EXISTS (SELECT 1 FROM camera_visual_prompts WHERE camera_id = c.id)
                     OR EXISTS (SELECT 1 FROM motion_events WHERE clip_id IN
-                        (SELECT id FROM motion_clips WHERE camera_id = c.id))
+                        (SELECT id FROM motion_clips WHERE camera_id = c.id AND id NOT IN pending_clip_deletions))
                  ORDER BY id LIMIT 1",
             )
                 .fetch_optional(&self.pool)
@@ -883,7 +883,7 @@ impl Store {
             // camera's alerts instead of cascading through its outbox.
             "DELETE FROM motion_events WHERE id IN (
                  SELECT id FROM motion_events WHERE clip_id IN (
-                     SELECT id FROM motion_clips WHERE camera_id = ?1
+                     SELECT id FROM motion_clips WHERE camera_id = ?1 AND id NOT IN pending_clip_deletions
                       ORDER BY started_at, id LIMIT ?2) LIMIT ?2)",
             "UPDATE events SET clip_id = NULL WHERE rowid IN (
                  SELECT rowid FROM events WHERE clip_id IN (

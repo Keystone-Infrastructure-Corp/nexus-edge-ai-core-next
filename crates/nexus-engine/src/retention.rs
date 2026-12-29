@@ -85,21 +85,32 @@ pub async fn run_retention(
     let mut pending_tick = interval(CATCH_UP_DELAY);
     pending_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut pending_after = 0;
+    let mut prefer_daily = false;
 
     loop {
-        tokio::select! {
-            biased;
-            _ = &mut shutdown => {
-                info!("retention sweeper shutting down");
-                return;
+        let Some(pending_due) = next_retention_tick(
+            &mut tick,
+            &mut pending_tick,
+            &mut prefer_daily,
+            shutdown.as_mut(),
+        )
+        .await
+        else {
+            info!("retention sweeper shutting down");
+            return;
+        };
+        if pending_due {
+            if let Err(e) = sweep_pending_deletions(
+                &store,
+                &cfg.clips_dir,
+                &mut pending_after,
+                shutdown.as_mut(),
+            )
+            .await
+            {
+                warn!(error = %e, "pending clip deletion batch failed");
             }
-            _ = pending_tick.tick() => {
-                if let Err(e) = sweep_pending_deletions(&store, &cfg.clips_dir, &mut pending_after, shutdown.as_mut()).await {
-                    warn!(error = %e, "pending clip deletion batch failed");
-                }
-                continue;
-            }
-            _ = tick.tick() => {}
+            continue;
         }
 
         let cutoff = Utc::now() - chrono::Duration::days(cfg.retention_days as i64);
@@ -142,6 +153,7 @@ pub async fn run_retention(
 
         let mut total_deleted = first.evicted;
         let mut total_processed = first.processed;
+        let mut total_deferred = first.deferred;
         let mut total_errors = first.errors.len();
         for error in &first.errors {
             warn!(error, "retention clip deferred");
@@ -180,6 +192,7 @@ pub async fn run_retention(
                         }
                         total_deleted += batch.deleted;
                         total_processed += batch.processed;
+                        total_deferred += batch.deferred;
                         total_errors += batch.errors.len();
                         for error in &batch.errors {
                             warn!(error, "retention clip deferred");
@@ -187,6 +200,7 @@ pub async fn run_retention(
                         debug!(
                             processed = batch.processed,
                             deleted = batch.deleted,
+                            deferred = batch.deferred,
                             errors = batch.errors.len(),
                             elapsed_ms = batch.elapsed.as_millis(),
                             has_more = batch.has_more,
@@ -217,6 +231,7 @@ pub async fn run_retention(
             info!(
                 processed = total_processed,
                 deleted = total_deleted,
+                deferred = total_deferred,
                 errors = total_errors,
                 remaining_backlog = ?oldest.as_ref().map(|value| value.is_some()),
                 oldest_eligible = oldest.as_ref().and_then(|value| value.as_deref()).unwrap_or(if oldest.is_some() { "none" } else { "unknown" }),
@@ -224,14 +239,43 @@ pub async fn run_retention(
                 "retention cycle complete"
             );
             // A concurrent insert or just-finalized row may be behind the cursor.
-            // A failed row waits for the next daily cycle instead of retrying tightly.
-            if !matches!(oldest, Some(Some(_))) || total_errors > 0 {
+            // Failed, owned or changed rows wait for the next scheduled cycle.
+            if !matches!(oldest, Some(Some(_))) || total_errors > 0 || total_deferred > 0 {
                 break;
             }
             cursor = None;
             has_more = true;
         }
     }
+}
+
+/// Alternate preference after each job so an overdue tick cannot monopolize
+/// the task. Shutdown always wins, including when both jobs are ready.
+async fn next_retention_tick<F: std::future::Future<Output = ()>>(
+    daily: &mut tokio::time::Interval,
+    pending: &mut tokio::time::Interval,
+    prefer_daily: &mut bool,
+    mut shutdown: std::pin::Pin<&mut F>,
+) -> Option<bool> {
+    let selected = if *prefer_daily {
+        tokio::select! {
+            biased;
+            _ = shutdown.as_mut() => None,
+            _ = daily.tick() => Some(false),
+            _ = pending.tick() => Some(true),
+        }
+    } else {
+        tokio::select! {
+            biased;
+            _ = shutdown.as_mut() => None,
+            _ = pending.tick() => Some(true),
+            _ = daily.tick() => Some(false),
+        }
+    };
+    if let Some(pending_due) = selected {
+        *prefer_daily = pending_due;
+    }
+    selected
 }
 
 #[derive(Debug, Clone)]
@@ -244,6 +288,8 @@ pub struct RetentionCursor {
 pub struct RetentionBatchResult {
     pub processed: usize,
     pub deleted: usize,
+    /// Ownership or a stale source prevented a claim; retry next scheduled cycle.
+    pub deferred: usize,
     pub cursor: Option<RetentionCursor>,
     pub has_more: bool,
     pub errors: Vec<String>,
@@ -338,7 +384,7 @@ async fn sweep_retention_batch_with_shutdown<F: std::future::Future<Output = ()>
                 }
                 Err(e) => out.errors.push(format!("clip {id} pending deletion: {e}")),
             },
-            Ok(None) => {}
+            Ok(None) => out.deferred += 1,
             Err(e) => out.errors.push(format!("clip {id} claim: {e}")),
         }
         tokio::task::yield_now().await;
@@ -403,6 +449,7 @@ pub struct SweepResult {
     /// deleted; logged so operators can investigate).
     pub missing: usize,
     pub processed: usize,
+    pub deferred: usize,
     pub cursor: Option<RetentionCursor>,
     pub has_more: bool,
     pub errors: Vec<String>,
@@ -440,6 +487,7 @@ async fn sweep_once_with_shutdown<F: std::future::Future<Output = ()>>(
         abandoned: abandoned.abandoned,
         evicted: batch.deleted,
         processed: batch.processed,
+        deferred: batch.deferred,
         cursor: batch.cursor,
         has_more: batch.has_more,
         errors: batch.errors,
@@ -2014,6 +2062,7 @@ pub(crate) mod tests {
             batch.deleted, 0,
             "retention must serialize against finalization and uploads"
         );
+        assert_eq!(batch.deferred, 1);
         assert!(path.exists());
         assert!(store.get_clip(id).await.unwrap().is_some());
     }
@@ -2071,6 +2120,118 @@ pub(crate) mod tests {
         );
         let row: (String, String, Option<String>) = sqlx::query_as("SELECT media_unlink, stills_unlink, deleted_at FROM motion_clip_deletions WHERE clip_id = ?").bind(id).fetch_one(store.pool()).await.unwrap();
         assert_eq!(row, ("failed".into(), "not_found".into(), None));
+    }
+
+    #[tokio::test]
+    async fn bounded_retention_protected_row_does_not_pin_the_daily_cycle() {
+        let (store, _dir, clips_dir) = fixture().await;
+        let old = Utc::now() - chrono::Duration::days(60);
+        let (protected, protected_path) =
+            seed_clip(&store, &clips_dir, 1, old, "cam1/protected.mp4").await;
+        finish_clip(&store, protected, old).await;
+        let _owner = store.clip_operation_lock(protected).read_owned().await;
+        let (later, later_path) = seed_clip(
+            &store,
+            &clips_dir,
+            1,
+            old + chrono::Duration::seconds(1),
+            "cam1/later.mp4",
+        )
+        .await;
+        finish_clip(&store, later, old).await;
+        seed_outbox(&store, "first-cycle", "sent", 100)
+            .await
+            .unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let worker_store = store.clone();
+        let worker = tokio::spawn(run_retention(
+            RetentionConfig {
+                clips_dir: clips_dir.clone(),
+                retention_days: 30,
+                outbox_retention_days: 1,
+                interval: Duration::from_millis(100),
+            },
+            worker_store,
+            async {
+                let _ = rx.await;
+            },
+        ));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let first: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM alert_sink_outbox WHERE event_id = 'first-cycle')",
+                )
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+                if !first && !later_path.exists() {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("first daily cycle must scan past the protected row");
+        seed_outbox(&store, "next-cycle", "sent", 100)
+            .await
+            .unwrap();
+        let progressed = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let next: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM alert_sink_outbox WHERE event_id = 'next-cycle')",
+                )
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+                if !next {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        tx.send(()).unwrap();
+        worker.await.unwrap();
+        assert!(progressed, "a protected expired clip pinned the old cutoff and prevented the next daily outbox sweep");
+        assert!(protected_path.exists());
+        assert!(store.get_clip(protected).await.unwrap().is_some());
+        assert!(!later_path.exists());
+    }
+
+    #[tokio::test]
+    async fn bounded_retention_overdue_pending_yields_a_due_daily_turn() {
+        tokio::time::pause();
+        let mut daily = interval(Duration::from_secs(1));
+        let mut pending = interval(Duration::from_secs(1));
+        daily.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        pending.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut prefer_daily = false;
+        let never = std::future::pending();
+        tokio::pin!(never);
+        let first =
+            next_retention_tick(&mut daily, &mut pending, &mut prefer_daily, never.as_mut()).await;
+        // A pending page took longer than its scheduling period. Both jobs
+        // are now overdue; the previous winner must yield the next turn.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let second =
+            next_retention_tick(&mut daily, &mut pending, &mut prefer_daily, never.as_mut()).await;
+        assert_ne!(
+            first, second,
+            "overdue pending work monopolized both due job turns"
+        );
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let mut stopped = std::future::ready(());
+        assert_eq!(
+            next_retention_tick(
+                &mut daily,
+                &mut pending,
+                &mut prefer_daily,
+                std::pin::Pin::new(&mut stopped)
+            )
+            .await,
+            None
+        );
     }
 
     #[tokio::test]

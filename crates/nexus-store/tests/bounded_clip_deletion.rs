@@ -389,6 +389,10 @@ async fn diagnostic_copy_scrubs_pending_history_without_fabricating_completion()
 #[tokio::test]
 async fn pending_camera_locator_does_not_starve_other_camera_cleanup() {
     let (_dir, store, id) = fixture().await;
+    sqlx::query("INSERT INTO cameras (id, name, url, enabled, config_json) VALUES (3, 'live', 'rtsp://camera', 1, '{}')")
+        .execute(store.pool()).await.unwrap();
+    sqlx::query("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x < 1025) INSERT INTO motion_events (camera_id, clip_id, track_id, kind, captured_at, bbox_x1, bbox_y1, bbox_x2, bbox_y2, label, confidence) SELECT 3, ?, x, 'updated', '2026-01-01', 0, 0, 1, 1, 'person', 0.9 FROM n")
+        .bind(id).execute(store.pool()).await.unwrap();
     intent(&store, id).await;
     sqlx::query("INSERT INTO events (event_id, camera_id, rule_id, label, severity, frame_id, captured_at, trace_id, payload_json) VALUES ('other', 2, 'r', 'person', 'high', 1, '2026-01-01', 'trace', '{}')").execute(store.pool()).await.unwrap();
     store.delete_camera(1).await.unwrap();
@@ -405,6 +409,53 @@ async fn pending_camera_locator_does_not_starve_other_camera_cleanup() {
         "one pending locator cannot starve another camera's cleanup"
     );
     assert!(store.pending_clip_deletion(id).await.unwrap().is_some());
+    let pending_children: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM motion_events WHERE clip_id = ?")
+            .bind(id)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        pending_children, 1025,
+        "the pending worker owns cross-camera children of its reserved locator"
+    );
+}
+
+#[tokio::test]
+async fn camera_cleanup_shifted_pending_prefix_never_cascades_large_children() {
+    let (_dir, store, pending) = fixture().await;
+    sqlx::query("UPDATE motion_clips SET started_at = '2000-01-01T00:00:00Z' WHERE id = ?")
+        .bind(pending)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    intent(&store, pending).await;
+    sqlx::query("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x < 511) INSERT INTO motion_clips (camera_id, started_at, hot_handle, hot_path) SELECT 1, '2001-01-01T00:00:00Z', 'local', 'empty-' || x || '.mp4' FROM n")
+        .execute(store.pool()).await.unwrap();
+    let large: i64 = sqlx::query_scalar("INSERT INTO motion_clips (camera_id, started_at, hot_handle, hot_path) VALUES (1, '2002-01-01T00:00:00Z', 'local', 'large.mp4') RETURNING id")
+        .fetch_one(store.pool()).await.unwrap();
+    sqlx::query("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x < 65536) INSERT INTO motion_events (camera_id, clip_id, track_id, kind, captured_at, bbox_x1, bbox_y1, bbox_x2, bbox_y2, label, confidence) SELECT 2, ?, x, 'updated', '2026-01-01', 0, 0, 1, 1, 'person', 0.9 FROM n")
+        .bind(large).execute(store.pool()).await.unwrap();
+    store.delete_camera(1).await.unwrap();
+    assert!(store.cleanup_camera_batch().await.unwrap());
+    let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM motion_events WHERE clip_id = ?")
+        .bind(large)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    let removed = 65536 - remaining;
+    assert!(
+        (1..=512).contains(&removed),
+        "camera cleanup escaped its child work ceiling: removed {removed}"
+    );
+    let parents: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM motion_clips WHERE camera_id = 1")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        parents, 513,
+        "parent deletion must wait for the matching nonpending child prefix"
+    );
 }
 
 #[tokio::test]
