@@ -908,7 +908,7 @@ async fn cross_camera_window_read_seeks_the_captured_at_index() {
          SELECT id, camera_id, clip_id, track_id, kind, captured_at,
                 bbox_x1, bbox_y1, bbox_x2, bbox_y2,
                 label, confidence, attributes_json
-           FROM motion_events
+           FROM active_motion_events
           WHERE captured_at BETWEEN ? AND ?
           ORDER BY captured_at DESC LIMIT ?",
     )
@@ -938,7 +938,7 @@ async fn cross_camera_window_read_seeks_the_captured_at_index() {
 /// links. Draining the clip must preserve the other camera's alert.
 #[tokio::test]
 async fn camera_cleanup_detaches_another_cameras_alert_and_preserves_its_delivery() {
-    let (store, _dir) = fresh_store().await;
+    let (store, dir) = fresh_store().await;
     store
         .upsert_camera(&sample_camera(1, "front"))
         .await
@@ -954,8 +954,8 @@ async fn camera_cleanup_detaches_another_cameras_alert_and_preserves_its_deliver
     sqlx::raw_sql(
         "INSERT INTO alert_clips(id,camera_id,started_at,path) VALUES (9,1,CURRENT_TIMESTAMP,'a');
          INSERT INTO events(event_id,camera_id,rule_id,label,severity,frame_id,captured_at,
-                            trace_id,payload_json,clip_id,alert_clip_id)
-         SELECT 'keep',2,'rule','car','info',1,CURRENT_TIMESTAMP,'trace','{}',id,9 FROM motion_clips;
+                            trace_id,payload_json,clip_id,alert_clip_id,track_id)
+         SELECT 'keep',2,'rule','car','info',1,CURRENT_TIMESTAMP,'trace','{}',id,9,21 FROM motion_clips;
          INSERT INTO alert_sink_outbox(event_id,sink_id) VALUES ('keep','sink');"
     ).execute(store.pool()).await.unwrap();
 
@@ -977,6 +977,34 @@ async fn camera_cleanup_detaches_another_cameras_alert_and_preserves_its_deliver
     );
     assert!(store.link_event_to_clip("keep", clip).await.is_err());
     assert!(store.link_event_alert_clip("keep", 9).await.is_err());
+
+    // Reads and exports must already match the final state, even though
+    // the worker has yet to touch a row.
+    let path = dir.path().join("snapshot.sqlite");
+    std::fs::write(&path, store.export_scrubbed_snapshot().await.unwrap()).unwrap();
+    let snapshot = sqlx::SqlitePool::connect(&format!("sqlite:{}", path.display()))
+        .await
+        .unwrap();
+    let exported: (i64, Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM motion_events), clip_id, alert_clip_id
+         FROM events WHERE event_id='keep'",
+    )
+    .fetch_one(&snapshot)
+    .await
+    .unwrap();
+    assert_eq!(
+        (
+            store.list_motion_events_for_clip(clip).await.unwrap().len(),
+            store.get_event_clip_id("keep").await.unwrap(),
+            store.list_event_track_ids_for_clip(clip).await.unwrap(),
+            store.alert_clip_pending_deliveries(9).await.unwrap(),
+            exported,
+        ),
+        (0, None, vec![], 0, (0, None, None)),
+        "pending motion, clip, tracks, deliveries and exported references",
+    );
+    assert!(store.get_event_alert_clip("keep").await.unwrap().is_none());
+    assert_eq!(store.outbox_for_event("keep").await.unwrap().len(), 1);
 
     while store.cleanup_camera_batch().await.unwrap() {}
     let links: (i64, Option<i64>, Option<i64>) = sqlx::query_as(

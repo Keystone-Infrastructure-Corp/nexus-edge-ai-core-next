@@ -5,8 +5,12 @@ CREATE INDEX idx_cameras_deleted ON cameras(id) WHERE deleted = 1;
 CREATE VIEW deleted_cameras AS SELECT id FROM cameras WHERE deleted = 1;
 CREATE VIEW active_motion_clips AS SELECT * FROM motion_clips
     WHERE camera_id NOT IN deleted_cameras;
+-- The two FKs can disagree. Skip the clip lookup entirely unless
+-- cleanup is pending, then check the parent by primary key.
 CREATE VIEW active_motion_events AS SELECT * FROM motion_events
-    WHERE camera_id NOT IN deleted_cameras;
+    WHERE camera_id NOT IN deleted_cameras
+      AND (NOT EXISTS (SELECT 1 FROM deleted_cameras)
+           OR EXISTS (SELECT 1 FROM active_motion_clips c WHERE c.id = motion_events.clip_id));
 CREATE VIEW active_alert_clips AS SELECT * FROM alert_clips
     WHERE camera_id NOT IN deleted_cameras;
 CREATE VIEW active_events AS SELECT * FROM events

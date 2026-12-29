@@ -629,7 +629,8 @@ impl Store {
         let row = sqlx::query(
             "SELECT COUNT(*) FROM alert_sink_outbox o
                JOIN active_events e ON e.event_id = o.event_id
-              WHERE e.alert_clip_id = ? AND o.status IN ('pending', 'failed')",
+              WHERE e.alert_clip_id = ?1 AND o.status IN ('pending', 'failed')
+                AND EXISTS (SELECT 1 FROM active_alert_clips WHERE id = ?1)",
         )
         .bind(alert_clip_id)
         .fetch_one(&self.pool)

@@ -304,6 +304,8 @@ pub(crate) struct QueueGates {
 /// first, and the neighbour lookup is a range on `started_at`
 /// (`idx_motion_clips_camera_started`), which assumes a neighbour of at
 /// most 930 s; `MAX_CLIP_DURATION_MS` is 300 s.
+/// Probe physical alerts by clip even after logical deletion for loss
+/// accounting. A legacy cross-camera link must not select another camera.
 /// The bounds carry 1 ms of slack: a `julianday` difference is off by up
 /// to about 0.1 ms, which put an exact 10 s overlap outside the limit.
 pub(crate) const SELECTED_GATE: &str = "(priority >= 1
@@ -311,14 +313,16 @@ pub(crate) const SELECTED_GATE: &str = "(priority >= 1
              WHERE r.id = 1 AND r.upload_selection = 'all'
                AND (r.upload_all_since IS NULL
                     OR motion_clips.started_at >= r.upload_all_since))
- OR EXISTS (SELECT 1 FROM events e
-             WHERE e.clip_id = motion_clips.id AND e.alerted = 1)
+ OR EXISTS (SELECT 1 FROM events e INDEXED BY idx_events_clip
+             WHERE e.clip_id = motion_clips.id AND e.camera_id = motion_clips.camera_id
+               AND e.alerted = 1)
  OR EXISTS (SELECT 1 FROM motion_clips n
              WHERE n.camera_id = motion_clips.camera_id
                AND n.started_at >= strftime('%Y-%m-%dT%H:%M:%S', motion_clips.started_at, '-960 seconds')
                AND n.started_at <  strftime('%Y-%m-%dT%H:%M:%S', motion_clips.ended_at, '+32 seconds')
                AND n.id <> motion_clips.id
-               AND EXISTS (SELECT 1 FROM events e WHERE e.clip_id = n.id AND e.alerted = 1)
+               AND EXISTS (SELECT 1 FROM events e INDEXED BY idx_events_clip
+                            WHERE e.clip_id = n.id AND e.camera_id = n.camera_id AND e.alerted = 1)
                AND (   (julianday(n.started_at) - julianday(motion_clips.ended_at)) * 86400.0
                          BETWEEN -10.001 AND 30.001      /* n follows: this clip is the lead-up */
                     OR (julianday(motion_clips.started_at) - julianday(n.ended_at)) * 86400.0

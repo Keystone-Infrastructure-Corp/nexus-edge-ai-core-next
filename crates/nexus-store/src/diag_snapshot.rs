@@ -260,6 +260,12 @@ async fn scrub(conn: &mut SqliteConnection) -> Result<(), StoreError> {
             &mut *conn,
             "DELETE FROM motion_events WHERE camera_id IN deleted_cameras;
              DELETE FROM events WHERE camera_id IN deleted_cameras;
+             DELETE FROM motion_events WHERE clip_id IN
+                 (SELECT id FROM motion_clips WHERE camera_id IN deleted_cameras);
+             UPDATE events SET clip_id = NULL WHERE clip_id IN
+                 (SELECT id FROM motion_clips WHERE camera_id IN deleted_cameras);
+             UPDATE events SET alert_clip_id = NULL WHERE alert_clip_id IN
+                 (SELECT id FROM alert_clips WHERE camera_id IN deleted_cameras);
              DELETE FROM motion_clips WHERE camera_id IN deleted_cameras;
              DELETE FROM camera_visual_prompts WHERE camera_id IN deleted_cameras;
              DELETE FROM cameras WHERE deleted = 1;

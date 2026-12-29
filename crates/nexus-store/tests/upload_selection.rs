@@ -1066,3 +1066,31 @@ async fn storing_late_stills_reopens_the_announce() {
     );
     assert!(late_stills(&store, at(0, 0, 0), None).await.is_empty());
 }
+
+#[tokio::test]
+async fn camera_cleanup_cannot_select_another_cameras_clip_or_its_neighbour() {
+    let (store, _dir) = open_store().await;
+    rule_matches(&store).await;
+    let now = Utc::now();
+    let a = clip(
+        &store,
+        2,
+        now - Duration::minutes(2),
+        Some(now - Duration::minutes(1)),
+    )
+    .await;
+    let b = clip(&store, 2, now - Duration::minutes(1), Some(now)).await;
+    event(&store, 1, Some(a), true).await;
+    store.delete_camera(1).await.unwrap();
+
+    assert_eq!(held(&store).await, set(&[a, b]));
+    assert!(pending(&store).await.is_empty());
+    event(&store, 2, Some(a), true).await;
+    assert_eq!(pending(&store).await, set(&[a, b]));
+    store.delete_camera(2).await.unwrap();
+    assert_eq!(
+        evictions(&store).await,
+        2,
+        "the deleted camera keeps its own match evidence"
+    );
+}

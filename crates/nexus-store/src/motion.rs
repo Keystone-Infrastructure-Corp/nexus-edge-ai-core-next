@@ -907,7 +907,8 @@ impl Store {
         let rows = sqlx::query(
             "SELECT DISTINCT track_id
                FROM active_events
-              WHERE clip_id = ? AND track_id IS NOT NULL",
+              WHERE clip_id = ?1 AND track_id IS NOT NULL
+                AND EXISTS (SELECT 1 FROM active_motion_clips WHERE id = ?1)",
         )
         .bind(clip_id)
         .fetch_all(&self.pool)
@@ -1079,10 +1080,14 @@ impl Store {
     /// alert detail UI to deep-link into the surrounding clip and by
     /// the supervisor's end-to-end test to verify the link wired up.
     pub async fn get_event_clip_id(&self, event_id: &str) -> Result<Option<ClipId>, StoreError> {
-        let row = sqlx::query("SELECT clip_id FROM active_events WHERE event_id = ?")
-            .bind(event_id)
-            .fetch_optional(&self.pool)
-            .await?;
+        let row = sqlx::query(
+            "SELECT c.id FROM active_events e
+               LEFT JOIN active_motion_clips c ON c.id = e.clip_id
+              WHERE e.event_id = ?",
+        )
+        .bind(event_id)
+        .fetch_optional(&self.pool)
+        .await?;
         match row {
             None => Err(StoreError::NotFound(format!("event_id={event_id}"))),
             Some(r) => Ok(r.try_get::<Option<i64>, _>(0).ok().flatten()),
