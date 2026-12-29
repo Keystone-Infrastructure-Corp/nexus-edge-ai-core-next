@@ -320,7 +320,7 @@ pub(crate) const SELECTED_GATE: &str = "(priority >= 1
              WHERE n.camera_id = motion_clips.camera_id
                AND n.started_at >= strftime('%Y-%m-%dT%H:%M:%S', motion_clips.started_at, '-960 seconds')
                AND n.started_at <  strftime('%Y-%m-%dT%H:%M:%S', motion_clips.ended_at, '+32 seconds')
-               AND n.id <> motion_clips.id
+               AND n.id <> motion_clips.id AND n.id NOT IN pending_clip_deletions
                AND EXISTS (SELECT 1 FROM events e INDEXED BY idx_events_clip
                             WHERE e.clip_id = n.id AND e.camera_id = n.camera_id AND e.alerted = 1)
                AND (   (julianday(n.started_at) - julianday(motion_clips.ended_at)) * 86400.0
@@ -331,8 +331,8 @@ pub(crate) const SELECTED_GATE: &str = "(priority >= 1
 
 pub(crate) const MOTION_GATES: QueueGates = QueueGates {
     table: "motion_clips",
-    queue: "cold_handle IS NULL AND ended_at IS NOT NULL",
-    open: "ended_at IS NULL",
+    queue: "id NOT IN pending_clip_deletions AND cold_handle IS NULL AND ended_at IS NOT NULL",
+    open: "id NOT IN pending_clip_deletions AND ended_at IS NULL",
     not_quarantined: Some("cold_quarantined = 0"),
     after_floor: "(?2 IS NULL OR started_at >= ?2)",
     selected: Some(SELECTED_GATE),

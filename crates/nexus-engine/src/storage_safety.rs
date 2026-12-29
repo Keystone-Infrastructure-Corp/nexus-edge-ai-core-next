@@ -792,6 +792,7 @@ async fn reap_orphan_chunk(
 #[derive(Default)]
 pub(crate) struct EvictionCursor {
     camera: usize,
+    pending_after: i64,
     quarantine_after: Option<(i64, nexus_store::ClipId)>,
     hard_after: std::collections::BTreeMap<CameraId, (chrono::DateTime<Utc>, nexus_store::ClipId)>,
 }
@@ -861,6 +862,43 @@ pub(crate) async fn evict_one(
     {
         return Ok(true);
     }
+    // Resume already claimed footage before destroying another unique clip.
+    // A failed unlink stays pending and blocks further claims on this disk.
+    let mut pending = store
+        .pending_clip_deletion_ids(rr_cursor.pending_after, 100)
+        .await?;
+    if pending.is_empty() && rr_cursor.pending_after != 0 {
+        rr_cursor.pending_after = 0;
+        pending = store.pending_clip_deletion_ids(0, 100).await?;
+    }
+    let pending_page_full = pending.len() == 100;
+    for id in pending {
+        rr_cursor.pending_after = id;
+        let Ok(guard) = store.clip_operation_lock(id).try_write_owned() else {
+            continue;
+        };
+        let Some(pending) = store.pending_clip_deletion(id).await? else {
+            continue;
+        };
+        if !pending
+            .clip
+            .hot_handle
+            .as_ref()
+            .is_some_and(|handle| scope.handles.contains(handle))
+        {
+            continue;
+        }
+        scope.clip_path(&pending.clip)?;
+        let step = crate::retention::continue_clip_deletion(store, clips_dir, id, &guard).await?;
+        return Ok(step.child_rows > 0 || step.deleted || step.freed_bytes > 0);
+    }
+    if pending_page_full {
+        return Ok(true);
+    }
+    rr_cursor.pending_after = 0;
+    if store.has_pending_clip_deletions(&scope.handles).await? {
+        return Ok(false);
+    }
     let cutoff = Utc::now() - chrono::Duration::minutes(FINISHED_CLIP_GRACE_MINUTES);
     let quarantined = store
         .pressure_quarantined_candidates(
@@ -877,6 +915,7 @@ pub(crate) async fn evict_one(
                 rr_cursor.quarantine_after = None;
                 return Ok(true);
             }
+            PressureDelete::Pending => return Ok(false),
             PressureDelete::SoftAvailable => {
                 rr_cursor.quarantine_after = None;
                 return Ok(false);
@@ -919,7 +958,7 @@ pub(crate) async fn evict_one(
                     rr_cursor.camera = idx + 1;
                     return Ok(true);
                 }
-                PressureDelete::SoftAvailable => return Ok(false),
+                PressureDelete::SoftAvailable | PressureDelete::Pending => return Ok(false),
                 PressureDelete::Owned | PressureDelete::Changed => {
                     rr_cursor
                         .hard_after
@@ -947,31 +986,15 @@ async fn hard_evict(
     cutoff: chrono::DateTime<Utc>,
     reason: &str,
 ) -> anyhow::Result<PressureDelete> {
-    let abs = scope.clip_path(clip)?;
+    scope.clip_path(clip)?;
     let outcome = store
         .pressure_delete_clip(clip, cutoff, &scope.handles)
         .await?;
-    let PressureDelete::Deleted { deleted, .. } = &outcome else {
+    let PressureDelete::Deleted { deleted, guard } = &outcome else {
         return Ok(outcome);
     };
-    if deleted.held {
-        if let Err(e) = store
-            .record_held_pressure_delete(deleted.camera_id, Utc::now())
-            .await
-        {
-            warn!(clip_id = clip.id, error = %e, "pressure: held delete not counted");
-        }
-    }
-    let bytes = std::fs::metadata(&abs).map(|m| m.len()).unwrap_or(0);
-    let freed = match tokio::fs::remove_file(&abs).await {
-        Ok(()) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-        Err(e) => {
-            warn!(clip_id = clip.id, error = %e, "hard-evict unlink failed; orphan scan will reap");
-            0
-        }
-    };
-    crate::retention::remove_stills(&abs).await;
+    let step = crate::retention::continue_clip_deletion(store, &scope.root, clip.id, guard).await?;
+    let freed = step.freed_bytes;
     info!(
         clip_id = clip.id,
         camera_id = clip.camera_id,
@@ -980,7 +1003,9 @@ async fn hard_evict(
         size_bytes = deleted.size_bytes,
         freed_bytes = freed,
         pressure = "below_low_watermark",
-        "pressure: hard-evicted unique clip"
+        child_rows = step.child_rows,
+        physically_deleted = step.deleted,
+        "pressure: claimed unique clip deletion"
     );
     let payload = serde_json::json!({
         "clip_id": clip.id, "camera_id": clip.camera_id,
@@ -1478,6 +1503,55 @@ mod tests {
     /// cameras seeded with skewed clip counts (10, 5, 20) all lose
     /// exactly one clip per round of three eviction calls, no
     /// matter how lopsided the on-disk distribution is.
+    #[tokio::test]
+    async fn bounded_pressure_resumes_one_claim_without_overclaiming_unique_footage() {
+        let (store, _dir, clips_dir) =
+            build_store_with_three_cams_and_clips([(1, 2), (2, 0), (3, 0)]).await;
+        let first = store.oldest_clip_for_camera(1).await.unwrap().unwrap();
+        sqlx::query("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x < 1025) INSERT INTO motion_events (camera_id, clip_id, track_id, kind, captured_at, bbox_x1, bbox_y1, bbox_x2, bbox_y2, label, confidence) SELECT 1, ?, x, 'updated', '2026-01-01', 0, 0, 1, 1, 'person', 0.9 FROM n")
+            .bind(first.id).execute(store.pool()).await.unwrap();
+        let bus: Arc<dyn Bus> = Arc::new(nexus_bus::BroadcastBus::new(64));
+        let mut cursor = EvictionCursor::default();
+        assert!(evict_one(&store, &clips_dir, &bus, &mut cursor)
+            .await
+            .unwrap());
+        assert!(clips_dir.join(first.hot_path.as_ref().unwrap()).exists());
+        let pending = store
+            .pending_clip_deletion(first.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending.reason, "pressure");
+        for _ in 0..8 {
+            let claims: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM motion_clip_deletions")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+            assert_eq!(
+                claims, 1,
+                "child progress is not permission to destroy another unique clip"
+            );
+            if store
+                .pending_clip_deletion(first.id)
+                .await
+                .unwrap()
+                .is_none()
+            {
+                break;
+            }
+            evict_one(&store, &clips_dir, &bus, &mut cursor)
+                .await
+                .unwrap();
+        }
+        assert!(store
+            .pending_clip_deletion(first.id)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(!clips_dir.join(first.hot_path.as_ref().unwrap()).exists());
+        assert!(store.oldest_clip_for_camera(1).await.unwrap().is_some());
+    }
+
     #[tokio::test]
     async fn evict_one_round_robin_is_fair() {
         let (store, _dir, clips_dir) =

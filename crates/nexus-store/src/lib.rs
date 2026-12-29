@@ -29,7 +29,7 @@ pub mod users;
 pub mod visual_prompts;
 pub use alert_clip::{AlertClipColdMark, AlertClipId, AlertClipRow, NewAlertClip};
 pub use audit::{AuditActorKind, AuditEntry, AuditFilter, AuditOutcome, NewAuditEntry};
-pub use clip_deletion::{ClipDeletionReason, ClipUnlinkOutcome};
+pub use clip_deletion::{ClipDeletionReason, ClipUnlinkOutcome, PendingClipDeletion};
 pub use entity::{EntityLocalRecord, EntityLocalUpsert};
 pub use fleet::{FleetManagedMarker, FleetMarkerWrite};
 pub use motion::{
@@ -279,6 +279,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0050_clip_deletion_journal",
         include_str!("../migrations/0050_clip_deletion_journal.sql"),
+    ),
+    (
+        "0051_pending_clip_deletion",
+        include_str!("../migrations/0051_pending_clip_deletion.sql"),
     ),
 ];
 
@@ -831,7 +835,18 @@ impl Store {
     pub async fn cleanup_camera_batch(&self) -> Result<bool, StoreError> {
         // Never upgrade a read snapshot or hold a writer while idle.
         let Some(id): Option<CameraId> =
-            sqlx::query_scalar("SELECT id FROM deleted_cameras LIMIT 1")
+            sqlx::query_scalar(
+                "SELECT id FROM deleted_cameras c WHERE
+                    NOT EXISTS (SELECT 1 FROM motion_clips WHERE camera_id = c.id AND id IN pending_clip_deletions)
+                    OR EXISTS (SELECT 1 FROM motion_clips WHERE camera_id = c.id AND id NOT IN pending_clip_deletions)
+                    OR EXISTS (SELECT 1 FROM motion_events WHERE camera_id = c.id)
+                    OR EXISTS (SELECT 1 FROM events WHERE camera_id = c.id)
+                    OR EXISTS (SELECT 1 FROM alert_clips WHERE camera_id = c.id)
+                    OR EXISTS (SELECT 1 FROM camera_visual_prompts WHERE camera_id = c.id)
+                    OR EXISTS (SELECT 1 FROM motion_events WHERE clip_id IN
+                        (SELECT id FROM motion_clips WHERE camera_id = c.id))
+                 ORDER BY id LIMIT 1",
+            )
                 .fetch_optional(&self.pool)
                 .await?
         else {
@@ -872,10 +887,10 @@ impl Store {
                       ORDER BY started_at, id LIMIT ?2) LIMIT ?2)",
             "UPDATE events SET clip_id = NULL WHERE rowid IN (
                  SELECT rowid FROM events WHERE clip_id IN (
-                     SELECT id FROM motion_clips WHERE camera_id = ?1
+                     SELECT id FROM motion_clips WHERE camera_id = ?1 AND id NOT IN pending_clip_deletions
                       ORDER BY started_at, id LIMIT ?2) LIMIT ?2)",
             "DELETE FROM motion_clips WHERE id IN (
-                 SELECT id FROM motion_clips WHERE camera_id = ?1
+                 SELECT id FROM motion_clips WHERE camera_id = ?1 AND id NOT IN pending_clip_deletions
                   ORDER BY started_at, id LIMIT ?2)",
             "UPDATE events SET alert_clip_id = NULL WHERE rowid IN (
                  SELECT rowid FROM events WHERE alert_clip_id IN (
@@ -900,8 +915,12 @@ impl Store {
             }
         }
         Self::finish_camera_delete(&mut tx, id).await?;
+        let remains: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cameras WHERE id = ?)")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
         tx.commit().await?;
-        Ok(true)
+        Ok(!remains)
     }
 
     pub async fn list_rules(&self) -> Result<Vec<RuleConfig>, StoreError> {
@@ -1423,7 +1442,7 @@ impl Store {
                FROM alert_sink_outbox INDEXED BY idx_alert_sink_outbox_drain
               WHERE status = 'pending'
                 AND NOT EXISTS (SELECT 1 FROM events e WHERE e.event_id = alert_sink_outbox.event_id
-                                AND e.camera_id IN deleted_cameras)
+                                AND (e.camera_id IN deleted_cameras OR e.clip_id IN pending_clip_deletions))
                 AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
               ORDER BY id ASC
               LIMIT ?",

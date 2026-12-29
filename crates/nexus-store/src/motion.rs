@@ -322,7 +322,8 @@ pub struct DeletedClip {
     pub held: bool,
 }
 
-/// Pressure is retried when selection became stale; ownership extends through unlink.
+/// A successful pressure claim is logical deletion; the durable worker drains
+/// children and files before physical removal. Ownership extends through each step.
 #[derive(Debug)]
 pub enum PressureDelete {
     Deleted {
@@ -332,6 +333,8 @@ pub enum PressureDelete {
     Owned,
     Changed,
     SoftAvailable,
+    /// Finish previously claimed work before destroying more unique footage.
+    Pending,
 }
 
 /// Failure modes for [`Store::delete_storage_backend`]. The store
@@ -685,7 +688,7 @@ impl Store {
         rows.into_iter().map(clip_row_from_row).collect()
     }
 
-    /// Claim and revalidate a crash leftover before deleting its metadata. Keep the
+    /// Claim and revalidate a crash leftover for bounded deletion. Keep the
     /// returned guard through media/stills removal; intentional camera deletion and
     /// recorder discard retain their separate semantics.
     pub async fn delete_abandoned_clip(
@@ -716,10 +719,13 @@ impl Store {
         if !eligible {
             return Ok(None);
         }
-        self.prepare_clip_deletion_tx(&mut tx, selected.id, crate::ClipDeletionReason::Abandoned)
-            .await?;
-        self.delete_clip_metadata_tx(&mut tx, selected.id, floor, Utc::now())
-            .await?;
+        self.claim_clip_deletion_tx(
+            &mut tx,
+            selected.id,
+            crate::ClipDeletionReason::Abandoned,
+            floor,
+        )
+        .await?;
         tx.commit().await?;
         Ok(Some(guard))
     }
@@ -809,8 +815,8 @@ impl Store {
     /// effective directory, so one join resolves them all.
     pub async fn known_clip_paths(&self) -> Result<Vec<String>, StoreError> {
         let rows = sqlx::query(
-            "SELECT hot_path FROM active_motion_clips AS motion_clips
-              WHERE hot_path IS NOT NULL",
+            "SELECT hot_path FROM motion_clips
+              WHERE hot_path IS NOT NULL AND (camera_id NOT IN deleted_cameras OR id IN pending_clip_deletions)",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -863,6 +869,23 @@ impl Store {
         floor: Option<String>,
         now: DateTime<Utc>,
     ) -> Result<DeletedClip, StoreError> {
+        let deleted = self
+            .account_clip_deletion_tx(tx, clip_id, floor, now)
+            .await?;
+        sqlx::query("DELETE FROM motion_clips WHERE id = ?")
+            .bind(clip_id)
+            .execute(&mut **tx)
+            .await?;
+        Ok(deleted)
+    }
+
+    pub(crate) async fn account_clip_deletion_tx(
+        &self,
+        tx: &mut crate::SqliteTx<'_>,
+        clip_id: ClipId,
+        floor: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Result<DeletedClip, StoreError> {
         // SPEC-202 — the gate is read before the DELETE: `events.clip_id`
         // cascades and `RETURNING` sees the row after it, so a gate read
         // there never sees the clip's own alert and calls a matched clip held.
@@ -876,10 +899,6 @@ impl Store {
         .fetch_optional(&mut **tx)
         .await?
         .ok_or_else(|| StoreError::NotFound(format!("motion_clip id={clip_id}")))?;
-        sqlx::query("DELETE FROM motion_clips WHERE id = ?")
-            .bind(clip_id)
-            .execute(&mut **tx)
-            .await?;
         let (queued, selected) = (row.get::<bool, _>(2), row.get::<bool, _>(3));
         if queued && selected {
             let evicted = DeliveryCounters::evicted(row.get(1));
@@ -926,13 +945,14 @@ impl Store {
             "SELECT EXISTS(SELECT 1 FROM active_motion_clips
               WHERE id = ?1 AND cold_handle IS NULL AND ended_at <= ?2
                 AND hot_handle = ?3 AND hot_path = ?4
-                AND hot_handle IN (SELECT value FROM json_each(?5)))",
+                AND hot_handle IN (SELECT value FROM json_each(?5)) AND cold_quarantined = ?6)",
         )
         .bind(selected.id)
         .bind(finished_before.to_rfc3339())
         .bind(&selected.hot_handle)
         .bind(&selected.hot_path)
         .bind(serde_json::to_string(hot_handles)?)
+        .bind(selected.cold_quarantined)
         .fetch_one(&mut *tx)
         .await?;
         if !eligible {
@@ -949,8 +969,23 @@ impl Store {
         if soft_available {
             return Ok(PressureDelete::SoftAvailable);
         }
+        let pending: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM motion_clips WHERE id IN pending_clip_deletions
+              AND hot_handle IN (SELECT value FROM json_each(?1)))",
+        )
+        .bind(serde_json::to_string(hot_handles)?)
+        .fetch_one(&mut *tx)
+        .await?;
+        if pending {
+            return Ok(PressureDelete::Pending);
+        }
+        let reason = if selected.cold_quarantined {
+            crate::ClipDeletionReason::Quarantine
+        } else {
+            crate::ClipDeletionReason::Pressure
+        };
         let deleted = self
-            .delete_clip_metadata_tx(&mut tx, selected.id, floor, Utc::now())
+            .claim_clip_deletion_tx(&mut tx, selected.id, reason, floor)
             .await?;
         tx.commit().await?;
         Ok(PressureDelete::Deleted { deleted, guard })
@@ -2491,7 +2526,8 @@ const HELD_WHERE: &str = "cold_handle IS NULL AND ended_at IS NOT NULL
     AND cold_quarantined = 0
     AND (?1 IS NULL OR started_at >= ?1)";
 
-const CLIP_SELECT_COLUMNS_BASE: &str = "SELECT id, camera_id, started_at, ended_at, duration_ms,
+pub(crate) const CLIP_SELECT_COLUMNS_BASE: &str =
+    "SELECT id, camera_id, started_at, ended_at, duration_ms,
             size_bytes, codec, container,
             hot_handle, hot_path, cold_handle, cold_path, cold_uploaded_at, sha256,
             priority, frame_width, frame_height,
@@ -2508,7 +2544,7 @@ const CLIP_SELECT_COLUMNS_WHERE_ID: &str =
             cold_quarantined, cold_last_error
        FROM active_motion_clips AS motion_clips WHERE id = ?";
 
-fn clip_row_from_row(row: sqlx::sqlite::SqliteRow) -> Result<ClipRow, StoreError> {
+pub(crate) fn clip_row_from_row(row: sqlx::sqlite::SqliteRow) -> Result<ClipRow, StoreError> {
     let started_at = parse_ts(row.get::<String, _>(2).as_str())?;
     let ended_at = row
         .try_get::<Option<String>, _>(3)?

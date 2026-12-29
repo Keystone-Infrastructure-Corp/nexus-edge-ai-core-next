@@ -265,7 +265,7 @@ async fn reason_intent_is_not_deletion_and_unlink_results_are_independent() {
             .record_clip_unlink_outcome(id, Some(ClipUnlinkOutcome::Removed), None)
             .await
             .unwrap(),
-        0
+        1
     );
 
     let mut tx = store.begin_tx().await.unwrap();

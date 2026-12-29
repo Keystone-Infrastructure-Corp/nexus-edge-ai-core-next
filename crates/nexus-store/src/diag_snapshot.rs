@@ -261,6 +261,15 @@ async fn scrub(conn: &mut SqliteConnection) -> Result<(), StoreError> {
     .fetch_one(&mut *conn)
     .await?
     {
+        if sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'view' AND name = 'pending_clip_deletions')",
+        ).fetch_one(&mut *conn).await? {
+            sqlx::Executor::execute(&mut *conn,
+                "DELETE FROM motion_events WHERE clip_id IN pending_clip_deletions;
+                 DELETE FROM events WHERE clip_id IN pending_clip_deletions;
+                 DELETE FROM motion_clips WHERE id IN pending_clip_deletions;",
+            ).await?;
+        }
         sqlx::Executor::execute(
             &mut *conn,
             "DELETE FROM motion_events WHERE camera_id IN deleted_cameras;

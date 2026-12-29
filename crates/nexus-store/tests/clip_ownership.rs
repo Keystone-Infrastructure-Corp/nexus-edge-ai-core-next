@@ -160,7 +160,7 @@ async fn abandoned_claim_keeps_exclusive_ownership_through_unlink_and_journals_a
     let store = open(dir.path()).await;
     let row = store.get_clip(id).await.unwrap().unwrap();
     let before = Utc::now() - Duration::minutes(10);
-    sqlx::query("CREATE TRIGGER reject_deletion BEFORE DELETE ON motion_clips BEGIN SELECT RAISE(ABORT, 'injected delete failure'); END")
+    sqlx::query("CREATE TRIGGER reject_deletion BEFORE INSERT ON motion_clip_deletions BEGIN SELECT RAISE(ABORT, 'injected delete failure'); END")
         .execute(store.pool()).await.unwrap();
     assert!(store.delete_abandoned_clip(&row, before).await.is_err());
     assert!(store.get_clip(id).await.unwrap().is_some());
@@ -183,7 +183,7 @@ async fn abandoned_claim_keeps_exclusive_ownership_through_unlink_and_journals_a
     assert!(store.get_clip(id).await.unwrap().is_none());
     assert!(store.clip_operation_lock(id).try_read_owned().is_err());
     let reason: String = sqlx::query_scalar(
-        "SELECT reason FROM motion_clip_deletions WHERE clip_id = ? AND deleted_at IS NOT NULL",
+        "SELECT reason FROM motion_clip_deletions WHERE clip_id = ? AND deleted_at IS NULL",
     )
     .bind(id)
     .fetch_one(store.pool())
