@@ -607,6 +607,7 @@ pub struct StubClipRecorder {
     /// `path` belongs to a handle without doing a second store
     /// roundtrip. Keyed by `clip_id`.
     open: Arc<Mutex<std::collections::HashMap<ClipId, OpenState>>>,
+    close_intents: Arc<parking_lot::Mutex<std::collections::HashMap<ClipId, ClipFinal>>>,
     stopping: watch::Sender<bool>,
     in_flight: watch::Sender<()>,
     /// M2.2: optional bus for publishing `CLIP_CLOSED`. Stub clips
@@ -635,7 +636,6 @@ pub struct StubClipRecorder {
 #[derive(Debug)]
 struct OpenState {
     _ownership: tokio::sync::OwnedRwLockReadGuard<()>,
-    final_args: Option<ClipFinal>,
     final_close: Option<(ClipClose, ClipMeta)>,
     retry_scheduled: bool,
     discard_media: Option<ClipUnlinkOutcome>,
@@ -661,6 +661,7 @@ impl StubClipRecorder {
             clips_dir: clips_dir.as_ref().to_path_buf(),
             panic: parking_lot::RwLock::new(false),
             open: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            close_intents: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
             stopping: watch::channel(false).0,
             in_flight: watch::channel(()).0,
             bus: None,
@@ -674,6 +675,7 @@ impl StubClipRecorder {
             store: self.store.clone(),
             clips_dir: self.clips_dir.clone(),
             open: self.open.clone(),
+            close_intents: self.close_intents.clone(),
             bus: self.bus.clone(),
             stopping: self.stopping.subscribe(),
             in_flight: self.in_flight.clone(),
@@ -814,7 +816,6 @@ impl ClipRecorder for StubClipRecorder {
             clip_id,
             OpenState {
                 _ownership: ownership,
-                final_args: None,
                 final_close: None,
                 retry_scheduled: false,
                 discard_media: None,
@@ -838,15 +839,12 @@ impl ClipRecorder for StubClipRecorder {
 
     async fn close(&self, handle: ClipHandle, args: ClipFinal) -> Result<ClipMeta, RecorderError> {
         let in_flight = self.in_flight.subscribe();
-        {
-            let mut open = self.open.lock().await;
-            let state = open
-                .get_mut(&handle.clip_id)
-                .ok_or(RecorderError::UnknownClip(handle.clip_id))?;
-            // Register intent before yielding to the owned task, so a racing
-            // drain cannot replace the caller's end time with its own clock.
-            state.final_args.get_or_insert_with(|| args.clone());
-        }
+        // Register before any await: another clip may hold `open` across
+        // database I/O, and cancellation or a drain must not lose this intent.
+        self.close_intents
+            .lock()
+            .entry(handle.clip_id)
+            .or_insert_with(|| args.clone());
         let writer = self.writer();
         // A cancelled controller/drain cannot cancel filesystem side effects
         // before their outcomes and original close intent have been retained.
@@ -921,6 +919,7 @@ struct StubWriter {
     store: Arc<Store>,
     clips_dir: PathBuf,
     open: Arc<Mutex<std::collections::HashMap<ClipId, OpenState>>>,
+    close_intents: Arc<parking_lot::Mutex<std::collections::HashMap<ClipId, ClipFinal>>>,
     bus: Option<Arc<dyn nexus_bus::Bus>>,
     stopping: watch::Receiver<bool>,
     in_flight: watch::Sender<()>,
@@ -958,11 +957,16 @@ impl StubWriter {
     async fn close(&self, handle: ClipHandle, args: ClipFinal) -> Result<ClipMeta, RecorderError> {
         // The first close wins, including when a later drain supplies now.
         let mut open = self.open.lock().await;
-        let state = open
-            .get_mut(&handle.clip_id)
-            .ok_or(RecorderError::UnknownClip(handle.clip_id))?;
-
-        let args = state.final_args.get_or_insert(args).clone();
+        let Some(state) = open.get_mut(&handle.clip_id) else {
+            self.close_intents.lock().remove(&handle.clip_id);
+            return Err(RecorderError::UnknownClip(handle.clip_id));
+        };
+        let args = self
+            .close_intents
+            .lock()
+            .entry(handle.clip_id)
+            .or_insert(args)
+            .clone();
         let duration_ms = (args.ended_at - state.started_at).num_milliseconds().max(0);
 
         // M2.1 spec: discard sub-3s clips. The stub never has live
@@ -1007,6 +1011,7 @@ impl StubWriter {
                 discarded: true,
             };
             open.remove(&handle.clip_id);
+            self.close_intents.lock().remove(&handle.clip_id);
             return Ok(meta);
         }
 
@@ -1084,6 +1089,7 @@ impl StubWriter {
             // finalization was retained; there is no row left to retry.
             Err(StoreError::NotFound(_)) => {
                 open.remove(&handle.clip_id);
+                self.close_intents.lock().remove(&handle.clip_id);
                 return Err(RecorderError::UnknownClip(handle.clip_id));
             }
             Err(error) => return Err(error.into()),
@@ -1119,6 +1125,7 @@ impl StubWriter {
             }
         }
         open.remove(&handle.clip_id);
+        self.close_intents.lock().remove(&handle.clip_id);
         Ok(meta)
     }
 }
@@ -1524,6 +1531,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ownership_cancelled_queued_close_keeps_intent_ahead_of_racing_drain() {
+        let (store, _dir, clips_dir) = fresh_store_and_dir().await;
+        let rec = Arc::new(StubClipRecorder::new(store.clone(), &clips_dir));
+        let started_at = Utc::now() - chrono::Duration::hours(1);
+        let first = rec
+            .open(OpenClip {
+                camera_id: 1,
+                started_at,
+                frame_width: 960,
+                frame_height: 540,
+            })
+            .await
+            .unwrap();
+        let second_start = started_at + chrono::Duration::minutes(1);
+        let second = rec
+            .open(OpenClip {
+                camera_id: 1,
+                started_at: second_start,
+                frame_width: 960,
+                frame_height: 540,
+            })
+            .await
+            .unwrap();
+        let second_path = rec.clip_path(1, second_start);
+        let second_stills = crate::stills::stills_path(&second_path);
+        fs::write(&second_stills, b"stills").await.unwrap();
+        let held = store.begin_tx().await.unwrap();
+        let closer = rec.clone();
+        let first_close = tokio::spawn(async move {
+            closer
+                .close(
+                    first,
+                    ClipFinal {
+                        ended_at: started_at + chrono::Duration::seconds(5),
+                    },
+                )
+                .await
+        });
+        let first_final = final_clip_path(&clips_dir, 1, started_at, 5000);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !first_final.exists() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            rec.open.try_lock().is_err(),
+            "first close holds the registry across blocked DB work"
+        );
+
+        // Poll exactly once, then cancel before the second close can obtain
+        // the registry. Poll the drain before allowing its owned task to run.
+        let mut second_close = Box::pin(rec.close(
+            second,
+            ClipFinal {
+                ended_at: second_start + chrono::Duration::seconds(1),
+            },
+        ));
+        assert!(futures::poll!(second_close.as_mut()).is_pending());
+        drop(second_close);
+        let mut drain = Box::pin(rec.drain_camera(1));
+        assert!(futures::poll!(drain.as_mut()).is_pending());
+        assert!(store
+            .clip_operation_lock(second.clip_id)
+            .try_write_owned()
+            .is_err());
+
+        held.rollback().await.unwrap();
+        drain.await.unwrap();
+        assert_eq!(first_close.await.unwrap().unwrap().duration_ms, 5000);
+        assert!(store.get_clip(second.clip_id).await.unwrap().is_none(), "cancelled queued close must keep its one-second discard, not become an hour-long clip at drain time");
+        assert!(!second_path.exists());
+        assert!(!second_stills.exists());
+        store.pool().begin_with(format!("BEGIN; CREATE TEMP TABLE check_queued (ok INTEGER CHECK(ok = 1)); INSERT INTO check_queued VALUES (COALESCE((SELECT media_unlink = 'removed' AND stills_unlink = 'removed' FROM motion_clip_deletions WHERE clip_id = {}), 0)); DROP TABLE check_queued;", second.clip_id))
+            .await.expect("queued cancellation must preserve the original discard outcomes").commit().await.unwrap();
+        assert!(rec.open.lock().await.is_empty());
+        assert!(rec.close_intents.lock().is_empty());
+        assert!(store
+            .clip_operation_lock(second.clip_id)
+            .try_write_owned()
+            .is_ok());
+    }
+
+    #[tokio::test]
     async fn ownership_stub_camera_deletion_releases_failed_close() {
         let (store, _dir, clips_dir) = fresh_store_and_dir().await;
         let rec = Arc::new(StubClipRecorder::new(store.clone(), &clips_dir));
@@ -1542,6 +1634,7 @@ mod tests {
         store.delete_camera(1).await.unwrap();
         rec.drain_camera(1).await.unwrap();
         assert!(rec.open.lock().await.is_empty());
+        assert!(rec.close_intents.lock().is_empty());
         assert!(store.clip_operation_lock(clip_id).try_write_owned().is_ok());
     }
 
@@ -2019,6 +2112,7 @@ mod tests {
             )
             .await;
         assert!(matches!(res, Err(RecorderError::UnknownClip(9999))));
+        assert!(rec.close_intents.lock().is_empty());
     }
 
     #[test]
