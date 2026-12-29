@@ -66,6 +66,7 @@ const KEEP_TABLES: &[&str] = &[
     "events",
     "fleet_managed_markers",
     "motion_clips",
+    "motion_clip_deletions", // identifiers, states and reasons only; no media paths
     "motion_events",
     "recording_activity_episodes", // SPEC-089 shadow summaries: counters, clip ids
     "recording_activity_minutes",
@@ -239,6 +240,10 @@ pub(crate) async fn export_scrubbed_snapshot(pool: &SqlitePool) -> Result<Vec<u8
 /// Drop non-allowlisted tables and redact secret columns in the rest,
 /// in place, on an already-open connection to the throwaway copy.
 async fn scrub(conn: &mut SqliteConnection) -> Result<(), StoreError> {
+    // Sanitizing this private copy is not a live clip deletion.
+    sqlx::query("DROP TRIGGER IF EXISTS journal_motion_clip_deletion")
+        .execute(&mut *conn)
+        .await?;
     let tables: Vec<String> = sqlx::query(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
     )

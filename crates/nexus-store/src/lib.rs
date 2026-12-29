@@ -10,6 +10,7 @@
 
 pub mod alert_clip;
 pub mod audit;
+pub mod clip_deletion;
 pub mod cloud;
 pub mod diag_snapshot;
 pub mod entity;
@@ -28,6 +29,7 @@ pub mod users;
 pub mod visual_prompts;
 pub use alert_clip::{AlertClipColdMark, AlertClipId, AlertClipRow, NewAlertClip};
 pub use audit::{AuditActorKind, AuditEntry, AuditFilter, AuditOutcome, NewAuditEntry};
+pub use clip_deletion::{ClipDeletionReason, ClipUnlinkOutcome};
 pub use entity::{EntityLocalRecord, EntityLocalUpsert};
 pub use fleet::{FleetManagedMarker, FleetMarkerWrite};
 pub use motion::{
@@ -273,6 +275,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0049_clip_reclaim_order",
         include_str!("../migrations/0049_clip_reclaim_order.sql"),
+    ),
+    (
+        "0050_clip_deletion_journal",
+        include_str!("../migrations/0050_clip_deletion_journal.sql"),
     ),
 ];
 
@@ -1162,6 +1168,8 @@ impl Store {
         if !exists {
             return Err(StoreError::NotFound(format!("motion_clip id={clip_id}")));
         }
+        self.prepare_clip_deletion_tx(&mut tx, clip_id, ClipDeletionReason::RecorderDiscard)
+            .await?;
         sqlx::query("UPDATE events SET clip_id = NULL WHERE clip_id = ?")
             .bind(clip_id)
             .execute(&mut *tx)
