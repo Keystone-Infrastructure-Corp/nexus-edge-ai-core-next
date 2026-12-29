@@ -661,9 +661,11 @@ impl Store {
     /// eviction sampler iterates this set in `id` order so the round
     /// is deterministic across processes.
     pub async fn cameras_with_clips(&self) -> Result<Vec<CameraId>, StoreError> {
-        let rows = sqlx::query("SELECT DISTINCT camera_id FROM motion_clips ORDER BY camera_id")
-            .fetch_all(&self.pool)
-            .await?;
+        let rows = sqlx::query(
+            "SELECT DISTINCT camera_id FROM active_motion_clips AS motion_clips ORDER BY camera_id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
         Ok(rows.into_iter().map(|r| r.get::<i64, _>(0)).collect())
     }
 
@@ -676,7 +678,7 @@ impl Store {
                     COUNT(*)                AS clip_count,
                     COALESCE(SUM(size_bytes), 0) AS bytes,
                     MIN(started_at)         AS oldest_started_at
-               FROM motion_clips
+               FROM active_motion_clips AS motion_clips
               GROUP BY camera_id
               ORDER BY camera_id",
         )
@@ -715,7 +717,7 @@ impl Store {
     /// effective directory, so one join resolves them all.
     pub async fn known_clip_paths(&self) -> Result<Vec<String>, StoreError> {
         let rows = sqlx::query(
-            "SELECT hot_path FROM motion_clips
+            "SELECT hot_path FROM active_motion_clips AS motion_clips
               WHERE hot_path IS NOT NULL",
         )
         .fetch_all(&self.pool)
@@ -760,7 +762,7 @@ impl Store {
         // there never sees the clip's own alert and calls a matched clip held.
         let row = sqlx::query(&format!(
             "SELECT camera_id, size_bytes, ({} AND {}) AS queued, {SELECTED_GATE} AS selected
-               FROM motion_clips WHERE id = ?1",
+               FROM active_motion_clips AS motion_clips WHERE id = ?1",
             MOTION_GATES.queue, MOTION_GATES.after_floor
         ))
         .bind(clip_id)
@@ -868,7 +870,7 @@ impl Store {
             "SELECT id, camera_id, clip_id, track_id, kind, captured_at,
                     bbox_x1, bbox_y1, bbox_x2, bbox_y2,
                     label, confidence, attributes_json
-               FROM motion_events
+               FROM active_motion_events
               WHERE camera_id = ? AND captured_at BETWEEN ? AND ?
               ORDER BY captured_at ASC
               LIMIT ?",
@@ -904,7 +906,7 @@ impl Store {
     ) -> Result<Vec<i64>, StoreError> {
         let rows = sqlx::query(
             "SELECT DISTINCT track_id
-               FROM events
+               FROM active_events
               WHERE clip_id = ? AND track_id IS NOT NULL",
         )
         .bind(clip_id)
@@ -931,7 +933,7 @@ impl Store {
             "SELECT id, camera_id, clip_id, track_id, kind, captured_at,
                     bbox_x1, bbox_y1, bbox_x2, bbox_y2,
                     label, confidence, attributes_json
-               FROM motion_events
+               FROM active_motion_events
               WHERE clip_id = ?
               ORDER BY captured_at ASC",
         )
@@ -971,7 +973,7 @@ impl Store {
             "SELECT id, camera_id, clip_id, track_id, kind, captured_at,
                     bbox_x1, bbox_y1, bbox_x2, bbox_y2,
                     label, confidence, attributes_json
-               FROM motion_events
+               FROM active_motion_events
               WHERE captured_at BETWEEN ? AND ?",
         );
         if let Some(ids) = camera_ids {
@@ -1021,7 +1023,7 @@ impl Store {
                  CAST((strftime('%s', captured_at) - ?) / ? AS INTEGER) AS bucket,
                  COUNT(*) AS event_count,
                  COUNT(DISTINCT clip_id) AS clip_count
-               FROM motion_events
+               FROM active_motion_events
               WHERE camera_id = ? AND captured_at BETWEEN ? AND ?
               GROUP BY bucket
               ORDER BY bucket ASC",
@@ -1057,11 +1059,14 @@ impl Store {
         event_id: &str,
         clip_id: ClipId,
     ) -> Result<(), StoreError> {
-        let res = sqlx::query("UPDATE events SET clip_id = ? WHERE event_id = ?")
-            .bind(clip_id)
-            .bind(event_id)
-            .execute(&self.pool)
-            .await?;
+        let res = sqlx::query(
+            "UPDATE events SET clip_id = ?1 WHERE event_id = ?2
+              AND camera_id = (SELECT camera_id FROM active_motion_clips WHERE id = ?1)",
+        )
+        .bind(clip_id)
+        .bind(event_id)
+        .execute(&self.pool)
+        .await?;
         if res.rows_affected() == 0 {
             return Err(StoreError::NotFound(format!("event_id={event_id}")));
         }
@@ -1074,7 +1079,7 @@ impl Store {
     /// alert detail UI to deep-link into the surrounding clip and by
     /// the supervisor's end-to-end test to verify the link wired up.
     pub async fn get_event_clip_id(&self, event_id: &str) -> Result<Option<ClipId>, StoreError> {
-        let row = sqlx::query("SELECT clip_id FROM events WHERE event_id = ?")
+        let row = sqlx::query("SELECT clip_id FROM active_events WHERE event_id = ?")
             .bind(event_id)
             .fetch_optional(&self.pool)
             .await?;
@@ -1160,7 +1165,7 @@ impl Store {
         clip_id: ClipId,
     ) -> Result<Option<u32>, StoreError> {
         let rows = sqlx::query(&format!(
-            "SELECT id FROM motion_clips
+            "SELECT id FROM active_motion_clips AS motion_clips
               WHERE cold_handle IS NULL
                 AND ended_at IS NOT NULL
                 AND sha256 IS NOT NULL
@@ -1221,7 +1226,7 @@ impl Store {
         new_priority: i64,
     ) -> Result<Option<ClipId>, StoreError> {
         let Some(row) = sqlx::query(&format!(
-            "SELECT id FROM motion_clips
+            "SELECT id FROM active_motion_clips AS motion_clips
               WHERE camera_id = ?
                 AND cold_handle IS NULL
                 AND ended_at IS NOT NULL
@@ -1268,7 +1273,7 @@ impl Store {
                         AND cold_quarantined = 0) AS queued,
                        ({HELD_WHERE}) AS held_queued,
                        {SELECTED_GATE} AS selected
-                  FROM motion_clips
+                  FROM active_motion_clips AS motion_clips
              )
              SELECT
                 COUNT(*) FILTER (WHERE queued AND selected)            AS pending_count,
@@ -1477,8 +1482,8 @@ impl Store {
         floor: Option<DateTime<Utc>>,
     ) -> Result<Vec<(ClipRow, String, i64)>, StoreError> {
         let select = CLIP_SELECT_COLUMNS_BASE.replacen(
-            "FROM motion_clips",
-            ", cloud_blob_url, cloud_announce_attempts FROM motion_clips",
+            "FROM active_motion_clips AS motion_clips",
+            ", cloud_blob_url, cloud_announce_attempts FROM active_motion_clips AS motion_clips",
             1,
         );
         let floor_str = floor.map(|f| f.to_rfc3339());
@@ -1520,8 +1525,8 @@ impl Store {
         floor: Option<DateTime<Utc>>,
     ) -> Result<Vec<(ClipRow, Option<String>, i64)>, StoreError> {
         let select = CLIP_SELECT_COLUMNS_BASE.replacen(
-            "FROM motion_clips",
-            ", cloud_stills_url, cloud_announce_attempts FROM motion_clips",
+            "FROM active_motion_clips AS motion_clips",
+            ", cloud_stills_url, cloud_announce_attempts FROM active_motion_clips AS motion_clips",
             1,
         );
         let rows = sqlx::query(&format!(
@@ -1649,7 +1654,7 @@ impl Store {
     ) -> Result<Vec<HeldCameraState>, StoreError> {
         let rows = sqlx::query(&format!(
             "SELECT c.id,
-                    (SELECT MIN(m.started_at) FROM motion_clips m
+                    (SELECT MIN(m.started_at) FROM active_motion_clips m
                       WHERE m.camera_id = c.id
                         AND m.ended_at IS NOT NULL
                         AND (m.cloud_blob_url IS NULL OR m.cloud_announced_at IS NULL)
@@ -1660,8 +1665,9 @@ impl Store {
                FROM cameras c
                LEFT JOIN (SELECT camera_id, MIN(started_at) AS oldest_held,
                                  COUNT(*) AS held_count, SUM(size_bytes) AS held_bytes
-                            FROM motion_clips WHERE {HELD_WHERE} AND NOT {SELECTED_GATE}
+                            FROM active_motion_clips AS motion_clips WHERE {HELD_WHERE} AND NOT {SELECTED_GATE}
                            GROUP BY camera_id) h ON h.camera_id = c.id
+              WHERE c.deleted = 0
               ORDER BY c.id"
         ))
         .bind(floor.map(|f| f.to_rfc3339()))
@@ -2282,7 +2288,7 @@ const CLIP_SELECT_COLUMNS_BASE: &str = "SELECT id, camera_id, started_at, ended_
             priority, frame_width, frame_height,
             cold_attempts, cold_last_attempt_at, cold_next_attempt_at,
             cold_quarantined, cold_last_error
-       FROM motion_clips";
+       FROM active_motion_clips AS motion_clips";
 
 const CLIP_SELECT_COLUMNS_WHERE_ID: &str =
     "SELECT id, camera_id, started_at, ended_at, duration_ms,
@@ -2291,7 +2297,7 @@ const CLIP_SELECT_COLUMNS_WHERE_ID: &str =
             priority, frame_width, frame_height,
             cold_attempts, cold_last_attempt_at, cold_next_attempt_at,
             cold_quarantined, cold_last_error
-       FROM motion_clips WHERE id = ?";
+       FROM active_motion_clips AS motion_clips WHERE id = ?";
 
 fn clip_row_from_row(row: sqlx::sqlite::SqliteRow) -> Result<ClipRow, StoreError> {
     let started_at = parse_ts(row.get::<String, _>(2).as_str())?;

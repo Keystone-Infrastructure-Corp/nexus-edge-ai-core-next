@@ -779,7 +779,7 @@ impl Store {
     ) -> Result<Vec<(i64, QueuePartition)>, StoreError> {
         let g = source.gates();
         let rows = sqlx::query(&format!(
-            "SELECT id, {} FROM {} WHERE {} ORDER BY id",
+            "SELECT id, {} FROM {} WHERE camera_id NOT IN deleted_cameras AND {} ORDER BY id",
             g.partition_case(),
             g.table,
             g.queue
@@ -880,10 +880,9 @@ impl Store {
     }
 
     /// Count `camera_id`'s undelivered queue (at or after the enrollment
-    /// floor) as evicted before upload, in the caller's transaction: a
-    /// camera delete's FK cascade removes those clips without the evictors.
-    /// Each loss is recorded as the evictors record theirs, so a transfer
-    /// that completes after the cascade still takes it back.
+    /// floor) as evicted before upload in the caller's delete transaction.
+    /// Read the physical rows despite the tombstone. A late transfer can
+    /// take back its loss even after cleanup removes its clip.
     pub(crate) async fn record_camera_loss(
         &self,
         conn: &mut SqliteConnection,
@@ -894,7 +893,7 @@ impl Store {
         let now_at = now.to_rfc3339_opts(SecondsFormat::Millis, true);
         for source in [RecordingSource::Ordinary, RecordingSource::Alert] {
             let g = source.gates();
-            // SPEC-202 — a held clip the cascade removes is not a loss.
+            // SPEC-202 — a held clip removed by cleanup is not a loss.
             let selected = g.selected.map(|s| format!(" AND {s}")).unwrap_or_default();
             let (bytes, count): (i64, i64) = sqlx::query_as(&format!(
                 "SELECT COALESCE(SUM(CASE WHEN size_bytes > 0 THEN size_bytes END), 0), COUNT(*)
@@ -913,7 +912,7 @@ impl Store {
                 };
                 add_to_bucket(self, conn, camera_id, source, now, &lost).await?;
             }
-            // The cascade drops the rows a late completion would mark, so
+            // The tombstone hides the rows a late completion would mark, so
             // each loss is kept as the evictors keep theirs: the queue's,
             // and an alert's already recorded in `acct_evicted_at`.
             let (evictions, earlier) = match source {
@@ -1028,7 +1027,7 @@ async fn queue_totals(
                 SUM(size_bytes <= 0),
                 MIN(started_at)
            FROM {table}
-          WHERE ({open}) OR ({queue})
+          WHERE camera_id NOT IN deleted_cameras AND (({open}) OR ({queue}))
           GROUP BY part",
         open = g.open,
         case = g.partition_case(),
@@ -1070,7 +1069,7 @@ async fn queue_totals(
         let (count, known_bytes, unknown_size_count) = sqlx::query_as(&format!(
             "SELECT COUNT(*), COALESCE(SUM(CASE WHEN size_bytes > 0 THEN size_bytes END), 0),
                     COALESCE(SUM(size_bytes <= 0), 0)
-               FROM {} WHERE ({}) AND id IN ({})",
+               FROM {} WHERE camera_id NOT IN deleted_cameras AND ({}) AND id IN ({})",
             g.table,
             g.queue,
             ids.join(",")

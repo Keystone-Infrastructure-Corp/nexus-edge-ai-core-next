@@ -680,6 +680,8 @@ async fn recording_delivery_counts_camera_deletion_as_eviction_before_upload() {
     store.mark_alert_clip_evicted(a_evicted).await.unwrap();
 
     store.delete_camera(1).await.unwrap();
+    // Retrying the request must not duplicate losses or eviction receipts.
+    store.delete_camera(1).await.unwrap();
 
     let snap = store
         .recording_delivery_stats(|| Utc::now() + Duration::minutes(2), None)

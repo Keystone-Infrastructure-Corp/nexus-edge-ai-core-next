@@ -156,7 +156,7 @@ impl Store {
         &self,
     ) -> Result<Vec<(AlertClipId, String, String)>, StoreError> {
         let rows = sqlx::query(
-            "SELECT id, path, state FROM alert_clips WHERE state IN ('building', 'ready')",
+            "SELECT id, path, state FROM active_alert_clips WHERE state IN ('building', 'ready')",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -241,7 +241,7 @@ impl Store {
     /// `(id, path)` of every row still `building`. At engine start these
     /// belong to a previous process, whose build died with it.
     pub async fn building_alert_clips(&self) -> Result<Vec<(AlertClipId, String)>, StoreError> {
-        let rows = sqlx::query("SELECT id, path FROM alert_clips WHERE state = 'building'")
+        let rows = sqlx::query("SELECT id, path FROM active_alert_clips WHERE state = 'building'")
             .fetch_all(&self.pool)
             .await?;
         Ok(rows
@@ -454,7 +454,7 @@ impl Store {
     ) -> Result<Vec<(AlertClipRow, String, i64)>, StoreError> {
         let floor_str = floor.map(|f| f.to_rfc3339());
         let rows = sqlx::query(&format!(
-            "SELECT {ALERT_CLIP_COLUMNS}, cloud_blob_url, cloud_announce_attempts FROM alert_clips
+            "SELECT {ALERT_CLIP_COLUMNS}, cloud_blob_url, cloud_announce_attempts FROM active_alert_clips
               WHERE cloud_blob_url IS NOT NULL
                 AND cloud_announced_at IS NULL
                 AND cold_uploaded_at IS NOT NULL
@@ -541,7 +541,7 @@ impl Store {
     ) -> Result<Vec<AlertClipRow>, StoreError> {
         // Built from the same gates as the SPEC-090 alert queue partitions.
         let rows = sqlx::query(&format!(
-            "SELECT {ALERT_CLIP_COLUMNS} FROM alert_clips
+            "SELECT {ALERT_CLIP_COLUMNS} FROM active_alert_clips
               WHERE {}
               ORDER BY ready_at ASC
               LIMIT ?3",
@@ -561,7 +561,7 @@ impl Store {
         id: AlertClipId,
     ) -> Result<Option<AlertClipRow>, StoreError> {
         let row = sqlx::query(&format!(
-            "SELECT {ALERT_CLIP_COLUMNS} FROM alert_clips WHERE id = ?"
+            "SELECT {ALERT_CLIP_COLUMNS} FROM active_alert_clips WHERE id = ?"
         ))
         .bind(id)
         .fetch_optional(&self.pool)
@@ -580,8 +580,8 @@ impl Store {
         event_id: &str,
     ) -> Result<Option<AlertClipRow>, StoreError> {
         let row = sqlx::query(&format!(
-            "SELECT {} FROM alert_clips ac
-               JOIN events e ON e.alert_clip_id = ac.id
+            "SELECT {} FROM active_alert_clips ac
+               JOIN active_events e ON e.alert_clip_id = ac.id
               WHERE e.event_id = ?",
             ALERT_CLIP_COLUMNS
                 .split(", ")
@@ -603,11 +603,14 @@ impl Store {
         event_id: &str,
         alert_clip_id: AlertClipId,
     ) -> Result<(), StoreError> {
-        let res = sqlx::query("UPDATE events SET alert_clip_id = ? WHERE event_id = ?")
-            .bind(alert_clip_id)
-            .bind(event_id)
-            .execute(&self.pool)
-            .await?;
+        let res = sqlx::query(
+            "UPDATE events SET alert_clip_id = ?1 WHERE event_id = ?2
+              AND camera_id = (SELECT camera_id FROM active_alert_clips WHERE id = ?1)",
+        )
+        .bind(alert_clip_id)
+        .bind(event_id)
+        .execute(&self.pool)
+        .await?;
         if res.rows_affected() == 0 {
             return Err(StoreError::NotFound(format!("event_id={event_id}")));
         }
@@ -625,7 +628,7 @@ impl Store {
     ) -> Result<i64, StoreError> {
         let row = sqlx::query(
             "SELECT COUNT(*) FROM alert_sink_outbox o
-               JOIN events e ON e.event_id = o.event_id
+               JOIN active_events e ON e.event_id = o.event_id
               WHERE e.alert_clip_id = ? AND o.status IN ('pending', 'failed')",
         )
         .bind(alert_clip_id)
@@ -652,12 +655,12 @@ impl Store {
         cold_grace_cutoff: DateTime<Utc>,
     ) -> Result<Vec<AlertClipRow>, StoreError> {
         let rows = sqlx::query(&format!(
-            "SELECT {ALERT_CLIP_COLUMNS} FROM alert_clips ac
+            "SELECT {ALERT_CLIP_COLUMNS} FROM active_alert_clips ac
               WHERE ac.state = 'ready'
                 AND (ac.cold_uploaded_at IS NOT NULL OR ac.ready_at <= ?)
                 AND NOT EXISTS (
                     SELECT 1 FROM alert_sink_outbox o
-                      JOIN events e ON e.event_id = o.event_id
+                      JOIN active_events e ON e.event_id = o.event_id
                      WHERE e.alert_clip_id = ac.id
                        AND o.status IN ('pending', 'failed')
                 )

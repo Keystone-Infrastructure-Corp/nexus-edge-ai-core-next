@@ -251,10 +251,11 @@ async fn assign_tx(
 }
 
 async fn camera_exists_tx(tx: &mut SqliteTx<'_>, camera_id: CameraId) -> Result<(), StoreError> {
-    let found: Option<i64> = sqlx::query_scalar("SELECT 1 FROM cameras WHERE id = ?")
-        .bind(camera_id)
-        .fetch_optional(&mut **tx)
-        .await?;
+    let found: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM cameras WHERE deleted = 0 AND id = ?")
+            .bind(camera_id)
+            .fetch_optional(&mut **tx)
+            .await?;
     match found {
         Some(_) => Ok(()),
         None => Err(StoreError::NotFound(format!("camera {camera_id}"))),

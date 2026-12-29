@@ -248,6 +248,27 @@ async fn scrub(conn: &mut SqliteConnection) -> Result<(), StoreError> {
     .map(|row| row.get::<String, _>("name"))
     .collect();
 
+    // The snapshot can outlive the cleanup job. Omit pending history on
+    // the private copy too (its FK cascades are disabled).
+    if sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'view' AND name = 'deleted_cameras')",
+    )
+    .fetch_one(&mut *conn)
+    .await?
+    {
+        sqlx::Executor::execute(
+            &mut *conn,
+            "DELETE FROM motion_events WHERE camera_id IN deleted_cameras;
+             DELETE FROM events WHERE camera_id IN deleted_cameras;
+             DELETE FROM motion_clips WHERE camera_id IN deleted_cameras;
+             DELETE FROM camera_visual_prompts WHERE camera_id IN deleted_cameras;
+             DELETE FROM cameras WHERE deleted = 1;
+             DROP VIEW active_alert_clips;
+             DROP VIEW active_outbox;",
+        )
+        .await?;
+    }
+
     for table in &tables {
         if !KEEP_TABLES.contains(&table.as_str()) {
             sqlx::query(&format!("DROP TABLE IF EXISTS {}", quote_ident(table)))
