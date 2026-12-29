@@ -955,12 +955,34 @@ async fn pump_rpc_dispatch<H: TunnelHandle>(
     let mutation_worker = ReceiverStream::new(mutation_rx)
         .map(Ok)
         .try_for_each(dispatch);
-    tokio::pin!(read_worker, mutation_worker);
+
+    // Persist acks in arrival order. A busy SQLite writer must not stop
+    // the pump from polling RPCs or observing the next heartbeat.
+    let (acks, ack_rx) = mpsc::channel::<Envelope>(rx.max_capacity());
+    let ack_worker = ReceiverStream::new(ack_rx).for_each(|env| async move {
+        match &env.body {
+            EnvelopeBody::HeartbeatAck(ack) => record_talkdown_allowance(store, ack).await,
+            EnvelopeBody::ClipReplicatedAck(ack) => {
+                record_clip_replicated_ack(store, env.meta.in_reply_to.as_deref(), ack).await;
+            }
+            _ => {}
+        }
+    });
+    tokio::pin!(read_worker, mutation_worker, ack_worker);
+    let mut pending_ack = None;
     while let Some(env) = tokio::select! {
         biased;
         _ = &mut mutation_worker => return,
         _ = &mut read_worker => return,
-        env = rx.recv() => env,
+        _ = &mut ack_worker => return,
+        env = async {
+            // At capacity, backpressure only intake. The workers above
+            // keep running until there is space for this ack.
+            if let Some(ack) = pending_ack.take() {
+                acks.send(ack).await.ok()?;
+            }
+            rx.recv().await
+        } => env,
     } {
         match &env.body {
             EnvelopeBody::RpcCall(call) => {
@@ -1024,9 +1046,7 @@ async fn pump_rpc_dispatch<H: TunnelHandle>(
                     }
                 }
             }
-            EnvelopeBody::ClipReplicatedAck(ack) => {
-                record_clip_replicated_ack(store, env.meta.in_reply_to.as_deref(), ack).await;
-            }
+            EnvelopeBody::ClipReplicatedAck(_) => pending_ack = Some(env),
             EnvelopeBody::CameraRosterAck(ack) => {
                 // The roster publisher re-sends until the cloud acks
                 // (BUG-315). `permanent_failure` means "stop retrying this
@@ -1152,12 +1172,14 @@ async fn pump_rpc_dispatch<H: TunnelHandle>(
                     // stays healthy across a half-open connection.
                     liveness.mark_ack();
                     outbox.update_caps(ack.cloud_capabilities.as_deref());
-                    record_talkdown_allowance(store, ack).await;
                     debug!(
                         core_id = %core_id,
                         cap_count = ack.cloud_capabilities.as_ref().map_or(0, Vec::len),
                         "cloud heartbeat_ack capabilities refreshed",
                     );
+                    if ack.talkdown_auto_allowed.is_some() {
+                        pending_ack = Some(env);
+                    }
                     continue;
                 }
                 // Phase 9 (M_OTA) — OTA update envelopes. Dispatch is
@@ -1318,6 +1340,9 @@ async fn pump_rpc_dispatch<H: TunnelHandle>(
             }
         }
     }
+    // Drain accepted acks on EOF. Supervisor cancellation drops all workers.
+    drop(acks);
+    ack_worker.await;
     debug!(core_id = %core_id, "inbound channel closed; dispatch pump exiting");
 }
 
@@ -5641,6 +5666,91 @@ mod heartbeat_ack_tests {
             _ = pump_test_inbound(&store, &dispatcher, &tunnel, rx, &liveness) => panic!("pump ended"),
             result = tokio::time::timeout(Duration::from_secs(5), exercise) => result.unwrap(),
         }
+    }
+
+    #[tokio::test]
+    async fn a_locked_heartbeat_write_preserves_ack_order_without_stalling_reads() {
+        use nexus_cloud_protocol::v1::{ClipReplicatedAckPayload, HeartbeatAckPayload};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let (store, _dir) = test_store().await;
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let dispatcher = service_test_dispatcher(&service_test_key(), &store, server.uri());
+        let liveness = TunnelLiveness::new();
+        liveness.mark_authenticated();
+        let (tx, rx) = mpsc::channel(5);
+        let (sent, mut replies) = mpsc::channel(1);
+        let tunnel = Arc::new(ReplyTunnel(sent));
+
+        // Observe every decision, including a revoke followed by a re-grant.
+        sqlx::raw_sql(
+            "INSERT INTO cameras (id, name, url, config_json) VALUES (1, 'c', 'rtsp://x', '{}');
+            INSERT INTO motion_clips (camera_id, started_at, hot_handle, hot_path, cloud_announce_id)
+            VALUES (1, '2026-01-01T00:00:00+00:00', 'local', 'c.mp4', 'announce');
+            CREATE TABLE decisions (allowed INTEGER);
+            CREATE TRIGGER record_decision AFTER UPDATE OF cloud_allowed ON talkdown_core
+            BEGIN INSERT INTO decisions VALUES (NEW.cloud_allowed); END;",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let mut lock = store.pool().acquire().await.unwrap();
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        for allowed in [false, true, false] {
+            tx.send(test_envelope(EnvelopeBody::HeartbeatAck(
+                HeartbeatAckPayload {
+                    cert_rotate: None,
+                    cloud_capabilities: None,
+                    server_ts: Utc::now().to_rfc3339(),
+                    talkdown_auto_allowed: Some(allowed),
+                },
+            )))
+            .await
+            .unwrap();
+        }
+        let mut clip = test_envelope(EnvelopeBody::ClipReplicatedAck(ClipReplicatedAckPayload {
+            status: "stored".into(),
+            reason: None,
+        }));
+        clip.meta.in_reply_to = Some("announce".into());
+        tx.send(clip).await.unwrap();
+        let read = rpc_call("GET", "/admin/cameras", None);
+        tx.send(read.clone()).await.unwrap();
+
+        let exercise = async {
+            let reply = tokio::time::timeout(Duration::from_secs(1), replies.recv()).await;
+            sqlx::query("ROLLBACK").execute(&mut *lock).await.unwrap();
+            let reply = reply
+                .expect("GET stalled behind heartbeat persistence")
+                .unwrap();
+            assert!(liveness.heartbeat_since_boot());
+            assert_eq!(reply.meta.in_reply_to, Some(read.meta.id));
+            assert!(matches!(reply.body, EnvelopeBody::RpcResponse(p) if p.status == 200));
+            drop(tx);
+        };
+        let pump = pump_test_inbound(&store, &dispatcher, &tunnel, rx, &liveness);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(pump, exercise);
+        })
+        .await
+        .expect("pump did not drain accepted acknowledgments");
+        let decisions: Vec<bool> =
+            sqlx::query_scalar("SELECT allowed FROM decisions ORDER BY rowid")
+                .fetch_all(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(decisions, [false, true, false]);
+        let announced: bool = sqlx::query_scalar(
+            "SELECT cloud_announced_at IS NOT NULL FROM motion_clips WHERE cloud_announce_id = 'announce'",
+        ).fetch_one(store.pool()).await.unwrap();
+        assert!(announced);
     }
 
     #[tokio::test]
