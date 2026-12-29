@@ -11,8 +11,10 @@ CREATE VIEW active_alert_clips AS SELECT * FROM alert_clips
     WHERE camera_id NOT IN deleted_cameras;
 CREATE VIEW active_events AS SELECT * FROM events
     WHERE camera_id NOT IN deleted_cameras;
+-- Orphans still need to reach the dispatcher for dead lettering.
 CREATE VIEW active_outbox AS SELECT * FROM alert_sink_outbox o
-    WHERE EXISTS (SELECT 1 FROM active_events e WHERE e.event_id = o.event_id);
+    WHERE NOT EXISTS (SELECT 1 FROM events e WHERE e.event_id = o.event_id
+                      AND e.camera_id IN deleted_cameras);
 CREATE VIEW active_camera_visual_prompts AS SELECT * FROM camera_visual_prompts
     WHERE camera_id NOT IN deleted_cameras;
 

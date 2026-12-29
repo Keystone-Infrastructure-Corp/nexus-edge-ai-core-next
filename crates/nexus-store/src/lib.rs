@@ -1342,7 +1342,8 @@ impl Store {
                     last_error, suppression_reason, created_at, delivered_at
                FROM alert_sink_outbox INDEXED BY idx_alert_sink_outbox_drain
               WHERE status = 'pending'
-                AND EXISTS (SELECT 1 FROM active_events e WHERE e.event_id = alert_sink_outbox.event_id)
+                AND NOT EXISTS (SELECT 1 FROM events e WHERE e.event_id = alert_sink_outbox.event_id
+                                AND e.camera_id IN deleted_cameras)
                 AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
               ORDER BY id ASC
               LIMIT ?",
