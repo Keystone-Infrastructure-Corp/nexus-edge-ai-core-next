@@ -427,6 +427,15 @@ impl RemoteShellManager {
         self.write_principals().await;
     }
 
+    /// A queued policy update may revoke access before this open.
+    pub(crate) fn refuse_pending_policy(self: &Arc<Self>, session_id: &str) {
+        self.refuse(
+            session_id,
+            reason::DISABLED_ON_CORE,
+            "remote access policy is changing; retry after the update".into(),
+        );
+    }
+
     /// Handle an inbound `shell_session_open`.
     ///
     /// Returns immediately; the session itself runs on a detached task

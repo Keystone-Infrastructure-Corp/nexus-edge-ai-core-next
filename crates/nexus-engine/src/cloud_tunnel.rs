@@ -928,6 +928,7 @@ async fn pump_rpc_dispatch<H: TunnelHandle>(
     // BUG-427: let safe reads and heartbeat acks pass a slow DELETE. One
     // worker preserves mutation order, including retries with the same ID.
     use futures::TryStreamExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio_stream::wrappers::ReceiverStream;
     let (reads, read_rx) = mpsc::channel(8);
     let (mutations, mutation_rx) = mpsc::channel(8);
@@ -936,7 +937,10 @@ async fn pump_rpc_dispatch<H: TunnelHandle>(
             warn!(%core_id, error = %e, "rpc dispatch send failed; tunnel writer down");
         })
     };
-    let dispatch = move |env: Envelope| async move {
+    // Count accepted policy PUTs through completion, including those queued
+    // behind another mutation. Only this pump polls the two workers.
+    let pending_policy = &AtomicUsize::new(0);
+    let dispatch = move |(env, policy): (Envelope, bool)| async move {
         let payload = match dispatcher {
             Some(disp) => engine_rpc_response(disp, &env).await,
             None => nexus_cloud_protocol::v1::RpcResponsePayload {
@@ -947,6 +951,9 @@ async fn pump_rpc_dispatch<H: TunnelHandle>(
                 status: 503,
             },
         };
+        if policy {
+            pending_policy.fetch_sub(1, Ordering::Relaxed);
+        }
         send(build_rpc_response_envelope(&env, payload)).await
     };
     let read_worker = ReceiverStream::new(read_rx)
@@ -992,17 +999,21 @@ async fn pump_rpc_dispatch<H: TunnelHandle>(
                     "GET" | "HEAD" | "OPTIONS" => &reads,
                     _ => &mutations,
                 };
-                if let Err(full) = queue.try_send(env) {
+                let policy = call.method.eq_ignore_ascii_case("PUT")
+                    && crate::engine_rpc::is_remote_access_path(&call.path);
+                if let Err(full) = queue.try_send((env, policy)) {
                     let busy = nexus_cloud_protocol::v1::RpcResponsePayload {
                         status: 503,
                         body: serde_json::json!({"error":"rpc_busy", "message":"RPC queue full"}),
                     };
-                    if send(build_rpc_response_envelope(&full.into_inner(), busy))
+                    if send(build_rpc_response_envelope(&full.into_inner().0, busy))
                         .await
                         .is_err()
                     {
                         return;
                     }
+                } else if policy {
+                    pending_policy.fetch_add(1, Ordering::Relaxed);
                 }
             }
             EnvelopeBody::EntitlementUpdate(payload) => {
@@ -1145,7 +1156,11 @@ async fn pump_rpc_dispatch<H: TunnelHandle>(
             // is: a session outlives by orders of magnitude the 30-second
             // token that authorised opening it.
             EnvelopeBody::ShellSessionOpen(payload) => {
-                remote_shell.on_open(payload.clone());
+                if pending_policy.load(Ordering::Relaxed) != 0 {
+                    remote_shell.refuse_pending_policy(&payload.session_id);
+                } else {
+                    remote_shell.on_open(payload.clone());
+                }
             }
             EnvelopeBody::ShellSessionClose(payload) => {
                 remote_shell.on_close(payload);
@@ -5529,10 +5544,7 @@ mod heartbeat_ack_tests {
         let outbox = Arc::new(TunnelOutbox::new());
         outbox.set_handle(Some(tunnel.clone()));
         let remote_shell = Arc::new(crate::remote_shell::RemoteShellManager::new(
-            Arc::new(crate::remote_shell::RemoteAccess::new(
-                nexus_config::RemoteAccessConfig::default(),
-                false,
-            )),
+            dispatcher.handler().remote_access.clone(),
             nexus_cloud_client::tunnel::TunnelClient::new(
                 "wss://cloud.invalid/v1/tunnel",
                 Vec::new(),
@@ -5584,6 +5596,82 @@ mod heartbeat_ack_tests {
                 request_id: None,
             },
         ))
+    }
+
+    #[tokio::test]
+    async fn shell_open_cannot_overtake_a_disable_queued_behind_delete() {
+        use base64::Engine;
+        use nexus_cloud_protocol::v1::ShellSessionOpenPayload;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::method("DELETE"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let (store, _dir) = test_store().await;
+        let key = service_test_key();
+        let dispatcher = service_test_dispatcher(&key, &store, server.uri());
+        let access = &dispatcher.handler().remote_access;
+        {
+            let _toggle = access.lock_toggle().await;
+            access.set_enabled(true).await;
+        }
+        let (tx, rx) = mpsc::channel(4);
+        let (sent, mut replies) = mpsc::channel(4);
+        let tunnel = Arc::new(ReplyTunnel(sent));
+        let liveness = TunnelLiveness::new();
+        let signed = |method, path| {
+            rpc_call(
+                method,
+                path,
+                Some(signed_rpc_token(&key, "human", "owner", method, path, None)),
+            )
+        };
+        let mut disable = signed("PUT", "/admin/remote_access/");
+        if let EnvelopeBody::RpcCall(call) = &mut disable.body {
+            call.body =
+                Some(base64::engine::general_purpose::STANDARD.encode(br#"{"enabled":false}"#));
+        }
+        let open = |id: &str| {
+            test_envelope(EnvelopeBody::ShellSessionOpen(ShellSessionOpenPayload {
+                actor_token: String::new(),
+                expires_at: "2099-01-01T00:00:00Z".into(),
+                max_bytes: None,
+                session_id: id.into(),
+                side_channel_url: "wss://cloud.invalid/shell".into(),
+            }))
+        };
+        // Block DELETE's audit write so the disable cannot yet run. The
+        // manager has no verifier: reaching token validation proves an open
+        // was checked against the old, enabled policy, without dialing sshd.
+        let lock = store.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let exercise = async {
+            tx.send(signed("DELETE", "/admin/cameras/1")).await.unwrap();
+            tx.send(open("before")).await.unwrap();
+            let before = replies.recv().await.unwrap();
+            assert!(
+                matches!(before.body, EnvelopeBody::ShellSessionClosed(p) if p.session_id == "before" && p.reason == "actor_token_invalid")
+            );
+            tx.send(disable.clone()).await.unwrap();
+            tx.send(open("after")).await.unwrap();
+            let after = replies.recv().await.unwrap();
+            assert!(access.is_enabled());
+            assert!(
+                matches!(after.body, EnvelopeBody::ShellSessionClosed(p) if p.session_id == "after" && p.reason == "disabled_on_core"),
+                "shell admission used the old policy while the disable was pending"
+            );
+            lock.rollback().await.unwrap();
+            replies.recv().await.unwrap();
+            let response = replies.recv().await.unwrap();
+            assert_eq!(response.meta.in_reply_to, Some(disable.meta.id));
+            assert!(matches!(response.body, EnvelopeBody::RpcResponse(p) if p.status == 200));
+            assert!(!access.is_enabled());
+        };
+        tokio::select! {
+            _ = pump_test_inbound(&store, &dispatcher, &tunnel, rx, &liveness) => panic!("pump ended"),
+            result = tokio::time::timeout(Duration::from_secs(4), exercise) => result.unwrap(),
+        }
     }
 
     #[tokio::test]
