@@ -897,20 +897,8 @@ async fn record_clip_replicated_ack(
     }
 }
 
-/// Drain inbound envelopes off the tunnel reader's channel. For
-/// every `rpc_call`, build the response envelope (with the
-/// `EngineRpcHandler`-derived status code) and send it back through
-/// the same `TunnelHandle`. Non-RpcCall envelopes (entitlement_update,
-/// future cloud→edge variants) are debug-logged and skipped — those
-/// have their own consumers wired elsewhere or are not yet handled.
-///
-/// Returns when:
-///   * the inbound channel is closed (tunnel reader exited),
-///   * we have no dispatcher (heartbeat-only mode — we still drain
-///     the channel so `try_send` doesn't backpressure-drop the next
-///     non-RpcCall envelope that does have a consumer).
-///   * the outbound `handle.send` errors (tunnel writer died) —
-///     supervisor reconnects.
+/// Drain inbound frames until the reader or writer disconnects. Keep the
+/// RPC workers inside this pump so reconnect and shutdown cancel pending work.
 #[allow(clippy::too_many_arguments)]
 async fn pump_rpc_dispatch<H: TunnelHandle>(
     handle: &H,
@@ -936,41 +924,96 @@ async fn pump_rpc_dispatch<H: TunnelHandle>(
         std::future::pending::<()>().await;
         return;
     };
-    while let Some(env) = rx.recv().await {
+
+    // BUG-427: let safe reads and heartbeat acks pass a slow DELETE. One
+    // worker preserves mutation order, including retries with the same ID.
+    use futures::TryStreamExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio_stream::wrappers::ReceiverStream;
+    let (reads, read_rx) = mpsc::channel(8);
+    let (mutations, mutation_rx) = mpsc::channel(8);
+    let send = |resp| async move {
+        handle.send(resp).await.inspect_err(|e| {
+            warn!(%core_id, error = %e, "rpc dispatch send failed; tunnel writer down");
+        })
+    };
+    // Count accepted policy PUTs through completion, including those queued
+    // behind another mutation. Only this pump polls the two workers.
+    let pending_policy = &AtomicUsize::new(0);
+    let dispatch = move |(env, policy): (Envelope, bool)| async move {
+        let payload = match dispatcher {
+            Some(disp) => engine_rpc_response(disp, &env).await,
+            None => nexus_cloud_protocol::v1::RpcResponsePayload {
+                body: serde_json::json!({
+                    "error": "rpc_disabled",
+                    "message": "inbound RPC dispatch disabled on this engine (missing enrollment signing key)",
+                }),
+                status: 503,
+            },
+        };
+        if policy {
+            pending_policy.fetch_sub(1, Ordering::Relaxed);
+        }
+        send(build_rpc_response_envelope(&env, payload)).await
+    };
+    let read_worker = ReceiverStream::new(read_rx)
+        .map(Ok)
+        .try_for_each_concurrent(4, dispatch);
+    let mutation_worker = ReceiverStream::new(mutation_rx)
+        .map(Ok)
+        .try_for_each(dispatch);
+
+    // Persist acks in arrival order. A busy SQLite writer must not stop
+    // the pump from polling RPCs or observing the next heartbeat.
+    let (acks, ack_rx) = mpsc::channel::<Envelope>(rx.max_capacity());
+    let ack_worker = ReceiverStream::new(ack_rx).for_each(|env| async move {
         match &env.body {
-            EnvelopeBody::RpcCall(_) => {
-                let Some(disp) = dispatcher else {
-                    // No dispatcher (heartbeat-only mode) — reply with
-                    // a synthetic 503 so the cloud's send_mutating_rpc
-                    // surfaces the misconfiguration cleanly instead of
-                    // timing out.
-                    let payload = nexus_cloud_protocol::v1::RpcResponsePayload {
-                        body: serde_json::json!({
-                            "error": "rpc_disabled",
-                            "message": "inbound RPC dispatch disabled on this engine (missing enrollment signing key)",
-                        }),
+            EnvelopeBody::HeartbeatAck(ack) => record_talkdown_allowance(store, ack).await,
+            EnvelopeBody::ClipReplicatedAck(ack) => {
+                record_clip_replicated_ack(store, env.meta.in_reply_to.as_deref(), ack).await;
+            }
+            _ => {}
+        }
+    });
+    tokio::pin!(read_worker, mutation_worker, ack_worker);
+    let mut pending_ack = None;
+    while let Some(env) = tokio::select! {
+        biased;
+        _ = &mut mutation_worker => return,
+        _ = &mut read_worker => return,
+        _ = &mut ack_worker => return,
+        env = async {
+            // At capacity, backpressure only intake. The workers above
+            // keep running until there is space for this ack.
+            if let Some(ack) = pending_ack.take() {
+                acks.send(ack).await.ok()?;
+            }
+            rx.recv().await
+        } => env,
+    } {
+        match &env.body {
+            EnvelopeBody::RpcCall(call) => {
+                // Match the dispatcher's safe-method set. Never wait for a
+                // queue slot here: the next frame may be a heartbeat ack.
+                let queue = match call.method.to_ascii_uppercase().as_str() {
+                    "GET" | "HEAD" | "OPTIONS" => &reads,
+                    _ => &mutations,
+                };
+                let policy = call.method.eq_ignore_ascii_case("PUT")
+                    && crate::engine_rpc::is_remote_access_path(&call.path);
+                if let Err(full) = queue.try_send((env, policy)) {
+                    let busy = nexus_cloud_protocol::v1::RpcResponsePayload {
                         status: 503,
+                        body: serde_json::json!({"error":"rpc_busy", "message":"RPC queue full"}),
                     };
-                    let resp = build_rpc_response_envelope(&env, payload);
-                    if let Err(e) = handle.send(resp).await {
-                        warn!(
-                            core_id = %core_id,
-                            error = %e,
-                            "rpc dispatch (no-op) send failed; tunnel writer down",
-                        );
+                    if send(build_rpc_response_envelope(&full.into_inner().0, busy))
+                        .await
+                        .is_err()
+                    {
                         return;
                     }
-                    continue;
-                };
-                let payload = engine_rpc_response(disp, &env).await;
-                let resp = build_rpc_response_envelope(&env, payload);
-                if let Err(e) = handle.send(resp).await {
-                    warn!(
-                        core_id = %core_id,
-                        error = %e,
-                        "rpc dispatch send failed; tunnel writer down",
-                    );
-                    return;
+                } else if policy {
+                    pending_policy.fetch_add(1, Ordering::Relaxed);
                 }
             }
             EnvelopeBody::EntitlementUpdate(payload) => {
@@ -1014,9 +1057,7 @@ async fn pump_rpc_dispatch<H: TunnelHandle>(
                     }
                 }
             }
-            EnvelopeBody::ClipReplicatedAck(ack) => {
-                record_clip_replicated_ack(store, env.meta.in_reply_to.as_deref(), ack).await;
-            }
+            EnvelopeBody::ClipReplicatedAck(_) => pending_ack = Some(env),
             EnvelopeBody::CameraRosterAck(ack) => {
                 // The roster publisher re-sends until the cloud acks
                 // (BUG-315). `permanent_failure` means "stop retrying this
@@ -1115,7 +1156,11 @@ async fn pump_rpc_dispatch<H: TunnelHandle>(
             // is: a session outlives by orders of magnitude the 30-second
             // token that authorised opening it.
             EnvelopeBody::ShellSessionOpen(payload) => {
-                remote_shell.on_open(payload.clone());
+                if pending_policy.load(Ordering::Relaxed) != 0 {
+                    remote_shell.refuse_pending_policy(&payload.session_id);
+                } else {
+                    remote_shell.on_open(payload.clone());
+                }
             }
             EnvelopeBody::ShellSessionClose(payload) => {
                 remote_shell.on_close(payload);
@@ -1142,12 +1187,14 @@ async fn pump_rpc_dispatch<H: TunnelHandle>(
                     // stays healthy across a half-open connection.
                     liveness.mark_ack();
                     outbox.update_caps(ack.cloud_capabilities.as_deref());
-                    record_talkdown_allowance(store, ack).await;
                     debug!(
                         core_id = %core_id,
                         cap_count = ack.cloud_capabilities.as_ref().map_or(0, Vec::len),
                         "cloud heartbeat_ack capabilities refreshed",
                     );
+                    if ack.talkdown_auto_allowed.is_some() {
+                        pending_ack = Some(env);
+                    }
                     continue;
                 }
                 // Phase 9 (M_OTA) — OTA update envelopes. Dispatch is
@@ -1308,6 +1355,9 @@ async fn pump_rpc_dispatch<H: TunnelHandle>(
             }
         }
     }
+    // Drain accepted acks on EOF. Supervisor cancellation drops all workers.
+    drop(acks);
+    ack_worker.await;
     debug!(core_id = %core_id, "inbound channel closed; dispatch pump exiting");
 }
 
@@ -5384,11 +5434,22 @@ mod heartbeat_ack_tests {
         path: &str,
         permission: Option<&str>,
     ) -> String {
+        signed_rpc_token(key, subject, role, "POST", path, permission)
+    }
+
+    fn signed_rpc_token(
+        key: &ed25519_dalek::SigningKey,
+        subject: &str,
+        role: &str,
+        method: &str,
+        path: &str,
+        permission: Option<&str>,
+    ) -> String {
         use base64::Engine;
         use ed25519_dalek::Signer;
         let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
         let now = Utc::now().timestamp();
-        let mut claims = serde_json::json!({"aud":"nexus-edge-rpc","core_id":"core-1","org_id":"org-1","sub":subject,"role":role,"http_method":"POST","path":path,"jti":uuid::Uuid::now_v7().to_string(),"iat":now,"exp":now+60,"iss":"test"});
+        let mut claims = serde_json::json!({"aud":"nexus-edge-rpc","core_id":"core-1","org_id":"org-1","sub":subject,"role":role,"http_method":method,"path":path,"jti":uuid::Uuid::now_v7().to_string(),"iat":now,"exp":now+60,"iss":"test"});
         if let Some(permission) = permission {
             claims["perm"] = serde_json::json!(permission);
         }
@@ -5446,16 +5507,8 @@ mod heartbeat_ack_tests {
         .unwrap()
     }
 
-    async fn pump_test_envelope(
-        store: &Arc<Store>,
-        dispatcher: &RpcDispatcher<EngineRpcHandler>,
-        body: EnvelopeBody,
-    ) -> usize {
-        let tunnel = Arc::new(HalfOpenTunnel::default());
-        let outbox = Arc::new(TunnelOutbox::new());
-        outbox.set_handle(Some(tunnel.clone()));
-        let (tx, rx) = mpsc::channel(1);
-        tx.send(Envelope {
+    fn test_envelope(body: EnvelopeBody) -> Envelope {
+        Envelope {
             meta: EnvelopeMeta {
                 id: uuid::Uuid::now_v7().to_string(),
                 in_reply_to: None,
@@ -5465,15 +5518,33 @@ mod heartbeat_ack_tests {
                 v: 1,
             },
             body,
-        })
-        .await
-        .unwrap();
+        }
+    }
+
+    async fn pump_test_envelope(
+        store: &Arc<Store>,
+        dispatcher: &RpcDispatcher<EngineRpcHandler>,
+        body: EnvelopeBody,
+    ) -> usize {
+        let tunnel = Arc::new(HalfOpenTunnel::default());
+        let (tx, rx) = mpsc::channel(1);
+        tx.send(test_envelope(body)).await.unwrap();
         drop(tx);
+        pump_test_inbound(store, dispatcher, &tunnel, rx, &TunnelLiveness::new()).await;
+        tunnel.sent.load(Ordering::SeqCst)
+    }
+
+    async fn pump_test_inbound<H: TunnelHandle + 'static>(
+        store: &Arc<Store>,
+        dispatcher: &RpcDispatcher<EngineRpcHandler>,
+        tunnel: &Arc<H>,
+        rx: mpsc::Receiver<Envelope>,
+        liveness: &TunnelLiveness,
+    ) {
+        let outbox = Arc::new(TunnelOutbox::new());
+        outbox.set_handle(Some(tunnel.clone()));
         let remote_shell = Arc::new(crate::remote_shell::RemoteShellManager::new(
-            Arc::new(crate::remote_shell::RemoteAccess::new(
-                nexus_config::RemoteAccessConfig::default(),
-                false,
-            )),
+            dispatcher.handler().remote_access.clone(),
             nexus_cloud_client::tunnel::TunnelClient::new(
                 "wss://cloud.invalid/v1/tunnel",
                 Vec::new(),
@@ -5495,12 +5566,316 @@ mod heartbeat_ack_tests {
             &live_view_manager(),
             &crate::webrtc_bridge::WebRtcBridge::disabled(),
             &remote_shell,
-            &TunnelLiveness::new(),
+            liveness,
             &no_plate_key(),
             &no_plate_uplink(),
         )
         .await;
-        tunnel.sent.load(Ordering::SeqCst)
+    }
+
+    struct ReplyTunnel(mpsc::Sender<Envelope>);
+
+    #[async_trait]
+    impl TunnelHandle for ReplyTunnel {
+        async fn send(&self, envelope: Envelope) -> Result<(), TunnelError> {
+            self.0
+                .send(envelope)
+                .await
+                .map_err(|_| TunnelError::Disconnected)
+        }
+    }
+
+    fn rpc_call(method: &str, path: &str, actor_token: Option<String>) -> Envelope {
+        test_envelope(EnvelopeBody::RpcCall(
+            nexus_cloud_protocol::v1::RpcCallPayload {
+                method: method.into(),
+                path: path.into(),
+                actor_token,
+                body: None,
+                headers: None,
+                request_id: None,
+            },
+        ))
+    }
+
+    #[tokio::test]
+    async fn shell_open_cannot_overtake_a_disable_queued_behind_delete() {
+        use base64::Engine;
+        use nexus_cloud_protocol::v1::ShellSessionOpenPayload;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::method("DELETE"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let (store, _dir) = test_store().await;
+        let key = service_test_key();
+        let dispatcher = service_test_dispatcher(&key, &store, server.uri());
+        let access = &dispatcher.handler().remote_access;
+        {
+            let _toggle = access.lock_toggle().await;
+            access.set_enabled(true).await;
+        }
+        let (tx, rx) = mpsc::channel(4);
+        let (sent, mut replies) = mpsc::channel(4);
+        let tunnel = Arc::new(ReplyTunnel(sent));
+        let liveness = TunnelLiveness::new();
+        let signed = |method, path| {
+            rpc_call(
+                method,
+                path,
+                Some(signed_rpc_token(&key, "human", "owner", method, path, None)),
+            )
+        };
+        let mut disable = signed("PUT", "/admin/remote_access/");
+        if let EnvelopeBody::RpcCall(call) = &mut disable.body {
+            call.body =
+                Some(base64::engine::general_purpose::STANDARD.encode(br#"{"enabled":false}"#));
+        }
+        let open = |id: &str| {
+            test_envelope(EnvelopeBody::ShellSessionOpen(ShellSessionOpenPayload {
+                actor_token: String::new(),
+                expires_at: "2099-01-01T00:00:00Z".into(),
+                max_bytes: None,
+                session_id: id.into(),
+                side_channel_url: "wss://cloud.invalid/shell".into(),
+            }))
+        };
+        // Block DELETE's audit write so the disable cannot yet run. The
+        // manager has no verifier: reaching token validation proves an open
+        // was checked against the old, enabled policy, without dialing sshd.
+        let lock = store.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let exercise = async {
+            tx.send(signed("DELETE", "/admin/cameras/1")).await.unwrap();
+            tx.send(open("before")).await.unwrap();
+            let before = replies.recv().await.unwrap();
+            assert!(
+                matches!(before.body, EnvelopeBody::ShellSessionClosed(p) if p.session_id == "before" && p.reason == "actor_token_invalid")
+            );
+            tx.send(disable.clone()).await.unwrap();
+            tx.send(open("after")).await.unwrap();
+            let after = replies.recv().await.unwrap();
+            assert!(access.is_enabled());
+            assert!(
+                matches!(after.body, EnvelopeBody::ShellSessionClosed(p) if p.session_id == "after" && p.reason == "disabled_on_core"),
+                "shell admission used the old policy while the disable was pending"
+            );
+            lock.rollback().await.unwrap();
+            replies.recv().await.unwrap();
+            let response = replies.recv().await.unwrap();
+            assert_eq!(response.meta.in_reply_to, Some(disable.meta.id));
+            assert!(matches!(response.body, EnvelopeBody::RpcResponse(p) if p.status == 200));
+            assert!(!access.is_enabled());
+        };
+        tokio::select! {
+            _ = pump_test_inbound(&store, &dispatcher, &tunnel, rx, &liveness) => panic!("pump ended"),
+            result = tokio::time::timeout(Duration::from_secs(4), exercise) => result.unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_delete_allows_reads_and_heartbeat_acks_but_serializes_mutations() {
+        use nexus_cloud_protocol::v1::HeartbeatAckPayload;
+        let (store, _dir) = test_store().await;
+        let key = service_test_key();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dispatcher = service_test_dispatcher(
+            &key,
+            &store,
+            format!("http://{}", listener.local_addr().unwrap()),
+        );
+        let (started, mut requests) = mpsc::channel(3);
+        let release = Arc::new(Notify::new());
+        let gate = release.clone();
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            let gate = gate.clone();
+            let started = started.clone();
+            async move {
+                started.send(uri.path().to_string()).await.unwrap();
+                if uri.path().ends_with("/1") {
+                    gate.notified().await;
+                }
+                axum::Json(serde_json::json!({"path":uri.path()}))
+            }
+        });
+        let delete = |path| {
+            rpc_call(
+                "DELETE",
+                path,
+                Some(signed_rpc_token(
+                    &key, "human", "owner", "DELETE", path, None,
+                )),
+            )
+        };
+        let first = delete("/admin/cameras/1");
+        let second = delete("/admin/cameras/2");
+        let read = rpc_call("GET", "/admin/cameras", None);
+        let (tx, rx) = mpsc::channel(4);
+        let (sent, mut replies) = mpsc::channel(3);
+        let tunnel = Arc::new(ReplyTunnel(sent));
+        let liveness = TunnelLiveness::new();
+        liveness.mark_authenticated();
+        let exercise = async {
+            tx.send(first.clone()).await.unwrap();
+            assert_eq!(requests.recv().await.unwrap(), "/api/v1/admin/cameras/1");
+            tx.send(second.clone()).await.unwrap();
+            tx.send(test_envelope(EnvelopeBody::HeartbeatAck(
+                HeartbeatAckPayload {
+                    cert_rotate: None,
+                    cloud_capabilities: None,
+                    server_ts: Utc::now().to_rfc3339(),
+                    talkdown_auto_allowed: None,
+                },
+            )))
+            .await
+            .unwrap();
+            tx.send(read.clone()).await.unwrap();
+            let reply = tokio::time::timeout(Duration::from_secs(2), replies.recv())
+                .await
+                .expect("GET stalled behind DELETE")
+                .unwrap();
+            assert!(liveness.heartbeat_since_boot());
+            assert_eq!(requests.recv().await.unwrap(), "/api/v1/admin/cameras");
+            assert_eq!(reply.meta.in_reply_to, Some(read.meta.id));
+            assert!(
+                matches!(reply.body, EnvelopeBody::RpcResponse(p) if p.status == 200 && p.body["path"] == "/api/v1/admin/cameras")
+            );
+            release.notify_one();
+            assert_eq!(requests.recv().await.unwrap(), "/api/v1/admin/cameras/2");
+            for call in [first, second] {
+                let reply = replies.recv().await.unwrap();
+                assert_eq!(reply.meta.in_reply_to, Some(call.meta.id));
+                assert!(matches!(reply.body, EnvelopeBody::RpcResponse(p) if p.status == 200));
+            }
+        };
+        tokio::select! {
+            _ = axum::serve(listener, app) => panic!("test server ended"),
+            _ = pump_test_inbound(&store, &dispatcher, &tunnel, rx, &liveness) => panic!("pump ended"),
+            result = tokio::time::timeout(Duration::from_secs(5), exercise) => result.unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_locked_heartbeat_write_preserves_ack_order_without_stalling_reads() {
+        use nexus_cloud_protocol::v1::{ClipReplicatedAckPayload, HeartbeatAckPayload};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let (store, _dir) = test_store().await;
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let dispatcher = service_test_dispatcher(&service_test_key(), &store, server.uri());
+        let liveness = TunnelLiveness::new();
+        liveness.mark_authenticated();
+        let (tx, rx) = mpsc::channel(5);
+        let (sent, mut replies) = mpsc::channel(1);
+        let tunnel = Arc::new(ReplyTunnel(sent));
+
+        // Observe every decision, including a revoke followed by a re-grant.
+        sqlx::raw_sql(
+            "INSERT INTO cameras (id, name, url, config_json) VALUES (1, 'c', 'rtsp://x', '{}');
+            INSERT INTO motion_clips (camera_id, started_at, hot_handle, hot_path, cloud_announce_id)
+            VALUES (1, '2026-01-01T00:00:00+00:00', 'local', 'c.mp4', 'announce');
+            CREATE TABLE decisions (allowed INTEGER);
+            CREATE TRIGGER record_decision AFTER UPDATE OF cloud_allowed ON talkdown_core
+            BEGIN INSERT INTO decisions VALUES (NEW.cloud_allowed); END;",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let mut lock = store.pool().acquire().await.unwrap();
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        for allowed in [false, true, false] {
+            tx.send(test_envelope(EnvelopeBody::HeartbeatAck(
+                HeartbeatAckPayload {
+                    cert_rotate: None,
+                    cloud_capabilities: None,
+                    server_ts: Utc::now().to_rfc3339(),
+                    talkdown_auto_allowed: Some(allowed),
+                },
+            )))
+            .await
+            .unwrap();
+        }
+        let mut clip = test_envelope(EnvelopeBody::ClipReplicatedAck(ClipReplicatedAckPayload {
+            status: "stored".into(),
+            reason: None,
+        }));
+        clip.meta.in_reply_to = Some("announce".into());
+        tx.send(clip).await.unwrap();
+        let read = rpc_call("GET", "/admin/cameras", None);
+        tx.send(read.clone()).await.unwrap();
+
+        let exercise = async {
+            let reply = tokio::time::timeout(Duration::from_secs(1), replies.recv()).await;
+            sqlx::query("ROLLBACK").execute(&mut *lock).await.unwrap();
+            let reply = reply
+                .expect("GET stalled behind heartbeat persistence")
+                .unwrap();
+            assert!(liveness.heartbeat_since_boot());
+            assert_eq!(reply.meta.in_reply_to, Some(read.meta.id));
+            assert!(matches!(reply.body, EnvelopeBody::RpcResponse(p) if p.status == 200));
+            drop(tx);
+        };
+        let pump = pump_test_inbound(&store, &dispatcher, &tunnel, rx, &liveness);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(pump, exercise);
+        })
+        .await
+        .expect("pump did not drain accepted acknowledgments");
+        let decisions: Vec<bool> =
+            sqlx::query_scalar("SELECT allowed FROM decisions ORDER BY rowid")
+                .fetch_all(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(decisions, [false, true, false]);
+        let announced: bool = sqlx::query_scalar(
+            "SELECT cloud_announced_at IS NOT NULL FROM motion_clips WHERE cloud_announce_id = 'announce'",
+        ).fetch_one(store.pool()).await.unwrap();
+        assert!(announced);
+    }
+
+    #[tokio::test]
+    async fn saturated_reads_return_correlated_overload_and_disconnect_cancels_the_rest() {
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(60)))
+            .mount(&server)
+            .await;
+        let (store, _dir) = test_store().await;
+        let dispatcher = service_test_dispatcher(&service_test_key(), &store, server.uri());
+        let liveness = TunnelLiveness::new();
+        let (tx, rx) = mpsc::channel(32);
+        let (sent, mut replies) = mpsc::channel(32);
+        let tunnel = Arc::new(ReplyTunnel(sent));
+        let mut ids = Vec::new();
+        for _ in 0..32 {
+            let call = rpc_call("GET", "/admin/cameras", None);
+            ids.push(call.meta.id.clone());
+            tx.send(call).await.unwrap();
+        }
+        let disconnect = async {
+            let reply = tokio::time::timeout(Duration::from_secs(2), replies.recv())
+                .await
+                .expect("unbounded or blocked reads")
+                .unwrap();
+            assert!(ids.contains(&reply.meta.in_reply_to.unwrap()));
+            assert!(matches!(reply.body, EnvelopeBody::RpcResponse(p) if p.status == 503));
+            drop(tx);
+        };
+        let pump = pump_test_inbound(&store, &dispatcher, &tunnel, rx, &liveness);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(pump, disconnect);
+        })
+        .await
+        .expect("disconnect left reads running");
     }
 
     #[tokio::test]

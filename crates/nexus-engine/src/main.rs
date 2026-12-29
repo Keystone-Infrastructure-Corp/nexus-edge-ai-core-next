@@ -473,6 +473,23 @@ fn build_runtime(cfg: &nexus_config::RuntimeConfig) -> Result<tokio::runtime::Ru
     Ok(builder.build()?)
 }
 
+/// Poll durable work on startup as well as after deletes. No request task
+/// owns the purge, and other writers get a turn between committed batches.
+async fn run_camera_cleanup(store: Arc<Store>) {
+    use std::time::Duration;
+    loop {
+        let pause = match store.cleanup_camera_batch().await {
+            Ok(true) => Duration::from_millis(10),
+            Ok(false) => Duration::from_secs(2),
+            Err(error) => {
+                warn!(%error, "camera cleanup batch failed, will retry");
+                Duration::from_secs(5)
+            }
+        };
+        tokio::time::sleep(pause).await;
+    }
+}
+
 async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
     // Apply M-Admin Phase 0 auth posture rules on the serve path
     // ONLY. Auto-provisions `<state_dir>/admin-secret` (mode 0600)
@@ -1580,6 +1597,7 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
     // persist to disk but never get a pipeline until the next
     // engine restart.
     let reconciler_handle = reconciler::spawn(reconciler_args);
+    let camera_cleanup = tokio::spawn(run_camera_cleanup(store.clone()));
 
     // Phase 5.6 · R4 — periodic `entity_local_state` sweeper. Keeps
     // the table from growing unbounded when cameras come and go.
@@ -2402,6 +2420,8 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
     // — including the dispatcher and `cloud_tunnel`'s outbox drain — are
     // even told to stop.
     let tasks_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    // An unfinished batch rolls back and is rediscovered on the next boot.
+    camera_cleanup.abort();
     let _ = cold_shutdown_tx.send(());
     let _ = alert_upload_shutdown_tx.send(());
     let _ = retention_shutdown_tx.send(());
@@ -2414,6 +2434,7 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
     let _ = cloud_tunnel_shutdown_tx.send(());
     let _ = tokio::time::timeout_at(tasks_deadline, async {
         tokio::join!(
+            camera_cleanup,
             cold_handle,
             alert_upload_handle,
             retention_handle,

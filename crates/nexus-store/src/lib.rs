@@ -266,6 +266,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0047_plate_spool",
         include_str!("../migrations/0047_plate_spool.sql"),
     ),
+    (
+        "0048_camera_cleanup",
+        include_str!("../migrations/0048_camera_cleanup.sql"),
+    ),
 ];
 
 #[derive(Debug, Error)]
@@ -356,7 +360,7 @@ impl Store {
     async fn assign_recording_policy_revisions(
         conn: &mut sqlx::SqliteConnection,
     ) -> Result<(), StoreError> {
-        let rows = sqlx::query("SELECT id, config_json FROM cameras")
+        let rows = sqlx::query("SELECT id, config_json FROM cameras WHERE deleted = 0")
             .fetch_all(&mut *conn)
             .await?;
         for row in rows {
@@ -449,13 +453,7 @@ impl Store {
             // succeeded; on partial failure the operator restarts the
             // engine and the migration retries from the top.
             let no_tx = sql.contains("-- nexus:no-transaction");
-            // Strip `--` line comments BEFORE splitting on `;` — otherwise
-            // a `;` inside a comment fragments the comment text and
-            // sqlite then tries to parse the leftover prose as SQL.
-            // (Migration files MUST NOT contain `;` inside string
-            // literals or trigger bodies — keep them plain DDL.)
-            let stripped = strip_sql_line_comments(sql);
-
+            // Legacy, self-managed scripts contain only plain statements.
             if no_tx {
                 // Run all statements on the SAME connection so the
                 // file's `PRAGMA foreign_keys=OFF` (must be issued
@@ -464,7 +462,7 @@ impl Store {
                 // responsible for its own BEGIN/COMMIT and the
                 // matching `PRAGMA foreign_keys=ON`.
                 let mut conn = pool.acquire().await?;
-                for stmt in stripped.split(';') {
+                for stmt in strip_sql_line_comments(sql).split(';') {
                     let s = stmt.trim();
                     if s.is_empty() {
                         continue;
@@ -477,13 +475,9 @@ impl Store {
                     .await?;
             } else {
                 let mut tx = pool.begin().await?;
-                for stmt in stripped.split(';') {
-                    let s = stmt.trim();
-                    if s.is_empty() {
-                        continue;
-                    }
-                    sqlx::query(s).execute(&mut *tx).await?;
-                }
+                // Let SQLite parse the script. A trigger body contains
+                // semicolons that are not statement boundaries (0048).
+                sqlx::Executor::execute(&mut *tx, *sql).await?;
                 sqlx::query("INSERT INTO schema_migrations (id) VALUES (?)")
                     .bind(*id)
                     .execute(&mut *tx)
@@ -529,7 +523,8 @@ impl Store {
         for cam in &cfg.cameras {
             let json = serde_json::to_string(cam)?;
             sqlx::query(
-                "INSERT OR REPLACE INTO cameras (id, name, url, enabled, config_json) VALUES (?, ?, ?, ?, ?)",
+                "INSERT OR REPLACE INTO cameras (id, name, url, enabled, config_json)
+                 SELECT ?1, ?2, ?3, ?4, ?5 WHERE ?1 NOT IN deleted_cameras",
             )
             .bind(cam.id)
             .bind(&cam.name)
@@ -567,7 +562,7 @@ impl Store {
     }
 
     pub async fn list_cameras(&self) -> Result<Vec<CameraConfig>, StoreError> {
-        let rows = sqlx::query("SELECT config_json FROM cameras ORDER BY id")
+        let rows = sqlx::query("SELECT config_json FROM cameras WHERE deleted = 0 ORDER BY id")
             .fetch_all(&self.pool)
             .await?;
         let mut out = Vec::with_capacity(rows.len());
@@ -589,7 +584,7 @@ impl Store {
     pub async fn list_readable_cameras(
         &self,
     ) -> Result<(Vec<CameraConfig>, Vec<CameraId>), StoreError> {
-        let rows = sqlx::query("SELECT id, config_json FROM cameras ORDER BY id")
+        let rows = sqlx::query("SELECT id, config_json FROM cameras WHERE deleted = 0 ORDER BY id")
             .fetch_all(&self.pool)
             .await?;
         let mut readable = Vec::with_capacity(rows.len());
@@ -616,7 +611,7 @@ impl Store {
     /// to `config_json`'s `name`, so one alert's lookup does not decode
     /// the camera's whole config.
     pub async fn camera_name(&self, id: CameraId) -> Result<Option<String>, StoreError> {
-        let name = sqlx::query_scalar("SELECT name FROM cameras WHERE id = ?")
+        let name = sqlx::query_scalar("SELECT name FROM cameras WHERE deleted = 0 AND id = ?")
             .bind(id)
             .fetch_optional(&self.pool)
             .await?;
@@ -641,11 +636,11 @@ impl Store {
         cam: &CameraConfig,
     ) -> Result<(), StoreError> {
         let json = serde_json::to_string(cam)?;
-        sqlx::query(
+        let result = sqlx::query(
             "INSERT INTO cameras (id, name, url, enabled, config_json) VALUES (?, ?, ?, ?, ?)
              ON CONFLICT(id) DO UPDATE SET name = excluded.name, url = excluded.url,
                enabled = excluded.enabled, config_json = excluded.config_json,
-               updated_at = CURRENT_TIMESTAMP",
+               updated_at = CURRENT_TIMESTAMP WHERE cameras.deleted = 0",
         )
         .bind(cam.id)
         .bind(&cam.name)
@@ -654,6 +649,9 @@ impl Store {
         .bind(&json)
         .execute(&mut **tx)
         .await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::NotFound(format!("camera {}", cam.id)));
+        }
         Ok(())
     }
 
@@ -705,20 +703,127 @@ impl Store {
         Ok(())
     }
 
-    /// M6 Phase 4 Step 4.1 — tx-aware delete. See
-    /// [`Store::upsert_camera_tx`] for the tx-merge rationale.
+    /// Logically remove a camera in the caller's audit transaction. A
+    /// duplicate delete returns false and cannot count a loss twice.
     pub async fn delete_camera_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut SqliteTx<'_>,
         id: CameraId,
-    ) -> Result<(), StoreError> {
-        // SPEC-090 — the cascade below drops the camera's upload queue.
+    ) -> Result<bool, StoreError> {
+        let changed = sqlx::query(
+            "UPDATE cameras SET deleted = 1, enabled = 0, name = '', url = '', config_json = '{}'
+              WHERE id = ? AND deleted = 0",
+        )
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+        if changed.rows_affected() == 0 {
+            return Ok(false);
+        }
+        // SPEC-090 reads the physical rows before cleanup can remove
+        // selection evidence. Receipts survive both commit and restart.
         self.record_camera_loss(tx, id).await?;
-        sqlx::query("DELETE FROM cameras WHERE id = ?")
+        sqlx::query("DELETE FROM speaker_cameras WHERE camera_id = ?")
             .bind(id)
             .execute(&mut **tx)
             .await?;
+        // With no history, preserve immediate re-creation of this id.
+        Self::finish_camera_delete(tx, id).await?;
+        Ok(true)
+    }
+
+    async fn finish_camera_delete(tx: &mut SqliteTx<'_>, id: CameraId) -> Result<(), StoreError> {
+        // Each probe uses an existing camera-leading index. Never allow
+        // the final FK cascade to do the work of a missing batch.
+        sqlx::query(
+            "DELETE FROM cameras WHERE id = ?1 AND deleted = 1
+               AND NOT EXISTS (SELECT 1 FROM motion_events WHERE camera_id = ?1)
+               AND NOT EXISTS (SELECT 1 FROM events WHERE camera_id = ?1)
+               AND NOT EXISTS (SELECT 1 FROM motion_clips WHERE camera_id = ?1)
+               AND NOT EXISTS (SELECT 1 FROM alert_clips WHERE camera_id = ?1)
+               AND NOT EXISTS (SELECT 1 FROM camera_visual_prompts WHERE camera_id = ?1)",
+        )
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
         Ok(())
+    }
+
+    /// Run at most one cleanup batch, returning false when idle.
+    pub async fn cleanup_camera_batch(&self) -> Result<bool, StoreError> {
+        // Never upgrade a read snapshot or hold a writer while idle.
+        let Some(id): Option<CameraId> =
+            sqlx::query_scalar("SELECT id FROM deleted_cameras LIMIT 1")
+                .fetch_optional(&self.pool)
+                .await?
+        else {
+            return Ok(false);
+        };
+        let mut tx = self.begin_tx().await?;
+        let pending: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM deleted_cameras WHERE id = ?)")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if !pending {
+            // Another worker finished and the id may already be live again.
+            return Ok(false);
+        }
+
+        // The remaining rows ARE the cursor. Each query probes an indexed
+        // prefix, and the first non-empty batch commits on its own. Neither
+        // crash recovery nor a retry needs to replay completed work.
+        for statement in [
+            "DELETE FROM motion_events WHERE id IN (
+                 SELECT id FROM motion_events WHERE camera_id = ?1 LIMIT ?2)",
+            // Bound both sides: one event can have many deliveries and
+            // millions of events can have none. Use the same page for both.
+            "DELETE FROM alert_sink_outbox WHERE id IN (
+                 SELECT id FROM alert_sink_outbox WHERE event_id IN (
+                     SELECT event_id FROM events WHERE camera_id = ?1
+                      ORDER BY captured_at, rowid LIMIT ?2) LIMIT ?2)",
+            "DELETE FROM events WHERE rowid IN (
+                 SELECT rowid FROM events WHERE camera_id = ?1
+                  ORDER BY captured_at, rowid LIMIT ?2)",
+            // The schema permits mismatched camera and clip ids. Drain
+            // these children too before deleting a clip, detaching another
+            // camera's alerts instead of cascading through its outbox.
+            "DELETE FROM motion_events WHERE id IN (
+                 SELECT id FROM motion_events WHERE clip_id IN (
+                     SELECT id FROM motion_clips WHERE camera_id = ?1
+                      ORDER BY started_at, id LIMIT ?2) LIMIT ?2)",
+            "UPDATE events SET clip_id = NULL WHERE rowid IN (
+                 SELECT rowid FROM events WHERE clip_id IN (
+                     SELECT id FROM motion_clips WHERE camera_id = ?1
+                      ORDER BY started_at, id LIMIT ?2) LIMIT ?2)",
+            "DELETE FROM motion_clips WHERE id IN (
+                 SELECT id FROM motion_clips WHERE camera_id = ?1
+                  ORDER BY started_at, id LIMIT ?2)",
+            "UPDATE events SET alert_clip_id = NULL WHERE rowid IN (
+                 SELECT rowid FROM events WHERE alert_clip_id IN (
+                     SELECT id FROM alert_clips WHERE camera_id = ?1
+                      ORDER BY started_at, id LIMIT ?2) LIMIT ?2)",
+            "DELETE FROM alert_clips WHERE id IN (
+                 SELECT id FROM alert_clips WHERE camera_id = ?1
+                  ORDER BY started_at, id LIMIT ?2)",
+            "DELETE FROM camera_visual_prompts WHERE rowid IN (
+                 SELECT rowid FROM camera_visual_prompts WHERE camera_id = ?1 LIMIT ?2)",
+        ] {
+            if sqlx::query(statement)
+                .bind(id)
+                .bind(512_i64)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected()
+                > 0
+            {
+                tx.commit().await?;
+                return Ok(true);
+            }
+        }
+        Self::finish_camera_delete(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     pub async fn list_rules(&self) -> Result<Vec<RuleConfig>, StoreError> {
@@ -959,10 +1064,11 @@ impl EventStore for Store {
     }
 
     async fn list_recent_events(&self, limit: i64) -> Result<Vec<AlertEvent>, StoreError> {
-        let rows = sqlx::query("SELECT payload_json FROM events ORDER BY captured_at DESC LIMIT ?")
-            .bind(limit)
-            .fetch_all(&self.pool)
-            .await?;
+        let rows =
+            sqlx::query("SELECT payload_json FROM active_events ORDER BY captured_at DESC LIMIT ?")
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?;
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
             let s: String = r.get(0);
@@ -999,7 +1105,7 @@ impl Store {
     /// this to load the alert payload referenced by each
     /// `alert_sink_outbox.event_id` row.
     pub async fn get_event(&self, event_id: &str) -> Result<Option<AlertEvent>, StoreError> {
-        let row = sqlx::query("SELECT payload_json FROM events WHERE event_id = ?")
+        let row = sqlx::query("SELECT payload_json FROM active_events WHERE event_id = ?")
             .bind(event_id)
             .fetch_optional(&self.pool)
             .await?;
@@ -1023,7 +1129,15 @@ impl Store {
     /// The clip row itself is gone, so it is never cold-replicated or
     /// announced.
     pub async fn discard_clip_metadata(&self, clip_id: ClipId) -> Result<(), StoreError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_tx().await?;
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM active_motion_clips WHERE id = ?)")
+                .bind(clip_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if !exists {
+            return Err(StoreError::NotFound(format!("motion_clip id={clip_id}")));
+        }
         sqlx::query("UPDATE events SET clip_id = NULL WHERE clip_id = ?")
             .bind(clip_id)
             .execute(&mut *tx)
@@ -1056,7 +1170,8 @@ impl Store {
                 continue;
             }
             let placeholders = vec!["?"; chunk.len()].join(",");
-            let sql = format!("SELECT event_id FROM events WHERE event_id IN ({placeholders})");
+            let sql =
+                format!("SELECT event_id FROM active_events WHERE event_id IN ({placeholders})");
             let mut q = sqlx::query(&sql);
             for id in chunk {
                 q = q.bind(id);
@@ -1088,7 +1203,7 @@ impl Store {
     /// `None` = no such event row. Backs the local admin API's
     /// events/alerts split.
     pub async fn event_alerted(&self, event_id: &str) -> Result<Option<bool>, StoreError> {
-        let row = sqlx::query("SELECT alerted FROM events WHERE event_id = ?")
+        let row = sqlx::query("SELECT alerted FROM active_events WHERE event_id = ?")
             .bind(event_id)
             .fetch_optional(&self.pool)
             .await?;
@@ -1111,7 +1226,7 @@ impl Store {
         let rows = match only_alerted {
             Some(a) => {
                 sqlx::query(
-                    "SELECT payload_json, alerted FROM events
+                    "SELECT payload_json, alerted FROM active_events
                       WHERE alerted = ? ORDER BY captured_at DESC LIMIT ?",
                 )
                 .bind(i64::from(a))
@@ -1121,7 +1236,7 @@ impl Store {
             }
             None => {
                 sqlx::query(
-                    "SELECT payload_json, alerted FROM events
+                    "SELECT payload_json, alerted FROM active_events
                       ORDER BY captured_at DESC LIMIT ?",
                 )
                 .bind(limit)
@@ -1227,6 +1342,8 @@ impl Store {
                     last_error, suppression_reason, created_at, delivered_at
                FROM alert_sink_outbox INDEXED BY idx_alert_sink_outbox_drain
               WHERE status = 'pending'
+                AND NOT EXISTS (SELECT 1 FROM events e WHERE e.event_id = alert_sink_outbox.event_id
+                                AND e.camera_id IN deleted_cameras)
                 AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
               ORDER BY id ASC
               LIMIT ?",
@@ -1246,11 +1363,10 @@ impl Store {
     /// `Store::alert_clip_pending_deliveries` already uses to decide a
     /// clip has outstanding work.
     pub async fn outbox_queued_count(&self) -> Result<i64, StoreError> {
-        let row = sqlx::query(
-            "SELECT COUNT(*) FROM alert_sink_outbox WHERE status IN ('pending', 'failed')",
-        )
-        .fetch_one(&self.pool)
-        .await?;
+        let row =
+            sqlx::query("SELECT COUNT(*) FROM active_outbox WHERE status IN ('pending', 'failed')")
+                .fetch_one(&self.pool)
+                .await?;
         Ok(row.get::<i64, _>(0))
     }
 
@@ -1260,7 +1376,7 @@ impl Store {
         let rows = sqlx::query(
             "SELECT id, event_id, sink_id, status, attempts, next_attempt_at,
                     last_error, suppression_reason, created_at, delivered_at
-               FROM alert_sink_outbox
+               FROM active_outbox
               WHERE event_id = ?
               ORDER BY id ASC",
         )
@@ -1294,7 +1410,7 @@ impl Store {
                     SUM(CASE WHEN status = 'dead'       THEN 1 ELSE 0 END) AS dead,
                     SUM(CASE WHEN status = 'suppressed' THEN 1 ELSE 0 END) AS suppressed,
                     SUM(CASE WHEN status = 'pending'    THEN 1 ELSE 0 END) AS pending
-               FROM alert_sink_outbox
+               FROM active_outbox
               WHERE created_at >= ?
               GROUP BY sink_id
               ORDER BY sink_id ASC",

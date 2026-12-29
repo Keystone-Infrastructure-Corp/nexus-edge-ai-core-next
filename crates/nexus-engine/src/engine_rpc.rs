@@ -1062,7 +1062,7 @@ fn parse_expedite_clip_id(path: &str) -> Option<i64> {
 }
 
 /// Exact match for the remote-access toggle, tolerating one trailing slash.
-fn is_remote_access_path(path: &str) -> bool {
+pub(crate) fn is_remote_access_path(path: &str) -> bool {
     path.strip_suffix('/').unwrap_or(path) == "/admin/remote_access"
 }
 

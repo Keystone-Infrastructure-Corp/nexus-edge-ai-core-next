@@ -558,6 +558,12 @@ async fn missing_event_marks_dead() {
             .unwrap();
     }
 
+    // An orphan must still reach the dispatcher. Only history belonging
+    // to a camera pending deletion is hidden from the drain.
+    let pending = store.outbox_pending(1).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].event_id, row.event_id);
+
     dispatcher::process_row(
         &store,
         &registry,

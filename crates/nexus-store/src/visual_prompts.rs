@@ -172,7 +172,7 @@ impl Store {
             "SELECT vp.id, vp.name, vp.description, vp.image_path, vp.image_sha256,
                     vp.embedding_dim, vp.encoder_model_id,
                     vp.created_at, vp.updated_at,
-                    COALESCE((SELECT COUNT(*) FROM camera_visual_prompts cvp
+                    COALESCE((SELECT COUNT(*) FROM active_camera_visual_prompts cvp
                               WHERE cvp.visual_prompt_id = vp.id), 0) AS attached_camera_count
              FROM visual_prompts vp
              WHERE vp.name = ?",
@@ -192,7 +192,7 @@ impl Store {
             "SELECT vp.id, vp.name, vp.description, vp.image_path, vp.image_sha256,
                     vp.embedding_dim, vp.encoder_model_id,
                     vp.created_at, vp.updated_at,
-                    COALESCE((SELECT COUNT(*) FROM camera_visual_prompts cvp
+                    COALESCE((SELECT COUNT(*) FROM active_camera_visual_prompts cvp
                               WHERE cvp.visual_prompt_id = vp.id), 0) AS attached_camera_count
              FROM visual_prompts vp
              ORDER BY vp.name COLLATE NOCASE",
@@ -216,7 +216,7 @@ impl Store {
             .await
             .map_err(|e| VisualPromptError::Store(StoreError::Sqlx(e)))?;
         let attached: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM camera_visual_prompts WHERE visual_prompt_id = ?",
+            "SELECT COUNT(*) FROM active_camera_visual_prompts WHERE visual_prompt_id = ?",
         )
         .bind(id)
         .fetch_one(&mut *tx)
@@ -247,15 +247,17 @@ impl Store {
         visual_prompt_id: VisualPromptId,
     ) -> Result<(), VisualPromptError> {
         let res = sqlx::query(
-            "INSERT OR IGNORE INTO camera_visual_prompts (camera_id, visual_prompt_id)
-             VALUES (?, ?)",
+            "INSERT INTO camera_visual_prompts (camera_id, visual_prompt_id)
+             SELECT id, ?2 FROM cameras WHERE id = ?1 AND deleted = 0",
         )
         .bind(camera_id)
         .bind(visual_prompt_id)
         .execute(&self.pool)
         .await;
         match res {
+            Ok(result) if result.rows_affected() == 0 => Err(VisualPromptError::NotFound),
             Ok(_) => Ok(()),
+            Err(sqlx::Error::Database(db)) if db.is_unique_violation() => Ok(()),
             Err(sqlx::Error::Database(db)) if is_foreign_key_violation(&*db) => {
                 // Either the camera or the visual prompt doesn't exist.
                 // The handler verifies both ids before calling, so this
@@ -276,7 +278,7 @@ impl Store {
     ) -> Result<(), VisualPromptError> {
         let res = sqlx::query(
             "DELETE FROM camera_visual_prompts
-             WHERE camera_id = ? AND visual_prompt_id = ?",
+             WHERE camera_id = ? AND visual_prompt_id = ? AND camera_id NOT IN deleted_cameras",
         )
         .bind(camera_id)
         .bind(visual_prompt_id)
@@ -304,7 +306,7 @@ impl Store {
                     vp.embedding_blob, vp.embedding_dim, vp.encoder_model_id,
                     vp.created_at, vp.updated_at
              FROM visual_prompts vp
-             JOIN camera_visual_prompts cvp ON cvp.visual_prompt_id = vp.id
+             JOIN active_camera_visual_prompts cvp ON cvp.visual_prompt_id = vp.id
              WHERE cvp.camera_id = ?
              ORDER BY vp.name COLLATE NOCASE",
         )
@@ -324,7 +326,7 @@ impl Store {
         camera_id: CameraId,
     ) -> Result<Vec<VisualPromptId>, VisualPromptError> {
         let rows = sqlx::query(
-            "SELECT visual_prompt_id FROM camera_visual_prompts
+            "SELECT visual_prompt_id FROM active_camera_visual_prompts
              WHERE camera_id = ?",
         )
         .bind(camera_id)
