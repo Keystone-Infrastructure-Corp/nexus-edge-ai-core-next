@@ -38,7 +38,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use nexus_bus::{topic, Bus, BusExt};
 use nexus_pipeline::ClipRecorder;
-use nexus_store::Store;
+use nexus_store::{motion::PressureDelete, Store};
 use nexus_types::CameraId;
 use serde::{Deserialize, Serialize};
 use tokio::time::interval;
@@ -439,7 +439,7 @@ pub async fn run_storage_safety(
     // before noticing a disk that booted already-full.
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-    let mut rr_cursor: usize = 0;
+    let mut rr_cursor = EvictionCursor::default();
     let mut snapshot_cursor = String::new();
     loop {
         tick.tick().await;
@@ -598,14 +598,14 @@ async fn run_pressure_oneshot(store: &Arc<Store>) {
 ///   3. Redundant motion copies — globally oldest first.
 ///   4. Grace-eligible unique footage — corrupt first, then round-robin.
 ///
-/// Returns `Ok(true)` if this step reclaimed something (so the caller
-/// can immediately take another step), `Ok(false)` when every tier is
-/// exhausted for now (cold-only footage left, or nothing to reclaim).
+/// Returns `Ok(true)` for reclamation or bounded candidate-search progress,
+/// so the caller can continue after its periodic free-space probe. `Ok(false)`
+/// means no further safe progress this tick.
 async fn pressure_reclaim(
     cfg: &StorageSafetyConfig,
     store: &Arc<Store>,
     bus: &Arc<dyn Bus>,
-    rr_cursor: &mut usize,
+    rr_cursor: &mut EvictionCursor,
     snapshot_cursor: &mut String,
 ) -> anyhow::Result<bool> {
     // Tier 1 — delivered alert clips, cold-grace dropped.
@@ -787,12 +787,23 @@ async fn reap_orphan_chunk(
     Ok(reclaimed)
 }
 
+/// Continuations survive the bounded work of a pressure step. Completed camera
+/// scans reset so ownership release and newly eligible earlier rows are revisited.
+#[derive(Default)]
+pub(crate) struct EvictionCursor {
+    camera: usize,
+    quarantine_after: Option<(i64, nexus_store::ClipId)>,
+    hard_after: std::collections::BTreeMap<CameraId, (chrono::DateTime<Utc>, nexus_store::ClipId)>,
+}
+
+const PRESSURE_CANDIDATE_BATCH: i64 = 128;
+
 /// Global oldest-first redundant copies, then last-resort hard round-robin.
 pub(crate) async fn evict_one(
     store: &Arc<Store>,
     clips_dir: &Path,
     bus: &Arc<dyn Bus>,
-    rr_cursor: &mut usize,
+    rr_cursor: &mut EvictionCursor,
 ) -> anyhow::Result<bool> {
     let scope = PressureScope::new(store, clips_dir).await?;
     // Bound stale-pointer cleanup so cancellation and free-space probes continue.
@@ -851,30 +862,80 @@ pub(crate) async fn evict_one(
         return Ok(true);
     }
     let cutoff = Utc::now() - chrono::Duration::minutes(FINISHED_CLIP_GRACE_MINUTES);
-    if let Some(clip) = store.find_largest_quarantined_hot_clip().await? {
-        if clip
-            .hot_handle
-            .as_ref()
-            .is_some_and(|h| scope.handles.contains(h))
-            && hard_evict(store, &scope, bus, &clip, cutoff, "quarantined").await?
-        {
-            return Ok(true);
-        }
-    }
-    let cams: Vec<CameraId> = store.cameras_with_clips().await?;
-    for offset in 0..cams.len() {
-        let idx = (*rr_cursor + offset) % cams.len();
-        if let Some(clip) = store
-            .find_pressure_hard_candidate(cams[idx], cutoff, &scope.handles)
-            .await?
-        {
-            if hard_evict(store, &scope, bus, &clip, cutoff, "disk_pressure").await? {
-                *rr_cursor = idx + 1;
+    let quarantined = store
+        .pressure_quarantined_candidates(
+            cutoff,
+            &scope.handles,
+            rr_cursor.quarantine_after,
+            PRESSURE_CANDIDATE_BATCH,
+        )
+        .await?;
+    let quarantine_page_full = quarantined.len() == PRESSURE_CANDIDATE_BATCH as usize;
+    for clip in quarantined {
+        match hard_evict(store, &scope, bus, &clip, cutoff, "quarantined").await? {
+            PressureDelete::Deleted { .. } => {
+                rr_cursor.quarantine_after = None;
                 return Ok(true);
+            }
+            PressureDelete::SoftAvailable => {
+                rr_cursor.quarantine_after = None;
+                return Ok(false);
+            }
+            PressureDelete::Owned | PressureDelete::Changed => {
+                rr_cursor.quarantine_after = Some((clip.size_bytes, clip.id));
             }
         }
     }
-    *rr_cursor = rr_cursor.wrapping_add(1);
+    if quarantine_page_full {
+        // Search is incomplete, not proof that healthy footage is the last resort.
+        return Ok(true);
+    }
+    rr_cursor.quarantine_after = None;
+
+    let cams: Vec<CameraId> = store.cameras_with_clips().await?;
+    rr_cursor
+        .hard_after
+        .retain(|camera, _| cams.contains(camera));
+    let mut remaining = PRESSURE_CANDIDATE_BATCH;
+    let first_camera = rr_cursor.camera;
+    for offset in 0..cams.len() {
+        let idx = (first_camera + offset) % cams.len();
+        let camera = cams[idx];
+        let candidates = store
+            .pressure_hard_candidates(
+                camera,
+                cutoff,
+                &scope.handles,
+                rr_cursor.hard_after.get(&camera).copied(),
+                remaining,
+            )
+            .await?;
+        let page_full = candidates.len() == remaining as usize;
+        for clip in candidates {
+            remaining -= 1;
+            match hard_evict(store, &scope, bus, &clip, cutoff, "disk_pressure").await? {
+                PressureDelete::Deleted { .. } => {
+                    rr_cursor.hard_after.remove(&camera);
+                    rr_cursor.camera = idx + 1;
+                    return Ok(true);
+                }
+                PressureDelete::SoftAvailable => return Ok(false),
+                PressureDelete::Owned | PressureDelete::Changed => {
+                    rr_cursor
+                        .hard_after
+                        .insert(camera, (clip.started_at, clip.id));
+                }
+            }
+        }
+        rr_cursor.camera = idx + 1;
+        if !page_full {
+            rr_cursor.hard_after.remove(&camera);
+        }
+        if remaining == 0 {
+            // Resume this camera later, while giving the next camera its turn.
+            return Ok(true);
+        }
+    }
     Ok(false)
 }
 
@@ -885,16 +946,13 @@ async fn hard_evict(
     clip: &nexus_store::ClipRow,
     cutoff: chrono::DateTime<Utc>,
     reason: &str,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<PressureDelete> {
     let abs = scope.clip_path(clip)?;
-    let nexus_store::motion::PressureDelete::Deleted {
-        deleted,
-        guard: _guard,
-    } = store
+    let outcome = store
         .pressure_delete_clip(clip, cutoff, &scope.handles)
-        .await?
-    else {
-        return Ok(false);
+        .await?;
+    let PressureDelete::Deleted { deleted, .. } = &outcome else {
+        return Ok(outcome);
     };
     if deleted.held {
         if let Err(e) = store
@@ -931,7 +989,7 @@ async fn hard_evict(
     if let Err(e) = bus.publish(topic::CLIP_HARD_EVICTED, &payload).await {
         warn!(error = %e, "publish CLIP_HARD_EVICTED failed");
     }
-    Ok(true)
+    Ok(outcome)
 }
 
 /// Hot paths already include USB mount_relpath; never join a backend root twice.
@@ -1446,7 +1504,7 @@ mod tests {
 
         // Three eviction calls = one full round.
         let bus: Arc<dyn Bus> = Arc::new(nexus_bus::BroadcastBus::new(64));
-        let mut cursor = 0usize;
+        let mut cursor = EvictionCursor::default();
         for _ in 0..3 {
             evict_one(&store, &clips_dir, &bus, &mut cursor)
                 .await
@@ -1504,7 +1562,7 @@ mod tests {
         // (logged at debug, swallowed). The metadata MUST be gone
         // regardless.
         let bus: Arc<dyn Bus> = Arc::new(nexus_bus::BroadcastBus::new(64));
-        let mut cursor = 0usize;
+        let mut cursor = EvictionCursor::default();
         evict_one(&store, &clips_dir, &bus, &mut cursor)
             .await
             .unwrap();
@@ -1896,7 +1954,11 @@ mod tests {
                 .await
                 .unwrap();
             let bus: Arc<dyn Bus> = Arc::new(nexus_bus::BroadcastBus::new(64));
-            assert!(evict_one(&store, &clips_dir, &bus, &mut 0).await.unwrap());
+            assert!(
+                evict_one(&store, &clips_dir, &bus, &mut EvictionCursor::default())
+                    .await
+                    .unwrap()
+            );
             assert!(
                 store
                     .get_clip(old)
@@ -1911,6 +1973,173 @@ mod tests {
         }
     }
 
+    async fn quarantine_priority_fixture(blocker: &str) {
+        let (store, _dir, clips_dir) = build_store_with_mixed_clips(1, 0, 3).await;
+        sqlx::query(
+            "UPDATE motion_clips SET cold_quarantined = 1, size_bytes = id * 100 WHERE id IN (2,3)",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let owner = if blocker == "owned" {
+            Some(store.clip_operation_lock(3).read_owned().await)
+        } else {
+            None
+        };
+        match blocker {
+            "recent" => {
+                sqlx::query("UPDATE motion_clips SET ended_at = ? WHERE id = 3")
+                    .bind(Utc::now().to_rfc3339())
+                    .execute(store.pool())
+                    .await
+                    .unwrap();
+            }
+            "foreign" => {
+                tokio::fs::create_dir_all(clips_dir.join("usb"))
+                    .await
+                    .unwrap();
+                #[cfg(unix)]
+                std::os::unix::fs::symlink("/dev", clips_dir.join("usb/foreign")).unwrap();
+                store
+                    .upsert_storage_backend(
+                        "usb-foreign",
+                        "usb",
+                        r#"{"mount_relpath":"usb/foreign"}"#,
+                    )
+                    .await
+                    .unwrap();
+                sqlx::query("UPDATE motion_clips SET hot_handle = 'usb-foreign', hot_path = 'usb/foreign/never-created-nexus-clip.mp4' WHERE id = 3")
+                    .execute(store.pool()).await.unwrap();
+            }
+            _ => {}
+        }
+        let bus: Arc<dyn Bus> = Arc::new(nexus_bus::BroadcastBus::new(64));
+        assert!(
+            evict_one(&store, &clips_dir, &bus, &mut EvictionCursor::default())
+                .await
+                .unwrap()
+        );
+        assert!(
+            store.get_clip(2).await.unwrap().is_none(),
+            "smaller eligible quarantine must precede healthy loss when largest is {blocker}"
+        );
+        assert!(
+            store.get_clip(1).await.unwrap().is_some(),
+            "healthy footage must survive"
+        );
+        assert!(store.get_clip(3).await.unwrap().is_some());
+        drop(owner);
+    }
+
+    #[tokio::test]
+    async fn quarantine_selection_skips_recent_largest() {
+        quarantine_priority_fixture("recent").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn quarantine_selection_skips_foreign_largest() {
+        quarantine_priority_fixture("foreign").await;
+    }
+
+    #[tokio::test]
+    async fn quarantine_selection_skips_owned_largest() {
+        quarantine_priority_fixture("owned").await;
+    }
+
+    #[tokio::test]
+    async fn quarantine_selection_resumes_before_healthy_loss() {
+        let (store, _dir, clips_dir) = build_store_with_mixed_clips(1, 0, 131).await;
+        sqlx::query(
+            "UPDATE motion_clips SET cold_quarantined = 1, size_bytes = 1000 - id WHERE id > 1",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let mut owners = Vec::new();
+        for id in 2..131 {
+            owners.push(store.clip_operation_lock(id).read_owned().await);
+        }
+        let bus: Arc<dyn Bus> = Arc::new(nexus_bus::BroadcastBus::new(64));
+        let mut cursor = EvictionCursor::default();
+        for _ in 0..3 {
+            evict_one(&store, &clips_dir, &bus, &mut cursor)
+                .await
+                .unwrap();
+            if store.get_clip(131).await.unwrap().is_none() {
+                break;
+            }
+        }
+        assert!(
+            store.get_clip(131).await.unwrap().is_none(),
+            "quarantine keyset must resume past owned page"
+        );
+        assert!(
+            store.get_clip(1).await.unwrap().is_some(),
+            "incomplete quarantine search must not fall through to healthy loss"
+        );
+    }
+
+    #[tokio::test]
+    async fn hard_selection_skips_owned_oldest() {
+        let (store, _dir, clips_dir) = build_store_with_mixed_clips(1, 0, 2).await;
+        let _owner = store.clip_operation_lock(1).read_owned().await;
+        let bus: Arc<dyn Bus> = Arc::new(nexus_bus::BroadcastBus::new(64));
+        assert!(
+            evict_one(&store, &clips_dir, &bus, &mut EvictionCursor::default())
+                .await
+                .unwrap(),
+            "one owned oldest must not block the only camera"
+        );
+        assert!(store.get_clip(1).await.unwrap().is_some());
+        assert!(store.get_clip(2).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn hard_selection_resumes_beyond_owned_page() {
+        let (store, _dir, clips_dir) = build_store_with_mixed_clips(1, 0, 130).await;
+        let mut owners = Vec::new();
+        for id in 1..130 {
+            owners.push(store.clip_operation_lock(id).read_owned().await);
+        }
+        let bus: Arc<dyn Bus> = Arc::new(nexus_bus::BroadcastBus::new(64));
+        let mut cursor = EvictionCursor::default();
+        for _ in 0..3 {
+            evict_one(&store, &clips_dir, &bus, &mut cursor)
+                .await
+                .unwrap();
+        }
+        assert!(
+            store.get_clip(130).await.unwrap().is_none(),
+            "bounded scans must resume past a full owned page"
+        );
+        assert!(store.get_clip(1).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn hard_selection_revisits_earlier_owner_after_completed_scan() {
+        let (store, _dir, clips_dir) = build_store_with_mixed_clips(1, 0, 130).await;
+        let mut owners = Vec::new();
+        for id in 1..=130 {
+            owners.push(store.clip_operation_lock(id).read_owned().await);
+        }
+        let bus: Arc<dyn Bus> = Arc::new(nexus_bus::BroadcastBus::new(64));
+        let mut cursor = EvictionCursor::default();
+        for _ in 0..2 {
+            evict_one(&store, &clips_dir, &bus, &mut cursor)
+                .await
+                .unwrap();
+        }
+        drop(owners.remove(0));
+        assert!(evict_one(&store, &clips_dir, &bus, &mut cursor)
+            .await
+            .unwrap());
+        assert!(
+            store.get_clip(1).await.unwrap().is_none(),
+            "completed scan must revisit earlier newly unowned clips"
+        );
+    }
+
     #[tokio::test]
     async fn soft_unlink_failure_blocks_hard_loss() {
         let (store, _dir, clips_dir) = build_store_with_mixed_clips(1, 1, 1).await;
@@ -1918,7 +2147,11 @@ mod tests {
         tokio::fs::remove_file(&path).await.unwrap();
         tokio::fs::create_dir(&path).await.unwrap();
         let bus: Arc<dyn Bus> = Arc::new(nexus_bus::BroadcastBus::new(64));
-        assert!(!evict_one(&store, &clips_dir, &bus, &mut 0).await.unwrap());
+        assert!(
+            !evict_one(&store, &clips_dir, &bus, &mut EvictionCursor::default())
+                .await
+                .unwrap()
+        );
         assert!(store.get_clip(1).await.unwrap().unwrap().hot_path.is_some());
         assert!(store.get_clip(2).await.unwrap().is_some());
     }
@@ -1930,7 +2163,11 @@ mod tests {
             .await
             .unwrap();
         let bus: Arc<dyn Bus> = Arc::new(nexus_bus::BroadcastBus::new(64));
-        assert!(evict_one(&store, &clips_dir, &bus, &mut 0).await.unwrap());
+        assert!(
+            evict_one(&store, &clips_dir, &bus, &mut EvictionCursor::default())
+                .await
+                .unwrap()
+        );
         for id in [1, 2] {
             let row = store.get_clip(id).await.unwrap().unwrap();
             assert!(row.hot_path.is_none());
@@ -1983,7 +2220,11 @@ mod tests {
             .await
             .unwrap();
         let bus: Arc<dyn Bus> = Arc::new(nexus_bus::BroadcastBus::new(64));
-        assert!(evict_one(&store, &clips_dir, &bus, &mut 0).await.unwrap());
+        assert!(
+            evict_one(&store, &clips_dir, &bus, &mut EvictionCursor::default())
+                .await
+                .unwrap()
+        );
         assert!(store.get_clip(1).await.unwrap().is_none());
         assert!(store
             .get_clip(id)
@@ -2004,7 +2245,11 @@ mod tests {
             .await
             .unwrap();
         let bus: Arc<dyn Bus> = Arc::new(nexus_bus::BroadcastBus::new(64));
-        assert!(evict_one(&store, &clips_dir, &bus, &mut 0).await.is_err());
+        assert!(
+            evict_one(&store, &clips_dir, &bus, &mut EvictionCursor::default())
+                .await
+                .is_err()
+        );
         assert!(outside.exists(), "unsafe paths must never be unlinked");
     }
 
@@ -2018,7 +2263,9 @@ mod tests {
             .unwrap();
         let bus: Arc<dyn Bus> = Arc::new(nexus_bus::BroadcastBus::new(64));
         assert!(
-            !evict_one(&store, &clips_dir, &bus, &mut 0).await.unwrap(),
+            !evict_one(&store, &clips_dir, &bus, &mut EvictionCursor::default())
+                .await
+                .unwrap(),
             "finished clips need thirty minutes before unique footage destruction"
         );
         assert!(store.get_clip(1).await.unwrap().is_some());
@@ -2040,7 +2287,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let mut cursor = 0usize;
+        let mut cursor = EvictionCursor::default();
 
         evict_one(&store, &clips_dir, &bus, &mut cursor)
             .await
@@ -2082,7 +2329,7 @@ mod tests {
             .clip_count;
         assert_eq!(total_before, 3, "fixture must seed 3 clips total");
 
-        let mut cursor = 0usize;
+        let mut cursor = EvictionCursor::default();
         evict_one(&store, &clips_dir, &bus, &mut cursor)
             .await
             .unwrap();
@@ -2146,7 +2393,7 @@ mod tests {
         for path in &stills {
             tokio::fs::write(path, b"\0\0\0\x01j").await.unwrap();
         }
-        let mut cursor = 0usize;
+        let mut cursor = EvictionCursor::default();
         evict_one(&store, &clips_dir, &bus, &mut cursor)
             .await
             .unwrap();
@@ -2171,7 +2418,7 @@ mod tests {
             .await
             .unwrap();
 
-        let mut cursor = 0usize;
+        let mut cursor = EvictionCursor::default();
         evict_one(&store, &clips_dir, &bus, &mut cursor)
             .await
             .unwrap();
@@ -2251,7 +2498,7 @@ mod tests {
 
         // ...and the ladder leaves both row and file alone under pressure.
         let bus: Arc<dyn Bus> = Arc::new(nexus_bus::BroadcastBus::new(64));
-        let mut cursor = 0usize;
+        let mut cursor = EvictionCursor::default();
         evict_one(&store, &clips_dir, &bus, &mut cursor)
             .await
             .unwrap();
@@ -2306,7 +2553,7 @@ mod tests {
     async fn evict_one_refuses_cold_only_clips() {
         let (store, _dir, clips_dir) = build_store_with_mixed_clips(3, 1, 0).await;
         let bus: Arc<dyn Bus> = Arc::new(nexus_bus::BroadcastBus::new(64));
-        let mut cursor = 0usize;
+        let mut cursor = EvictionCursor::default();
 
         // First pass: soft-evicts the one cold-replicated clip
         // (drops hot pointer; row stays).
@@ -2540,7 +2787,7 @@ mod tests {
             sample_interval: Duration::from_millis(20),
         };
         let bus: Arc<dyn Bus> = Arc::new(nexus_bus::BroadcastBus::new(64));
-        let mut cursor = 0usize;
+        let mut cursor = EvictionCursor::default();
         pressure_reclaim(&cfg, &store, &bus, &mut cursor, &mut String::new())
             .await
             .unwrap();
@@ -2578,7 +2825,7 @@ mod tests {
             sample_interval: Duration::from_millis(20),
         };
         let bus: Arc<dyn Bus> = Arc::new(nexus_bus::BroadcastBus::new(64));
-        let mut rr = 0usize;
+        let mut rr = EvictionCursor::default();
         let mut cur = String::new();
         assert!(pressure_reclaim(&cfg, &store, &bus, &mut rr, &mut cur)
             .await
@@ -2705,11 +2952,15 @@ mod tests {
             sample_interval: Duration::from_millis(20),
         };
         let bus: Arc<dyn Bus> = Arc::new(nexus_bus::BroadcastBus::new(64));
-        assert!(
-            pressure_reclaim(&cfg, &store, &bus, &mut 0usize, &mut String::new())
-                .await
-                .unwrap()
-        );
+        assert!(pressure_reclaim(
+            &cfg,
+            &store,
+            &bus,
+            &mut EvictionCursor::default(),
+            &mut String::new()
+        )
+        .await
+        .unwrap());
         assert!(!orphan.exists(), "orphan reclaimed in the first step");
         assert!(
             store

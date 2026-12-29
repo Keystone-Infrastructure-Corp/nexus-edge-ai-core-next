@@ -3297,7 +3297,7 @@ mod tests {
         *backend.first_put_hook.lock() = Some(Box::pin(async move {
             let bus: Arc<dyn nexus_bus::Bus> = Arc::new(nexus_bus::BroadcastBus::new(64));
             assert!(
-                !crate::storage_safety::evict_one(&evictor, &root, &bus, &mut 0)
+                !crate::storage_safety::evict_one(&evictor, &root, &bus, &mut Default::default())
                     .await
                     .unwrap(),
                 "pressure must not delete an owned upload"

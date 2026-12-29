@@ -1928,19 +1928,64 @@ impl Store {
         finished_before: DateTime<Utc>,
         hot_handles: &[String],
     ) -> Result<Option<ClipRow>, StoreError> {
-        let row = sqlx::query(&format!(
+        Ok(self
+            .pressure_hard_candidates(camera_id, finished_before, hot_handles, None, 1)
+            .await?
+            .pop())
+    }
+
+    /// Keyset pages let pressure skip owned/stale rows without starving a camera.
+    pub async fn pressure_hard_candidates(
+        &self,
+        camera_id: CameraId,
+        finished_before: DateTime<Utc>,
+        hot_handles: &[String],
+        after: Option<(DateTime<Utc>, ClipId)>,
+        limit: i64,
+    ) -> Result<Vec<ClipRow>, StoreError> {
+        let rows = sqlx::query(&format!(
             "{CLIP_SELECT_COLUMNS_BASE}
               WHERE camera_id = ?1 AND cold_handle IS NULL
                 AND ended_at <= ?2
                 AND hot_handle IN (SELECT value FROM json_each(?3))
-              ORDER BY started_at ASC, id ASC LIMIT 1"
+                AND (?4 IS NULL OR (started_at, id) > (?4, ?5))
+              ORDER BY started_at ASC, id ASC LIMIT ?6"
         ))
         .bind(camera_id)
         .bind(finished_before.to_rfc3339())
         .bind(serde_json::to_string(hot_handles)?)
-        .fetch_optional(&self.pool)
+        .bind(after.map(|(at, _)| at.to_rfc3339()))
+        .bind(after.map(|(_, id)| id))
+        .bind(limit.clamp(1, 128))
+        .fetch_all(&self.pool)
         .await?;
-        row.map(clip_row_from_row).transpose()
+        rows.into_iter().map(clip_row_from_row).collect()
+    }
+
+    /// Filter physical scope and completion grace before biggest-first ranking.
+    pub async fn pressure_quarantined_candidates(
+        &self,
+        finished_before: DateTime<Utc>,
+        hot_handles: &[String],
+        after: Option<(i64, ClipId)>,
+        limit: i64,
+    ) -> Result<Vec<ClipRow>, StoreError> {
+        let rows = sqlx::query(&format!(
+            "{CLIP_SELECT_COLUMNS_BASE}
+              WHERE cold_quarantined = 1 AND cold_handle IS NULL
+                AND ended_at <= ?1
+                AND hot_handle IN (SELECT value FROM json_each(?2))
+                AND (?3 IS NULL OR size_bytes < ?3 OR (size_bytes = ?3 AND id > ?4))
+              ORDER BY size_bytes DESC, id ASC LIMIT ?5"
+        ))
+        .bind(finished_before.to_rfc3339())
+        .bind(serde_json::to_string(hot_handles)?)
+        .bind(after.map(|(size, _)| size))
+        .bind(after.map(|(_, id)| id))
+        .bind(limit.clamp(1, 128))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(clip_row_from_row).collect()
     }
 
     /// A bounded page of redundant copies, globally oldest first. The caller
