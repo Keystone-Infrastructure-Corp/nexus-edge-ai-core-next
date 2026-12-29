@@ -270,6 +270,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0048_camera_cleanup",
         include_str!("../migrations/0048_camera_cleanup.sql"),
     ),
+    (
+        "0049_clip_reclaim_order",
+        include_str!("../migrations/0049_clip_reclaim_order.sql"),
+    ),
 ];
 
 #[derive(Debug, Error)]
