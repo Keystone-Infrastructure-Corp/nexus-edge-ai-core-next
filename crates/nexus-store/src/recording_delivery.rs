@@ -870,7 +870,11 @@ impl Store {
     /// The enrolled core's upload floor, for eviction accounting. A failed
     /// read applies no floor: a loss is over-reported, never hidden.
     pub(crate) async fn eviction_floor(&self) -> Option<String> {
-        match self.get_cloud_enrollment().await {
+        Self::eviction_floor_on(&self.pool).await
+    }
+
+    async fn eviction_floor_on<'e>(executor: impl sqlx::SqliteExecutor<'e>) -> Option<String> {
+        match Self::get_cloud_enrollment_on(executor).await {
             Ok(e) => e.map(|e| e.upload_floor().to_rfc3339()),
             Err(e) => {
                 tracing::warn!(error = %e, "recording delivery: enrollment read failed; no floor");
@@ -888,7 +892,8 @@ impl Store {
         conn: &mut SqliteConnection,
         camera_id: CameraId,
     ) -> Result<(), StoreError> {
-        let floor = self.eviction_floor().await;
+        // The writer must never wait for another pool connection.
+        let floor = Self::eviction_floor_on(&mut *conn).await;
         let now = Utc::now();
         let now_at = now.to_rfc3339_opts(SecondsFormat::Millis, true);
         for source in [RecordingSource::Ordinary, RecordingSource::Alert] {

@@ -247,15 +247,17 @@ impl Store {
         visual_prompt_id: VisualPromptId,
     ) -> Result<(), VisualPromptError> {
         let res = sqlx::query(
-            "INSERT OR IGNORE INTO camera_visual_prompts (camera_id, visual_prompt_id)
-             VALUES (?, ?)",
+            "INSERT INTO camera_visual_prompts (camera_id, visual_prompt_id)
+             SELECT id, ?2 FROM cameras WHERE id = ?1 AND deleted = 0",
         )
         .bind(camera_id)
         .bind(visual_prompt_id)
         .execute(&self.pool)
         .await;
         match res {
+            Ok(result) if result.rows_affected() == 0 => Err(VisualPromptError::NotFound),
             Ok(_) => Ok(()),
+            Err(sqlx::Error::Database(db)) if db.is_unique_violation() => Ok(()),
             Err(sqlx::Error::Database(db)) if is_foreign_key_violation(&*db) => {
                 // Either the camera or the visual prompt doesn't exist.
                 // The handler verifies both ids before calling, so this
@@ -276,7 +278,7 @@ impl Store {
     ) -> Result<(), VisualPromptError> {
         let res = sqlx::query(
             "DELETE FROM camera_visual_prompts
-             WHERE camera_id = ? AND visual_prompt_id = ?",
+             WHERE camera_id = ? AND visual_prompt_id = ? AND camera_id NOT IN deleted_cameras",
         )
         .bind(camera_id)
         .bind(visual_prompt_id)

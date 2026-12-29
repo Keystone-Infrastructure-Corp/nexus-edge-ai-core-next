@@ -933,3 +933,68 @@ async fn cross_camera_window_read_seeks_the_captured_at_index() {
         "window read must not sort; the index is already in captured_at order: {detail}",
     );
 }
+
+/// BUG-427: independent camera and clip FKs allow legacy cross-camera
+/// links. Draining the clip must preserve the other camera's alert.
+#[tokio::test]
+async fn camera_cleanup_detaches_another_cameras_alert_and_preserves_its_delivery() {
+    let (store, _dir) = fresh_store().await;
+    store
+        .upsert_camera(&sample_camera(1, "front"))
+        .await
+        .unwrap();
+    store
+        .upsert_camera(&sample_camera(2, "back"))
+        .await
+        .unwrap();
+    let now = Utc::now();
+    let clip = store.open_clip(&sample_clip(1, now)).await.unwrap();
+    let mismatched = sample_motion_event(2, clip, 21, MotionEventKind::Born, now);
+    store.insert_motion_event(&mismatched).await.unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO alert_clips(id,camera_id,started_at,path) VALUES (9,1,CURRENT_TIMESTAMP,'a');
+         INSERT INTO events(event_id,camera_id,rule_id,label,severity,frame_id,captured_at,
+                            trace_id,payload_json,clip_id,alert_clip_id)
+         SELECT 'keep',2,'rule','car','info',1,CURRENT_TIMESTAMP,'trace','{}',id,9 FROM motion_clips;
+         INSERT INTO alert_sink_outbox(event_id,sink_id) VALUES ('keep','sink');"
+    ).execute(store.pool()).await.unwrap();
+
+    store.delete_camera(1).await.unwrap();
+    assert!(store.open_clip(&sample_clip(1, now)).await.is_err());
+    assert!(store
+        .insert_motion_event(&sample_motion_event(
+            1,
+            clip,
+            22,
+            MotionEventKind::Updated,
+            now
+        ))
+        .await
+        .is_err());
+    assert!(
+        store.insert_motion_event(&mismatched).await.is_err(),
+        "a late write linked new motion to a logically deleted clip"
+    );
+    assert!(store.link_event_to_clip("keep", clip).await.is_err());
+    assert!(store.link_event_alert_clip("keep", 9).await.is_err());
+
+    while store.cleanup_camera_batch().await.unwrap() {}
+    let links: (i64, Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT camera_id, clip_id, alert_clip_id FROM events WHERE event_id='keep'",
+    )
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(links, (2, None, None));
+    assert_eq!(store.outbox_for_event("keep").await.unwrap().len(), 1);
+    assert!(store
+        .list_motion_events_for_clip(clip)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(sqlx::query("PRAGMA foreign_key_check")
+        .fetch_all(store.pool())
+        .await
+        .unwrap()
+        .is_empty());
+}

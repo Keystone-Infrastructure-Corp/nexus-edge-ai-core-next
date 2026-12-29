@@ -268,11 +268,23 @@ async fn deleting_camera_cascades_attachment_only() {
         .await
         .expect("attach");
 
-    // Cascade the camera away.
+    store
+        .attach_camera_visual_prompt(1, id)
+        .await
+        .expect("idempotent reattach");
     store.delete_camera(1).await.expect("delete camera");
 
-    // The visual prompt row survives — and now lists zero
-    // attachments because the join was cascaded.
+    // The physical join still exists until cleanup. Neither operation may
+    // treat a pending camera as live or expose a database error to HTTP.
+    let attach = store.attach_camera_visual_prompt(1, id).await;
+    let detach = store.detach_camera_visual_prompt(1, id).await;
+    assert!(
+        matches!(attach, Err(VisualPromptError::NotFound))
+            && matches!(detach, Err(VisualPromptError::NotFound)),
+        "pending camera: attach {attach:?}, detach {detach:?}"
+    );
+
+    // The visual prompt row survives with zero visible attachments.
     let list = store.list_visual_prompts().await.expect("list");
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].id, id);

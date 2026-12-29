@@ -134,6 +134,12 @@ impl Store {
     ///
     /// Returns [`crate::StoreError::Sqlx`] on database failure.
     pub async fn get_cloud_enrollment(&self) -> Result<Option<CloudEnrollment>, crate::StoreError> {
+        Self::get_cloud_enrollment_on(&self.pool).await
+    }
+
+    pub(crate) async fn get_cloud_enrollment_on<'e>(
+        executor: impl sqlx::SqliteExecutor<'e>,
+    ) -> Result<Option<CloudEnrollment>, crate::StoreError> {
         let row = sqlx::query(
             r#"
             SELECT core_id, gateway_url, cert_pem, private_key_pem,
@@ -145,7 +151,7 @@ impl Store {
              WHERE id = 1
             "#,
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(executor)
         .await?;
         let Some(row) = row else { return Ok(None) };
         let enrolled_at_str: String = row.try_get("enrolled_at")?;

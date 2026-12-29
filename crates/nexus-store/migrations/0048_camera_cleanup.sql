@@ -21,8 +21,11 @@ CREATE VIEW active_camera_visual_prompts AS SELECT * FROM camera_visual_prompts
 CREATE TRIGGER guard_motion_clip BEFORE INSERT ON motion_clips
 WHEN NEW.camera_id IN deleted_cameras
 BEGIN SELECT RAISE(ABORT, 'deleted camera'); END;
+-- Camera and clip are independent foreign keys. A stale clip id must
+-- not replenish a cleanup batch even when the supplied camera is live.
 CREATE TRIGGER guard_motion_event BEFORE INSERT ON motion_events
 WHEN NEW.camera_id IN deleted_cameras
+  OR (SELECT camera_id FROM motion_clips WHERE id = NEW.clip_id) IN deleted_cameras
 BEGIN SELECT RAISE(ABORT, 'deleted camera'); END;
 CREATE TRIGGER guard_alert_clip BEFORE INSERT ON alert_clips
 WHEN NEW.camera_id IN deleted_cameras

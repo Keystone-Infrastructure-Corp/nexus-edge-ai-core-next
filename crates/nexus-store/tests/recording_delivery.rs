@@ -1640,3 +1640,41 @@ async fn recording_delivery_counts_an_unknown_delivered_size_explicitly() {
         (0, 1)
     );
 }
+
+/// BUG-427: waiting for another connection while holding the only SQLite
+/// writer blocks every other mutation until the pool acquisition times out.
+#[tokio::test]
+async fn camera_delete_reads_the_upload_floor_on_its_own_connection() {
+    let (store, _dir) = fresh_store().await;
+    let now = Utc::now();
+    enroll(&store, now).await;
+    closed_clip(&store, 1, now - Duration::hours(3), 111, true).await;
+    let eligible = closed_clip(&store, 1, now - Duration::hours(1), 222, true).await;
+
+    let mut held = Vec::new();
+    for _ in 1..store.pool().options().get_max_connections() {
+        held.push(store.pool().acquire().await.unwrap());
+    }
+    let mut tx = store.begin_tx().await.unwrap();
+    // Only the delete's own transaction can see this replay cutoff.
+    sqlx::query("UPDATE cloud_enrollment SET attach_replay_after = ?")
+        .bind((now - Duration::hours(2)).to_rfc3339())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        store.delete_camera_tx(&mut tx, 1),
+    )
+    .await
+    .expect("camera delete waited on the exhausted pool while holding the writer")
+    .unwrap();
+    Store::commit_tx(tx).await.unwrap();
+    drop(held);
+
+    let losses: Vec<i64> = sqlx::query_scalar("SELECT clip_id FROM motion_clip_evictions")
+        .fetch_all(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(losses, vec![eligible]);
+}

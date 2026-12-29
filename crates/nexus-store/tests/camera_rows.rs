@@ -344,7 +344,10 @@ async fn deleting_camera_reserves_its_id_and_hides_history_until_cleanup() {
     cfg.cameras = vec![camera(2)];
     store.seed_from_config_if_empty(&cfg).await.unwrap();
     assert!(
-        store.upsert_camera(&camera(2)).await.is_err(),
+        matches!(
+            store.upsert_camera(&camera(2)).await,
+            Err(nexus_store::StoreError::NotFound(_))
+        ),
         "pending id was resurrected"
     );
     assert_eq!(store.list_cameras().await.unwrap().len(), 1);
