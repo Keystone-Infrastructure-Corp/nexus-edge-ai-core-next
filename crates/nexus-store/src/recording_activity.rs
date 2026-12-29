@@ -346,6 +346,7 @@ mod tests {
         Store {
             pool,
             delivery: Default::default(),
+            clip_operations: Default::default(),
         }
     }
 

@@ -37,7 +37,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use chrono::Utc;
 use nexus_bus::{topic, Bus, BusExt};
-use nexus_pipeline::{ClipRecorder, MAX_CLIP_DURATION_MS};
+use nexus_pipeline::ClipRecorder;
 use nexus_store::Store;
 use nexus_types::CameraId;
 use serde::{Deserialize, Serialize};
@@ -49,28 +49,8 @@ use tracing::{debug, error, info, warn};
 /// dip back under the threshold.
 pub const HYSTERESIS_PCT: u8 = 5;
 
-/// How long past `MAX_CLIP_DURATION_MS` an un-closed clip row must sit
-/// before hard-eviction treats it as crash-abandoned rather than live.
-///
-/// The eviction ladder must never cascade-delete a clip the recorder is
-/// still writing — doing so strands the supervisor's `ClipHandle` and
-/// every subsequent `insert_motion_event` fails the `motion_events.clip_id`
-/// foreign key until the next rotation (BUG-170). But "still open" is
-/// inferred from `ended_at IS NULL`, and a hard kill mid-clip leaves that
-/// NULL forever, so an unconditional guard would make those rows
-/// permanently undeletable and could wedge a full disk.
-///
-/// The rotation bound is the discriminator. The supervisor rotates a
-/// clip once a frame arrives more than `MAX_CLIP_DURATION_MS` after it
-/// opened, so an un-closed row older than that by a wide margin has no
-/// recorder behind it. That cap lives in the frame loop rather than on a
-/// timer, so it only advances when frames do — a source that goes silent
-/// is caught separately by the RTSP stall timeout, which tears the camera
-/// task down and closes the clip on the way out. 2x is the margin for the
-/// slack that remains: a supervisor mid-close (finalise + fsync + rename
-/// on a loaded box) when the sweep samples it, or one frame iteration
-/// running long behind the SQLite writer lock.
-const ABANDONED_CLIP_GRACE_MS: i64 = 2 * MAX_CLIP_DURATION_MS;
+/// Upload lag does not make recently finished footage disposable, even in panic.
+const FINISHED_CLIP_GRACE_MINUTES: i64 = 30;
 
 /// Under disk pressure the rolling host-metrics buffer is coarsened
 /// hard: everything older than this is dropped outright (vs the
@@ -615,8 +595,8 @@ async fn run_pressure_oneshot(store: &Arc<Store>) {
 ///      delivery-drained gate still protects in-flight evidence.
 ///   2. Orphaned alert snapshots — the event was already
 ///      cascade-deleted, so the `<event_id>.jpg` is dead weight.
-///   3. Quarantined / corrupt clips — biggest byte-explosion first.
-///   4. Motion footage — the existing soft→hard `evict_one` path.
+///   3. Redundant motion copies — globally oldest first.
+///   4. Grace-eligible unique footage — corrupt first, then round-robin.
 ///
 /// Returns `Ok(true)` if this step reclaimed something (so the caller
 /// can immediately take another step), `Ok(false)` when every tier is
@@ -666,51 +646,7 @@ async fn pressure_reclaim(
         }
     }
 
-    // Tier 3 — quarantined / corrupt clips, biggest first.
-    if let Some(clip) = store.find_largest_quarantined_hot_clip().await? {
-        // Metadata FIRST (cascade removes motion_events + linked
-        // events), then unlink the hot file — mirrors evict_one's
-        // hard-evict ordering.
-        let deleted = store.cascade_delete_clip_metadata(clip.id).await?;
-        // A counter failure must not stop the unlink below.
-        if deleted.held {
-            if let Err(e) = store
-                .record_held_pressure_delete(deleted.camera_id, Utc::now())
-                .await
-            {
-                warn!(clip_id = clip.id, error = %e, "pressure: held delete not counted");
-            }
-        }
-        if let Some(hot_path) = clip.hot_path.as_deref() {
-            let abs = cfg.clips_dir.join(hot_path);
-            match tokio::fs::remove_file(&abs).await {
-                Ok(()) => debug!(clip_id = clip.id, "pressure: quarantined clip file removed"),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => warn!(
-                    clip_id = clip.id, error = %e,
-                    "pressure: quarantined clip unlink failed; orphan scan will reap"
-                ),
-            }
-            crate::retention::remove_stills(&abs).await;
-        }
-        let payload = serde_json::json!({
-            "clip_id": clip.id,
-            "camera_id": clip.camera_id,
-            "freed_bytes": clip.size_bytes,
-            "reason": "quarantined",
-        });
-        if let Err(e) = bus.publish(topic::CLIP_HARD_EVICTED, &payload).await {
-            warn!(error = %e, "publish CLIP_HARD_EVICTED failed");
-        }
-        info!(
-            clip_id = clip.id,
-            freed_bytes = clip.size_bytes,
-            "pressure: hard-evicted quarantined corrupt clip"
-        );
-        return Ok(true);
-    }
-
-    // Tier 4 — motion footage (LAST resort).
+    // Redundant motion copies precede every destructive motion cleanup.
     evict_one(store, &cfg.clips_dir, bus, rr_cursor).await
 }
 
@@ -851,227 +787,240 @@ async fn reap_orphan_chunk(
     Ok(reclaimed)
 }
 
-/// Per-camera round-robin: walk the camera list once, picking the
-/// next camera that still has an evictable clip. M2.2 splits this
-/// into a two-pass strategy:
-///
-/// **Pass 1 (soft-evict).** For the chosen camera, look up
-/// [`Store::find_soft_evict_candidate`] — the oldest clip that has
-/// BOTH a hot pointer AND a cold pointer. If found, drop the hot
-/// copy: file unlink FIRST (so a crash can never leave the row
-/// pointing at a freed inode that's been reallocated), then
-/// [`Store::clear_hot_pointer`] which uses a WHERE-guard to atomic
-/// update only if `cold_handle IS NOT NULL`. Emit
-/// [`topic::CLIP_HOT_EVICTED`]. The row + cold pointer + linked
-/// motion_events all stay intact — playback keeps working from
-/// cold via the future Phase 4 streaming path.
-///
-/// **Pass 2 (hard-evict, fallback).** If no soft candidate exists
-/// for that camera, fall back to
-/// [`Store::find_hard_evict_candidate`] which yields the oldest
-/// clip that was NEVER cold-replicated. This goes through the M2.1
-/// metadata-FIRST cascade-delete path so motion_events + linked
-/// `events` rows tear down with the clip. Emit
-/// [`topic::CLIP_HARD_EVICTED`].
-///
-/// **In-flight clips are never hard-evicted.** Panic mode stops new
-/// clips from opening but the ones already recording keep writing, and
-/// they carry `cold_handle IS NULL` until they close — which used to
-/// make them prime hard-evict candidates and cascade-deleted the row a
-/// running supervisor still held (BUG-170). The candidate query now
-/// skips rows with `ended_at IS NULL` unless they started more than
-/// [`ABANDONED_CLIP_GRACE_MS`] ago, which keeps crash-orphaned rows
-/// reclaimable.
-///
-/// **Cold-replicated clips are undeletable.** The hard-evict
-/// candidate's `cold_handle IS NULL` guard makes this structural:
-/// once a clip lives on cold, only the soft path can touch it from
-/// the safety floor, and the soft path leaves cold alone. Operator
-/// intervention via the admin API is the only way to reclaim cold.
-///
-/// Returns `Ok(true)` if a clip was evicted this call, `Ok(false)`
-/// when every camera was empty or cold-only (nothing reclaimable).
-async fn evict_one(
+/// Global oldest-first redundant copies, then last-resort hard round-robin.
+pub(crate) async fn evict_one(
     store: &Arc<Store>,
     clips_dir: &Path,
     bus: &Arc<dyn Bus>,
     rr_cursor: &mut usize,
 ) -> anyhow::Result<bool> {
-    let cams: Vec<CameraId> = store.cameras_with_clips().await?;
-    if cams.is_empty() {
-        return Ok(false);
-    }
-    let n = cams.len();
-    for offset in 0..n {
-        let idx = (*rr_cursor + offset) % n;
-        let cam = cams[idx];
-
-        // ----- Pass 1: soft-evict (hot drop, cold preserved) -----
-        if let Some(clip) = store.find_soft_evict_candidate(cam).await? {
-            let hot_path = match clip.hot_path.as_deref() {
-                Some(p) => p,
-                None => {
-                    // Defensive: the soft-candidate query already
-                    // filters on hot_handle IS NOT NULL, so this
-                    // arm shouldn't fire. Fall through to Pass 2
-                    // for the same camera.
-                    debug!(
-                        camera_id = cam,
-                        clip_id = clip.id,
-                        "soft candidate had no hot_path; skipping"
-                    );
-                    return Ok(false);
-                }
-            };
-            let abs = clips_dir.join(hot_path);
-
-            // **File FIRST, DB SECOND.** Inverts the M2.1 ordering
-            // because the row must stay intact (cold pointer + the
-            // motion_events that hang off it). If the row update
-            // fails after the file unlink the next tick re-picks
-            // the same row and the unlink is a no-op (NotFound is
-            // not an error here); the row eventually clears.
-            match tokio::fs::remove_file(&abs).await {
-                Ok(()) => {
-                    debug!(
-                        camera_id = cam,
-                        clip_id = clip.id,
-                        path = %abs.display(),
-                        "soft-evict: hot file removed"
-                    );
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    debug!(
-                        camera_id = cam,
-                        clip_id = clip.id,
-                        "soft-evict: hot file already gone"
-                    );
-                }
-                Err(e) => {
-                    warn!(
-                        camera_id = cam,
-                        clip_id = clip.id,
-                        error = %e,
-                        path = %abs.display(),
-                        "soft-evict: remove_file failed; aborting this round (orphan-file scan will reap)"
-                    );
-                    *rr_cursor = idx + 1;
-                    return Ok(false);
-                }
+    let scope = PressureScope::new(store, clips_dir).await?;
+    // Bound stale-pointer cleanup so cancellation and free-space probes continue.
+    for _ in 0..128 {
+        let Some(clip) = store
+            .pressure_soft_candidates(&scope.handles, None, 1)
+            .await?
+            .pop()
+        else {
+            break;
+        };
+        let Ok(_guard) = store.clip_operation_lock(clip.id).try_write_owned() else {
+            return Ok(false);
+        };
+        let Some(current) = store.get_clip(clip.id).await? else {
+            continue;
+        };
+        if current.hot_path != clip.hot_path || current.cold_handle.is_none() {
+            continue;
+        }
+        let abs = scope.clip_path(&clip)?;
+        let bytes = match std::fs::metadata(&abs) {
+            Ok(meta) => meta.len(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(e.into()),
+        };
+        match tokio::fs::remove_file(&abs).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                warn!(clip_id = clip.id, camera_id = clip.camera_id, error = %e,
+                    path = %abs.display(), "soft-evict unlink blocked; preserving unique footage");
+                return Ok(false);
             }
-            crate::retention::remove_stills(&abs).await;
-
-            let n_cleared = store.clear_hot_pointer(clip.id).await?;
-            if n_cleared == 0 {
-                // WHERE-guard rejected (cold pointer disappeared
-                // between the find and the clear, or another
-                // soft-evict already ran). The unlink already
-                // happened so the orphan scan is the safety net.
-                warn!(
-                    camera_id = cam,
-                    clip_id = clip.id,
-                    "soft-evict: clear_hot_pointer rejected (cold pointer missing?); not emitting event"
-                );
-            } else {
-                let payload = serde_json::json!({
-                    "clip_id": clip.id,
-                    "camera_id": cam,
-                    "cold_handle": clip.cold_handle,
-                    "cold_path": clip.cold_path,
-                    "freed_bytes": clip.size_bytes,
-                });
-                if let Err(e) = bus.publish(topic::CLIP_HOT_EVICTED, &payload).await {
-                    warn!(error = %e, "publish CLIP_HOT_EVICTED failed");
-                }
+        }
+        crate::retention::remove_stills(&abs).await;
+        if store.clear_hot_pointer(clip.id).await? > 0 {
+            let payload = serde_json::json!({
+                "clip_id": clip.id, "camera_id": clip.camera_id,
+                "cold_handle": clip.cold_handle, "cold_path": clip.cold_path,
+                "freed_bytes": bytes,
+            });
+            if let Err(e) = bus.publish(topic::CLIP_HOT_EVICTED, &payload).await {
+                warn!(error = %e, "publish CLIP_HOT_EVICTED failed");
             }
-            *rr_cursor = idx + 1;
+        }
+        if bytes > 0 {
             return Ok(true);
         }
-
-        // ----- Pass 2: hard-evict (cascade-delete, no cold copy) -----
+    }
+    if !store
+        .pressure_soft_candidates(&scope.handles, None, 1)
+        .await?
+        .is_empty()
+    {
+        return Ok(true);
+    }
+    let cutoff = Utc::now() - chrono::Duration::minutes(FINISHED_CLIP_GRACE_MINUTES);
+    if let Some(clip) = store.find_largest_quarantined_hot_clip().await? {
+        if clip
+            .hot_handle
+            .as_ref()
+            .is_some_and(|h| scope.handles.contains(h))
+            && hard_evict(store, &scope, bus, &clip, cutoff, "quarantined").await?
+        {
+            return Ok(true);
+        }
+    }
+    let cams: Vec<CameraId> = store.cameras_with_clips().await?;
+    for offset in 0..cams.len() {
+        let idx = (*rr_cursor + offset) % cams.len();
         if let Some(clip) = store
-            .find_hard_evict_candidate(
-                cam,
-                Utc::now() - chrono::Duration::milliseconds(ABANDONED_CLIP_GRACE_MS),
-            )
+            .find_pressure_hard_candidate(cams[idx], cutoff, &scope.handles)
             .await?
         {
-            // Metadata FIRST (M2.1 ordering preserved for hard path).
-            let deleted = store.cascade_delete_clip_metadata(clip.id).await?;
-            // A counter failure must not stop the unlink below.
-            if deleted.held {
-                if let Err(e) = store
-                    .record_held_pressure_delete(deleted.camera_id, Utc::now())
-                    .await
-                {
-                    warn!(clip_id = clip.id, error = %e, "pressure: held delete not counted");
-                }
+            if hard_evict(store, &scope, bus, &clip, cutoff, "disk_pressure").await? {
+                *rr_cursor = idx + 1;
+                return Ok(true);
             }
-
-            // Then unlink the hot file. Hard-evict candidates always
-            // have a hot pointer because cold_handle IS NULL → they
-            // were never replicated → they must still be hot (the
-            // schema CHECK forbids "neither pointer set").
-            if let Some(hot_path) = clip.hot_path.as_deref() {
-                let abs = clips_dir.join(hot_path);
-                match tokio::fs::remove_file(&abs).await {
-                    Ok(()) => {
-                        debug!(
-                            camera_id = cam,
-                            clip_id = clip.id,
-                            path = %abs.display(),
-                            "hard-evict: clip file removed"
-                        );
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        debug!(
-                            camera_id = cam,
-                            clip_id = clip.id,
-                            "hard-evict: clip file already gone"
-                        );
-                    }
-                    Err(e) => {
-                        warn!(
-                            camera_id = cam,
-                            clip_id = clip.id,
-                            error = %e,
-                            path = %abs.display(),
-                            "hard-evict: remove_file failed; orphan-file scan will reap"
-                        );
-                    }
-                }
-                crate::retention::remove_stills(&abs).await;
-            } else {
-                debug!(
-                    camera_id = cam,
-                    clip_id = clip.id,
-                    "hard-evict: clip had no hot_path (already soft-evicted but cold gone?)"
-                );
-            }
-
-            let payload = serde_json::json!({
-                "clip_id": clip.id,
-                "camera_id": cam,
-                "freed_bytes": clip.size_bytes,
-            });
-            if let Err(e) = bus.publish(topic::CLIP_HARD_EVICTED, &payload).await {
-                warn!(error = %e, "publish CLIP_HARD_EVICTED failed");
-            }
-            *rr_cursor = idx + 1;
-            return Ok(true);
         }
-
-        // This camera has no soft AND no hard candidate — every
-        // remaining clip is cold-only (undeletable from the safety
-        // floor). Move on to the next camera in the round.
-        debug!(
-            camera_id = cam,
-            "evict_one: camera has no evictable clip (all remaining are cold-only)"
-        );
     }
-    // Nothing to evict (every camera was either empty or cold-only).
     *rr_cursor = rr_cursor.wrapping_add(1);
     Ok(false)
+}
+
+async fn hard_evict(
+    store: &Arc<Store>,
+    scope: &PressureScope,
+    bus: &Arc<dyn Bus>,
+    clip: &nexus_store::ClipRow,
+    cutoff: chrono::DateTime<Utc>,
+    reason: &str,
+) -> anyhow::Result<bool> {
+    let abs = scope.clip_path(clip)?;
+    let nexus_store::motion::PressureDelete::Deleted {
+        deleted,
+        guard: _guard,
+    } = store
+        .pressure_delete_clip(clip, cutoff, &scope.handles)
+        .await?
+    else {
+        return Ok(false);
+    };
+    if deleted.held {
+        if let Err(e) = store
+            .record_held_pressure_delete(deleted.camera_id, Utc::now())
+            .await
+        {
+            warn!(clip_id = clip.id, error = %e, "pressure: held delete not counted");
+        }
+    }
+    let bytes = std::fs::metadata(&abs).map(|m| m.len()).unwrap_or(0);
+    let freed = match tokio::fs::remove_file(&abs).await {
+        Ok(()) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => {
+            warn!(clip_id = clip.id, error = %e, "hard-evict unlink failed; orphan scan will reap");
+            0
+        }
+    };
+    crate::retention::remove_stills(&abs).await;
+    info!(
+        clip_id = clip.id,
+        camera_id = clip.camera_id,
+        reason,
+        age_seconds = (Utc::now() - clip.started_at).num_seconds(),
+        size_bytes = deleted.size_bytes,
+        freed_bytes = freed,
+        pressure = "below_low_watermark",
+        "pressure: hard-evicted unique clip"
+    );
+    let payload = serde_json::json!({
+        "clip_id": clip.id, "camera_id": clip.camera_id,
+        "freed_bytes": freed, "reason": reason,
+    });
+    if let Err(e) = bus.publish(topic::CLIP_HARD_EVICTED, &payload).await {
+        warn!(error = %e, "publish CLIP_HARD_EVICTED failed");
+    }
+    Ok(true)
+}
+
+/// Hot paths already include USB mount_relpath; never join a backend root twice.
+struct PressureScope {
+    root: PathBuf,
+    device: u64,
+    handles: Vec<String>,
+}
+
+impl PressureScope {
+    async fn new(store: &Store, clips_dir: &Path) -> anyhow::Result<Self> {
+        let root = std::fs::canonicalize(clips_dir)?;
+        let device = filesystem_device(&root)?;
+        let mut scope = Self {
+            root,
+            device,
+            handles: Vec::new(),
+        };
+        for backend in store.list_storage_backends().await? {
+            let path = match backend.kind.as_str() {
+                "local" => scope.root.clone(),
+                "usb" => {
+                    let cfg: serde_json::Value = serde_json::from_str(&backend.config_json)?;
+                    let rel = cfg["mount_relpath"]
+                        .as_str()
+                        .ok_or_else(|| anyhow::anyhow!("USB backend has no mount_relpath"))?;
+                    scope.relative_path(rel)?
+                }
+                _ => continue,
+            };
+            match filesystem_device(&path) {
+                Ok(dev) if dev == device => scope.handles.push(backend.handle),
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(scope)
+    }
+
+    fn relative_path(&self, rel: &str) -> anyhow::Result<PathBuf> {
+        anyhow::ensure!(
+            !rel.is_empty()
+                && Path::new(rel)
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_))),
+            "unsafe hot path"
+        );
+        Ok(self.root.join(rel))
+    }
+
+    fn clip_path(&self, clip: &nexus_store::ClipRow) -> anyhow::Result<PathBuf> {
+        let path = self.relative_path(
+            clip.hot_path
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("missing hot path"))?,
+        )?;
+        let mut ancestor = path.as_path();
+        loop {
+            match std::fs::canonicalize(ancestor) {
+                Ok(real) => {
+                    anyhow::ensure!(real.starts_with(&self.root), "hot path escapes clip root");
+                    anyhow::ensure!(
+                        filesystem_device(&real)? == self.device,
+                        "hot path is on another filesystem"
+                    );
+                    return Ok(path);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    ancestor = ancestor.parent().ok_or(e)?;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn filesystem_device(path: &Path) -> std::io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(std::fs::metadata(path)?.dev())
+}
+
+#[cfg(not(unix))]
+fn filesystem_device(_path: &Path) -> std::io::Result<u64> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "filesystem identity unavailable",
+    ))
 }
 
 #[cfg(test)]
@@ -1243,10 +1192,10 @@ mod tests {
         let bus: Arc<dyn Bus> = Arc::new(BroadcastBus::new(64));
 
         // Seed two clips so eviction has something to chew on.
-        let _id1 = store
+        let id1 = store
             .open_clip(&NewClip {
                 camera_id: 1,
-                started_at: chrono::Utc::now() - chrono::Duration::minutes(10),
+                started_at: chrono::Utc::now() - chrono::Duration::hours(2),
                 hot_path: "cam1/oldest.mp4".into(),
                 codec: "stub".into(),
                 container: "mp4".into(),
@@ -1256,10 +1205,10 @@ mod tests {
             })
             .await
             .unwrap();
-        let _id2 = store
+        let id2 = store
             .open_clip(&NewClip {
                 camera_id: 1,
-                started_at: chrono::Utc::now() - chrono::Duration::minutes(5),
+                started_at: chrono::Utc::now() - chrono::Duration::hours(1),
                 hot_path: "cam1/newer.mp4".into(),
                 codec: "stub".into(),
                 container: "mp4".into(),
@@ -1269,6 +1218,21 @@ mod tests {
             })
             .await
             .unwrap();
+        for id in [id1, id2] {
+            store
+                .close_clip(
+                    id,
+                    &nexus_store::ClipClose {
+                        ended_at: Utc::now() - chrono::Duration::minutes(45),
+                        duration_ms: 1_000,
+                        size_bytes: 1,
+                        hot_path: None,
+                        sha256: Some("ab".repeat(32)),
+                    },
+                )
+                .await
+                .unwrap();
+        }
         // Materialise the on-disk files so the eviction's
         // remove_file actually has a target.
         tokio::fs::create_dir_all(clips_dir.join("cam1"))
@@ -1378,7 +1342,7 @@ mod tests {
         );
         let clips_dir = dir.path().join("clips");
         tokio::fs::create_dir_all(&clips_dir).await.unwrap();
-        let now = chrono::Utc::now();
+        let now = chrono::Utc::now() - chrono::Duration::hours(1);
         for (cam_id, count) in seeds {
             store
                 .upsert_camera(&CameraConfig {
@@ -1831,7 +1795,7 @@ mod tests {
         tokio::fs::create_dir_all(clips_dir.join(format!("{cam}")))
             .await
             .unwrap();
-        let now = chrono::Utc::now();
+        let now = chrono::Utc::now() - chrono::Duration::hours(1);
         let total = cold_count + hot_only_count;
         // Order them oldest-first so the cold-replicated ones are
         // the OLDEST — matching the natural replicator ordering
@@ -1885,6 +1849,179 @@ mod tests {
             }
         }
         (store, dir, clips_dir)
+    }
+
+    #[tokio::test]
+    async fn global_soft_eviction_precedes_every_camera_hard_candidate() {
+        for first_uploaded in [false, true] {
+            let (store, _dir, clips_dir) = build_store_with_mixed_clips(
+                1,
+                usize::from(first_uploaded),
+                usize::from(!first_uploaded),
+            )
+            .await;
+            sqlx::query("UPDATE motion_clips SET started_at = ?1, ended_at = ?1 WHERE id = 1")
+                .bind((Utc::now() - chrono::Duration::minutes(1)).to_rfc3339())
+                .execute(store.pool())
+                .await
+                .unwrap();
+            let mut camera = store.list_cameras().await.unwrap().remove(0);
+            camera.id = 2;
+            store.upsert_camera(&camera).await.unwrap();
+            let old = store
+                .open_clip(&NewClip {
+                    camera_id: 2,
+                    started_at: Utc::now() - chrono::Duration::days(5),
+                    hot_path: "old.mp4".into(),
+                    codec: "stub".into(),
+                    container: "mp4".into(),
+                    hot_handle: "local".into(),
+                    frame_width: 960,
+                    frame_height: 540,
+                })
+                .await
+                .unwrap();
+            store
+                .mark_cold_replicated(
+                    old,
+                    &ClipColdMark {
+                        cold_handle: "lan-test".into(),
+                        cold_path: "old.mp4".into(),
+                        cold_uploaded_at: Utc::now(),
+                    },
+                )
+                .await
+                .unwrap();
+            tokio::fs::write(clips_dir.join("old.mp4"), b"old")
+                .await
+                .unwrap();
+            let bus: Arc<dyn Bus> = Arc::new(nexus_bus::BroadcastBus::new(64));
+            assert!(evict_one(&store, &clips_dir, &bus, &mut 0).await.unwrap());
+            assert!(
+                store
+                    .get_clip(old)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .hot_path
+                    .is_none(),
+                "global oldest uploaded clip must be evicted first"
+            );
+            assert!(store.get_clip(1).await.unwrap().unwrap().hot_path.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn soft_unlink_failure_blocks_hard_loss() {
+        let (store, _dir, clips_dir) = build_store_with_mixed_clips(1, 1, 1).await;
+        let path = clips_dir.join("1/clip_0000.mp4");
+        tokio::fs::remove_file(&path).await.unwrap();
+        tokio::fs::create_dir(&path).await.unwrap();
+        let bus: Arc<dyn Bus> = Arc::new(nexus_bus::BroadcastBus::new(64));
+        assert!(!evict_one(&store, &clips_dir, &bus, &mut 0).await.unwrap());
+        assert!(store.get_clip(1).await.unwrap().unwrap().hot_path.is_some());
+        assert!(store.get_clip(2).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn missing_soft_file_clears_pointer_and_continues_to_next_redundant_copy() {
+        let (store, _dir, clips_dir) = build_store_with_mixed_clips(1, 2, 1).await;
+        tokio::fs::remove_file(clips_dir.join("1/clip_0000.mp4"))
+            .await
+            .unwrap();
+        let bus: Arc<dyn Bus> = Arc::new(nexus_bus::BroadcastBus::new(64));
+        assert!(evict_one(&store, &clips_dir, &bus, &mut 0).await.unwrap());
+        for id in [1, 2] {
+            let row = store.get_clip(id).await.unwrap().unwrap();
+            assert!(row.hot_path.is_none());
+            assert!(row.cold_path.is_some());
+        }
+        assert!(store.get_clip(3).await.unwrap().is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn another_filesystem_does_not_supply_or_block_local_reclaim() {
+        let (store, _dir, clips_dir) = build_store_with_mixed_clips(1, 0, 1).await;
+        assert_ne!(
+            filesystem_device(&clips_dir).unwrap(),
+            filesystem_device(Path::new("/dev")).unwrap()
+        );
+        tokio::fs::create_dir_all(clips_dir.join("usb"))
+            .await
+            .unwrap();
+        std::os::unix::fs::symlink("/dev", clips_dir.join("usb/foreign")).unwrap();
+        store
+            .upsert_storage_backend("usb-foreign", "usb", r#"{"mount_relpath":"usb/foreign"}"#)
+            .await
+            .unwrap();
+        let id = store
+            .open_clip(&NewClip {
+                camera_id: 1,
+                started_at: Utc::now() - chrono::Duration::days(5),
+                hot_path: format!(
+                    "usb/foreign/nexus-test-nonexistent-{}.mp4",
+                    uuid::Uuid::now_v7()
+                ),
+                hot_handle: "usb-foreign".into(),
+                codec: "stub".into(),
+                container: "mp4".into(),
+                frame_width: 960,
+                frame_height: 540,
+            })
+            .await
+            .unwrap();
+        store
+            .mark_cold_replicated(
+                id,
+                &ClipColdMark {
+                    cold_handle: "lan-test".into(),
+                    cold_path: "foreign.mp4".into(),
+                    cold_uploaded_at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+        let bus: Arc<dyn Bus> = Arc::new(nexus_bus::BroadcastBus::new(64));
+        assert!(evict_one(&store, &clips_dir, &bus, &mut 0).await.unwrap());
+        assert!(store.get_clip(1).await.unwrap().is_none());
+        assert!(store
+            .get_clip(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .hot_path
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn pressure_refuses_a_hot_path_outside_the_clip_root() {
+        let (store, dir, clips_dir) = build_store_with_mixed_clips(1, 1, 0).await;
+        let outside = dir.path().join("outside.mp4");
+        tokio::fs::write(&outside, b"keep").await.unwrap();
+        sqlx::query("UPDATE motion_clips SET hot_path = '../outside.mp4' WHERE id = 1")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let bus: Arc<dyn Bus> = Arc::new(nexus_bus::BroadcastBus::new(64));
+        assert!(evict_one(&store, &clips_dir, &bus, &mut 0).await.is_err());
+        assert!(outside.exists(), "unsafe paths must never be unlinked");
+    }
+
+    #[tokio::test]
+    async fn pressure_preserves_just_finished_clips() {
+        let (store, _dir, clips_dir) = build_store_with_mixed_clips(1, 0, 1).await;
+        sqlx::query("UPDATE motion_clips SET ended_at = ? WHERE id = 1")
+            .bind(Utc::now().to_rfc3339())
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let bus: Arc<dyn Bus> = Arc::new(nexus_bus::BroadcastBus::new(64));
+        assert!(
+            !evict_one(&store, &clips_dir, &bus, &mut 0).await.unwrap(),
+            "finished clips need thirty minutes before unique footage destruction"
+        );
+        assert!(store.get_clip(1).await.unwrap().is_some());
     }
 
     /// SPEC-202 — a hard evict of a held clip is a pressure delete of a
@@ -1973,7 +2110,7 @@ mod tests {
         let clip_after = store
             .find_hard_evict_candidate(
                 1,
-                Utc::now() - chrono::Duration::milliseconds(ABANDONED_CLIP_GRACE_MS),
+                Utc::now() - chrono::Duration::minutes(FINISHED_CLIP_GRACE_MINUTES),
             )
             .await
             .unwrap()
@@ -2104,7 +2241,7 @@ mod tests {
             store
                 .find_hard_evict_candidate(
                     4,
-                    now - chrono::Duration::milliseconds(ABANDONED_CLIP_GRACE_MS)
+                    now - chrono::Duration::minutes(FINISHED_CLIP_GRACE_MINUTES)
                 )
                 .await
                 .unwrap()
@@ -2136,13 +2273,7 @@ mod tests {
             "evict_one must not unlink a clip that is still recording"
         );
 
-        // Crash-orphaned rows must NOT leak. A row left open well past
-        // the grace cannot still have a live recorder behind it, so it
-        // becomes reclaimable again and a full disk stays recoverable.
-        // Staged as a genuinely old row measured against the *production*
-        // cutoff, rather than by shifting the cutoff into the future, so
-        // this pins ABANDONED_CLIP_GRACE_MS itself and not just the
-        // predicate: a grace widened past 20 minutes fails here.
+        // Age alone cannot prove abandonment: task 3 reconciles previous-process rows.
         let orphan_rel = "4/orphan.mp4".to_string();
         store
             .open_clip(&NewClip {
@@ -2157,18 +2288,13 @@ mod tests {
             })
             .await
             .unwrap();
-        let orphan = store
-            .find_hard_evict_candidate(
-                4,
-                Utc::now() - chrono::Duration::milliseconds(ABANDONED_CLIP_GRACE_MS),
-            )
-            .await
-            .unwrap()
-            .expect("a clip abandoned past the grace must stay hard-evictable");
-        assert_eq!(
-            orphan.hot_path.as_deref(),
-            Some(orphan_rel.as_str()),
-            "the abandoned clip must be the candidate, never the live one"
+        assert!(
+            store
+                .find_hard_evict_candidate(4, Utc::now())
+                .await
+                .unwrap()
+                .is_none(),
+            "even an old open row needs ownership reconciliation"
         );
     }
 
@@ -2369,7 +2495,7 @@ mod tests {
     #[tokio::test]
     async fn pressure_reclaim_hard_evicts_quarantined_clip() {
         let (store, _dir, clips_dir) = build_store_with_mixed_clips(1, 0, 0).await;
-        let now = chrono::Utc::now();
+        let now = chrono::Utc::now() - chrono::Duration::hours(1);
         let rel = "1/quarantined.mp4".to_string();
         let id = store
             .open_clip(&NewClip {

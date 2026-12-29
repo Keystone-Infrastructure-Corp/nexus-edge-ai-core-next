@@ -311,6 +311,9 @@ pub struct Store {
     pool: SqlitePool,
     /// SPEC-090 accounting state that lives only in this process.
     delivery: Arc<recording_delivery::DeliveryState>,
+    clip_operations: Arc<
+        std::sync::Mutex<std::collections::HashMap<i64, std::sync::Weak<tokio::sync::RwLock<()>>>>,
+    >,
 }
 
 /// SPEC-089 — a new opaque `recording_policy_revision`: 32 hex digits of a
@@ -321,6 +324,22 @@ pub fn new_recording_policy_revision() -> String {
 }
 
 impl Store {
+    /// Shared ownership from recording/upload through completion. Destructive
+    /// cleanup takes an exclusive guard and keeps it through file removal.
+    pub fn clip_operation_lock(&self, id: i64) -> Arc<tokio::sync::RwLock<()>> {
+        let mut locks = self
+            .clip_operations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = locks.get(&id).and_then(std::sync::Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(tokio::sync::RwLock::new(()));
+        locks.insert(id, Arc::downgrade(&lock));
+        lock
+    }
+
     pub async fn open(cfg: &StoreConfig) -> Result<Self, StoreError> {
         // Strip leading `sqlite:` so SqliteConnectOptions::from_str-style parsing works.
         let url = cfg.url.trim_start_matches("sqlite:");
@@ -353,6 +372,7 @@ impl Store {
         Ok(Self {
             pool,
             delivery: Arc::default(),
+            clip_operations: Arc::default(),
         })
     }
 
