@@ -13507,6 +13507,34 @@ pub(crate) mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn camera_deletion_local_and_cloud_retries_audit_one_removal() {
+        let (state, store, _dir, _reg, _bus) = build_test_state(None).await;
+        store_default_camera(&store, true).await;
+        let id = store.list_cameras().await.unwrap()[0].id;
+        let app = super::router(state);
+        for prefix in ["/api/v1/admin", "/api/v1"] {
+            let mut req = Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("{prefix}/cameras/{id}"))
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(loopback_peer()));
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::NO_CONTENT);
+            assert!(store.list_cameras().await.unwrap().is_empty());
+        }
+        let audit = store
+            .list_audit_for_resource("camera", &id.to_string(), 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            audit.iter().filter(|e| e.action == "camera.delete").count(),
+            1,
+            "a retry must not record a second removal"
+        );
+    }
+
     /// While one camera's row cannot be read, an edit or a delete of another
     /// camera still records what that camera was before. The pre-state read
     /// needed every row, so while any one could not be read every camera
