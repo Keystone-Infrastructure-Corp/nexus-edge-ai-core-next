@@ -1978,6 +1978,12 @@ async fn commit_camera_write<G>(
             None,
         )
         .await;
+        if matches!(e, nexus_store::StoreError::NotFound(_)) {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "camera_cleanup_pending".into(),
+            ));
+        }
         return Err(e.into());
     }
     // SPEC-088 — every save is a request, so A→B→A saved before the next
@@ -2143,6 +2149,8 @@ async fn delete_camera(
     operator: crate::auth::require_role::OperatorContext,
 ) -> Result<StatusCode, ApiError> {
     let session = Some(operator.0);
+    // Keep the audit snapshot and removal ordered with saves and re-creation.
+    let saving = s.frame_stats.zone_application().saves().write().await;
     let before = s
         .store
         .list_readable_cameras()
@@ -2151,13 +2159,14 @@ async fn delete_camera(
         .and_then(|(all, _)| all.into_iter().find(|c| c.id == id));
     let before_str = before.as_ref().and_then(camera_audit_json);
     let resource_id = id.to_string();
-    // SPEC-088 — as `upsert_camera`: a re-create cannot commit before the
-    // registry forgot this camera.
-    let saving = s.frame_stats.zone_application().saves().write().await;
     // M6 Phase 4 Step 4.1 (tx-merge) — see upsert_camera.
-    let tx_res: Result<(), nexus_store::StoreError> = async {
+    let tx_res: Result<bool, nexus_store::StoreError> = async {
         let mut tx = s.store.begin_tx().await?;
-        s.store.delete_camera_tx(&mut tx, id).await?;
+        if !s.store.delete_camera_tx(&mut tx, id).await? {
+            // A retry after an ambiguous response must not audit a second removal.
+            nexus_store::Store::commit_tx(tx).await?;
+            return Ok(false);
+        }
         crate::auth::admin_audit::audit_admin_action_in_tx(
             &s.store,
             &mut tx,
@@ -2172,9 +2181,12 @@ async fn delete_camera(
         )
         .await?;
         nexus_store::Store::commit_tx(tx).await?;
-        Ok(())
+        Ok(true)
     }
     .await;
+    if let Ok(false) = tx_res {
+        return Ok(StatusCode::NO_CONTENT);
+    }
     if let Err(e) = tx_res {
         crate::auth::admin_audit::audit_admin_action(
             &s.store,
@@ -13533,6 +13545,71 @@ pub(crate) mod tests {
             1,
             "a retry must not record a second removal"
         );
+    }
+
+    #[tokio::test]
+    async fn camera_deletion_resumes_without_another_request_after_restart() {
+        use std::time::Duration;
+        let (state, store, dir, _reg, _bus) = build_test_state(None).await;
+        store_default_camera(&store, true).await;
+        let camera = store.list_cameras().await.unwrap().remove(0);
+        let id = camera.id;
+        sqlx::query(
+            "INSERT INTO motion_clips(camera_id, started_at, hot_handle, hot_path)
+             VALUES (?, CURRENT_TIMESTAMP, 'local', 'pending')",
+        )
+        .bind(id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let mut req = Request::builder()
+            .method(Method::DELETE)
+            .uri(format!("/api/v1/cameras/{id}"))
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(loopback_peer()));
+        let app = super::router(state);
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        drop(res);
+        // A stale client cannot recreate this ID while the old history drains.
+        let mut put = Request::builder()
+            .method(Method::PUT)
+            .uri(format!("/api/v1/cameras/{id}"))
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&camera).unwrap()))
+            .unwrap();
+        put.extensions_mut().insert(ConnectInfo(loopback_peer()));
+        let response = app.oneshot(put).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        store.pool().close().await;
+        let reopened = Arc::new(
+            Store::open(&StoreConfig {
+                url: format!("sqlite:{}", dir.path().join("nexus.db").display()),
+                seed_from_config: false,
+                ..StoreConfig::default()
+            })
+            .await
+            .unwrap(),
+        );
+        assert!(reopened.list_cameras().await.unwrap().is_empty());
+        let remaining = || {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM cameras WHERE id = ?")
+                .bind(id)
+                .fetch_one(reopened.pool())
+        };
+        assert_eq!(remaining().await.unwrap(), 1, "ID reserved until cleanup");
+        let task = tokio::spawn(crate::run_camera_cleanup(reopened.clone()));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while remaining().await.unwrap() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("startup must drain pending history without a new DELETE");
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(!reopened.cleanup_camera_batch().await.unwrap());
     }
 
     /// While one camera's row cannot be read, an edit or a delete of another
