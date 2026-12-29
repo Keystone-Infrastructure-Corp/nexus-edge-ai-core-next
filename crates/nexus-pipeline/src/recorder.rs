@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use nexus_store::{AlertClipId, ClipClose, ClipId, NewClip, Store};
+use nexus_store::{AlertClipId, ClipClose, ClipId, ClipUnlinkOutcome, NewClip, Store, StoreError};
 use nexus_types::{CameraId, CodecKind};
 use thiserror::Error;
 use tokio::fs;
@@ -558,6 +558,35 @@ pub fn effective_clips_dir(
     (clips_dir.to_path_buf(), "local".to_string())
 }
 
+pub(crate) async fn unlink_discarded_artifact(path: &Path) -> ClipUnlinkOutcome {
+    match fs::remove_file(path).await {
+        Ok(()) => ClipUnlinkOutcome::Removed,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ClipUnlinkOutcome::NotFound,
+        Err(e) => {
+            warn!(path = %path.display(), error = %e, "recorder: failed to unlink discarded artifact");
+            ClipUnlinkOutcome::Failed
+        }
+    }
+}
+
+/// A journal write may fail after metadata was deleted. Retry the actual unlink
+/// outcomes even when there is no row left to discard (including camera removal).
+pub(crate) async fn finish_discard(
+    store: &Store,
+    clip_id: ClipId,
+    media: ClipUnlinkOutcome,
+    stills: ClipUnlinkOutcome,
+) -> Result<(), StoreError> {
+    match store.discard_clip_metadata(clip_id).await {
+        Ok(()) | Err(StoreError::NotFound(_)) => {}
+        Err(e) => return Err(e),
+    }
+    store
+        .record_clip_unlink_outcome(clip_id, Some(media), Some(stills))
+        .await?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // StubClipRecorder
 // ---------------------------------------------------------------------------
@@ -602,8 +631,11 @@ pub struct StubClipRecorder {
     preferred_usb_label: PreferredUsbLabel,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct OpenState {
+    _ownership: tokio::sync::OwnedRwLockReadGuard<()>,
+    discard_media: Option<ClipUnlinkOutcome>,
+    discard_stills: Option<ClipUnlinkOutcome>,
     camera_id: CameraId,
     started_at: DateTime<Utc>,
     path: PathBuf,
@@ -725,11 +757,15 @@ impl ClipRecorder for StubClipRecorder {
             frame_width: args.frame_width,
             frame_height: args.frame_height,
         };
-        let clip_id = self.store.open_clip(&new).await?;
+        let mut open = self.open.lock().await;
+        let (clip_id, ownership) = self.store.open_owned_clip(&new).await?;
 
-        self.open.lock().await.insert(
+        open.insert(
             clip_id,
             OpenState {
+                _ownership: ownership,
+                discard_media: None,
+                discard_stills: None,
                 camera_id: args.camera_id,
                 started_at: args.started_at,
                 path,
@@ -748,11 +784,11 @@ impl ClipRecorder for StubClipRecorder {
     }
 
     async fn close(&self, handle: ClipHandle, args: ClipFinal) -> Result<ClipMeta, RecorderError> {
-        let state = self
-            .open
-            .lock()
-            .await
-            .remove(&handle.clip_id)
+        // Keep state registered across errors and caller cancellation so a later
+        // close can retry without exposing its file to destructive cleanup.
+        let mut open = self.open.lock().await;
+        let state = open
+            .get_mut(&handle.clip_id)
             .ok_or(RecorderError::UnknownClip(handle.clip_id))?;
 
         let duration_ms = (args.ended_at - state.started_at).num_milliseconds().max(0);
@@ -770,27 +806,36 @@ impl ClipRecorder for StubClipRecorder {
                 min_ms = MIN_CLIP_DURATION_MS,
                 "stub recorder: clip too short -- discarding (delete file + cascade-delete metadata)"
             );
-            if let Err(e) = fs::remove_file(&state.path).await {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    warn!(
-                        clip_id = handle.clip_id,
-                        path = %state.path.display(),
-                        error = %e,
-                        "stub recorder: failed to unlink discarded short clip"
-                    );
+            let media = match state.discard_media {
+                Some(outcome) => outcome,
+                None => {
+                    let outcome = unlink_discarded_artifact(&state.path).await;
+                    state.discard_media = Some(outcome);
+                    outcome
                 }
-            }
-            self.store.discard_clip_metadata(handle.clip_id).await?;
-            return Ok(ClipMeta {
+            };
+            let stills = match state.discard_stills {
+                Some(outcome) => outcome,
+                None => {
+                    let outcome =
+                        unlink_discarded_artifact(&crate::stills::stills_path(&state.path)).await;
+                    state.discard_stills = Some(outcome);
+                    outcome
+                }
+            };
+            finish_discard(&self.store, handle.clip_id, media, stills).await?;
+            let meta = ClipMeta {
                 clip_id: handle.clip_id,
                 camera_id: state.camera_id,
-                path: state.path,
+                path: state.path.clone(),
                 duration_ms,
                 size_bytes: 0,
                 codec: "stub".into(),
                 container: "mp4".into(),
                 discarded: true,
-            });
+            };
+            open.remove(&handle.clip_id);
+            return Ok(meta);
         }
 
         // Normal close path: rename the in-flight file to the final
@@ -802,6 +847,8 @@ impl ClipRecorder for StubClipRecorder {
             state.started_at,
             duration_ms,
         );
+        self.store
+            .register_owned_clip_path(handle.clip_id, clip_rel_path(&self.clips_dir, &final_abs));
         if let Err(e) = fs::rename(&state.path, &final_abs).await {
             warn!(
                 clip_id = handle.clip_id,
@@ -879,7 +926,7 @@ impl ClipRecorder for StubClipRecorder {
                 );
             }
         }
-        Ok(ClipMeta {
+        let meta = ClipMeta {
             clip_id: handle.clip_id,
             camera_id: state.camera_id,
             path: final_used,
@@ -888,7 +935,9 @@ impl ClipRecorder for StubClipRecorder {
             codec: "stub".into(),
             container: "mp4".into(),
             discarded: false,
-        })
+        };
+        open.remove(&handle.clip_id);
+        Ok(meta)
     }
 
     async fn inflight_size_bytes(&self, handle: ClipHandle) -> Option<u64> {
@@ -964,6 +1013,231 @@ mod tests {
             .unwrap();
         let clips_dir = dir.path().join("clips");
         (store, dir, clips_dir)
+    }
+
+    #[tokio::test]
+    async fn ownership_stub_protects_old_open_and_releases_after_close() {
+        let (store, _dir, clips_dir) = fresh_store_and_dir().await;
+        let rec = StubClipRecorder::new(store.clone(), clips_dir);
+        let started_at = Utc::now() - chrono::Duration::hours(1);
+        let handle = rec
+            .open(OpenClip {
+                camera_id: 1,
+                started_at,
+                frame_width: 960,
+                frame_height: 540,
+            })
+            .await
+            .unwrap();
+        assert!(
+            store
+                .clip_operation_lock(handle.clip_id)
+                .try_write_owned()
+                .is_err(),
+            "a live recorder must own its row beyond the abandonment margin"
+        );
+        rec.close(
+            handle,
+            ClipFinal {
+                ended_at: started_at + chrono::Duration::seconds(5),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(store
+            .clip_operation_lock(handle.clip_id)
+            .try_write_owned()
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn ownership_stub_failed_close_and_discard_retain_retryable_state() {
+        for seconds in [1, 5] {
+            let (store, _dir, clips_dir) = fresh_store_and_dir().await;
+            let rec = StubClipRecorder::new(store.clone(), clips_dir);
+            let started_at = Utc::now() - chrono::Duration::hours(1);
+            let handle = rec
+                .open(OpenClip {
+                    camera_id: 1,
+                    started_at,
+                    frame_width: 960,
+                    frame_height: 540,
+                })
+                .await
+                .unwrap();
+            if seconds == 1 {
+                fs::write(
+                    crate::stills::stills_path(&rec.clip_path(1, started_at)),
+                    b"stills",
+                )
+                .await
+                .unwrap();
+            }
+            let event = if seconds == 1 { "DELETE" } else { "UPDATE" };
+            store.pool().begin_with(format!("BEGIN; CREATE TRIGGER reject_finalization BEFORE {event} ON motion_clips BEGIN SELECT RAISE(FAIL, 'injected finalization failure'); END;"))
+                .await.unwrap().commit().await.unwrap();
+            let args = ClipFinal {
+                ended_at: started_at + chrono::Duration::seconds(seconds),
+            };
+            assert!(rec.close(handle, args.clone()).await.is_err());
+            assert!(
+                store
+                    .clip_operation_lock(handle.clip_id)
+                    .try_write_owned()
+                    .is_err(),
+                "failed close/discard must remain recorder-owned until retried"
+            );
+            store
+                .pool()
+                .begin_with("BEGIN; DROP TRIGGER reject_finalization;")
+                .await
+                .unwrap()
+                .commit()
+                .await
+                .unwrap();
+            let final_clip =
+                tokio::time::timeout(std::time::Duration::from_secs(2), rec.close(handle, args))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(final_clip.discarded, seconds == 1);
+            if seconds == 1 {
+                assert!(!crate::stills::stills_path(&final_clip.path).exists());
+                store.pool().begin_with(format!("BEGIN; CREATE TEMP TABLE check_discard (ok INTEGER CHECK(ok = 1)); INSERT INTO check_discard VALUES (COALESCE((SELECT media_unlink = 'removed' AND stills_unlink = 'removed' FROM motion_clip_deletions WHERE clip_id = {}), 0)); DROP TABLE check_discard;", handle.clip_id))
+                    .await.expect("actual discard outcomes must survive metadata retries").commit().await.unwrap();
+            }
+
+            assert!(store
+                .clip_operation_lock(handle.clip_id)
+                .try_write_owned()
+                .is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn ownership_discard_records_independent_unlink_failures() {
+        let (store, _dir, clips_dir) = fresh_store_and_dir().await;
+        let rec = StubClipRecorder::new(store.clone(), clips_dir);
+        let started_at = Utc::now();
+        let handle = rec
+            .open(OpenClip {
+                camera_id: 1,
+                started_at,
+                frame_width: 960,
+                frame_height: 540,
+            })
+            .await
+            .unwrap();
+        let path = rec.clip_path(1, started_at);
+        fs::remove_file(&path).await.unwrap();
+        fs::create_dir(&path).await.unwrap();
+        rec.close(
+            handle,
+            ClipFinal {
+                ended_at: started_at + chrono::Duration::seconds(1),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(path.is_dir());
+        store.pool().begin_with(format!("BEGIN; CREATE TEMP TABLE check_discard (ok INTEGER CHECK(ok = 1)); INSERT INTO check_discard VALUES (COALESCE((SELECT media_unlink = 'failed' AND stills_unlink = 'not_found' FROM motion_clip_deletions WHERE clip_id = {}), 0)); DROP TABLE check_discard;", handle.clip_id))
+            .await.expect("unlink failures must be distinct from absent stills").commit().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ownership_discard_retries_journal_after_metadata_was_deleted() {
+        let (store, _dir, clips_dir) = fresh_store_and_dir().await;
+        let rec = StubClipRecorder::new(store.clone(), clips_dir);
+        let started_at = Utc::now();
+        let handle = rec
+            .open(OpenClip {
+                camera_id: 1,
+                started_at,
+                frame_width: 960,
+                frame_height: 540,
+            })
+            .await
+            .unwrap();
+        store.pool().begin_with("BEGIN; CREATE TRIGGER reject_unlink_journal BEFORE UPDATE ON motion_clip_deletions WHEN NEW.unlink_updated_at IS NOT NULL BEGIN SELECT RAISE(ABORT, 'journal unavailable'); END;")
+            .await.unwrap().commit().await.unwrap();
+        let args = ClipFinal {
+            ended_at: started_at + chrono::Duration::seconds(1),
+        };
+        assert!(
+            rec.close(handle, args.clone()).await.is_err(),
+            "failed unlink journal must remain retryable"
+        );
+        assert!(store.get_clip(handle.clip_id).await.unwrap().is_none());
+        assert!(store
+            .clip_operation_lock(handle.clip_id)
+            .try_write_owned()
+            .is_err());
+        store
+            .pool()
+            .begin_with("BEGIN; DROP TRIGGER reject_unlink_journal;")
+            .await
+            .unwrap()
+            .commit()
+            .await
+            .unwrap();
+        rec.close(handle, args).await.unwrap();
+        store.pool().begin_with(format!("BEGIN; CREATE TEMP TABLE check_discard (ok INTEGER CHECK(ok = 1)); INSERT INTO check_discard VALUES (COALESCE((SELECT media_unlink = 'removed' AND stills_unlink = 'not_found' FROM motion_clip_deletions WHERE clip_id = {}), 0)); DROP TABLE check_discard;", handle.clip_id))
+            .await.expect("missing metadata must not bypass retained unlink outcomes").commit().await.unwrap();
+        assert!(store
+            .clip_operation_lock(handle.clip_id)
+            .try_write_owned()
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn ownership_stub_cancelled_close_retains_state_for_retry() {
+        let (store, _dir, clips_dir) = fresh_store_and_dir().await;
+        let rec = Arc::new(StubClipRecorder::new(store.clone(), &clips_dir));
+        let started_at = Utc::now() - chrono::Duration::hours(1);
+        let handle = rec
+            .open(OpenClip {
+                camera_id: 1,
+                started_at,
+                frame_width: 960,
+                frame_height: 540,
+            })
+            .await
+            .unwrap();
+        let held = store.begin_tx().await.unwrap();
+        let args = ClipFinal {
+            ended_at: started_at + chrono::Duration::seconds(5),
+        };
+        let closer = rec.clone();
+        let close_args = args.clone();
+        let task = tokio::spawn(async move { closer.close(handle, close_args).await });
+        let final_path = final_clip_path(&clips_dir, 1, started_at, 5000);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !final_path.exists() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(store
+            .clip_operation_lock(handle.clip_id)
+            .try_write_owned()
+            .is_err());
+        assert!(store.clip_path_is_owned(&clip_rel_path(&clips_dir, &final_path)));
+        held.rollback().await.unwrap();
+        rec.close(handle, args).await.unwrap();
+        assert!(store
+            .get_clip(handle.clip_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .ended_at
+            .is_some());
+        assert!(store
+            .clip_operation_lock(handle.clip_id)
+            .try_write_owned()
+            .is_ok());
     }
 
     #[tokio::test]

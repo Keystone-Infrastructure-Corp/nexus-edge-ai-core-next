@@ -296,6 +296,7 @@ pub struct GstClipRecorder {
 }
 
 struct OpenState {
+    ownership: tokio::sync::OwnedRwLockReadGuard<()>,
     health: RecordingAttempt,
     camera_id: CameraId,
     started_at: DateTime<Utc>,
@@ -367,7 +368,10 @@ struct PumpStats {
 enum FinalStep {
     /// A damaged clip's close carries its damage, written with it.
     Close(ClipClose, Option<ClipDamage>),
-    Discard,
+    Discard {
+        media: nexus_store::ClipUnlinkOutcome,
+        stills: nexus_store::ClipUnlinkOutcome,
+    },
 }
 
 impl FinalStep {
@@ -377,12 +381,15 @@ impl FinalStep {
             FinalStep::Close(close, Some(damage)) => {
                 store.close_damaged_clip(clip_id, close, damage).await
             }
-            FinalStep::Discard => store.discard_clip_metadata(clip_id).await,
+            FinalStep::Discard { media, stills } => {
+                crate::recorder::finish_discard(store, clip_id, *media, *stills).await
+            }
         }
     }
 }
 
 struct Unfinalized {
+    _ownership: tokio::sync::OwnedRwLockReadGuard<()>,
     camera_id: CameraId,
     step: FinalStep,
     /// Failed attempts, the close's included.
@@ -951,10 +958,12 @@ impl Writers {
         handle: ClipHandle,
         step: FinalStep,
         e: nexus_store::StoreError,
+        ownership: tokio::sync::OwnedRwLockReadGuard<()>,
     ) -> RecorderError {
         self.unfinalized.lock().insert(
             handle.clip_id,
             Unfinalized {
+                _ownership: ownership,
                 camera_id: handle.camera_id,
                 step: step.clone(),
                 attempts: 1,
@@ -1164,21 +1173,15 @@ impl Writers {
         // alert that fired meanwhile to this clip, and a cascade delete
         // would take them and their undelivered outbox rows with it.
         if empty_reason.is_some() || too_short {
-            if let Err(e) = fs::remove_file(&state.path).await {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    warn!(
-                        clip_id = handle.clip_id,
-                        path = %state.path.display(),
-                        error = %e,
-                        "gst recorder: failed to unlink discarded clip"
-                    );
-                }
-            }
-            if let Err(e) = self.store.discard_clip_metadata(handle.clip_id).await {
-                if !row_gone(&e, handle.clip_id, handle.camera_id) {
-                    failure.complete();
-                    return Err(self.unfinalized(handle, FinalStep::Discard, e));
-                }
+            let media = crate::recorder::unlink_discarded_artifact(&state.path).await;
+            let stills = crate::recorder::unlink_discarded_artifact(&crate::stills::stills_path(
+                &state.path,
+            ))
+            .await;
+            let step = FinalStep::Discard { media, stills };
+            if let Err(e) = step.run(&self.store, handle.clip_id).await {
+                failure.complete();
+                return Err(self.unfinalized(handle, step, e, state.ownership));
             }
             failure.complete();
             return Ok(ClipMeta {
@@ -1210,6 +1213,10 @@ impl Writers {
             state.camera_id,
             state.started_at,
             duration_ms,
+        );
+        self.store.register_owned_clip_path(
+            handle.clip_id,
+            crate::recorder::clip_rel_path(&self.clips_dir, &final_abs),
         );
         if let Err(e) = fs::rename(&state.path, &final_abs).await {
             warn!(
@@ -1322,7 +1329,7 @@ impl Writers {
             Err(e) if row_gone(&e, handle.clip_id, handle.camera_id) => true,
             Err(e) => {
                 failure.complete();
-                return Err(self.unfinalized(handle, step, e));
+                return Err(self.unfinalized(handle, step, e, state.ownership));
             }
         };
 
@@ -1601,8 +1608,8 @@ impl ClipRecorder for GstClipRecorder {
                 frame_width: args.frame_width,
                 frame_height: args.frame_height,
             };
-            let clip_id = match writers.store.open_clip(&new).await {
-                Ok(id) => id,
+            let (clip_id, ownership) = match writers.store.open_owned_clip(&new).await {
+                Ok(owned) => owned,
                 Err(e) => {
                     pump_handle.abort();
                     let _ = pipeline.set_state(gst::State::Null);
@@ -1629,6 +1636,7 @@ impl ClipRecorder for GstClipRecorder {
             writers.open.lock().await.insert(
                 clip_id,
                 OpenState {
+                    ownership,
                     health,
                     camera_id: args.camera_id,
                     started_at: args.started_at,
@@ -6182,8 +6190,8 @@ mod epoch_tests {
     ) -> (ClipHandle, PathBuf, gst::Pipeline) {
         let path = crate::recorder::inflight_clip_path(clips_dir, camera_id, started_at);
         fs::create_dir_all(path.parent().unwrap()).await.unwrap();
-        let clip_id = store
-            .open_clip(&NewClip {
+        let (clip_id, ownership) = store
+            .open_owned_clip(&NewClip {
                 camera_id,
                 started_at,
                 hot_path: crate::recorder::clip_rel_path(clips_dir, &path),
@@ -6207,6 +6215,7 @@ mod epoch_tests {
         rec.open.lock().await.insert(
             clip_id,
             OpenState {
+                ownership,
                 health: rec.recording_health.begin(camera_id, RecordingKind::Motion),
                 camera_id,
                 started_at,
@@ -6789,6 +6798,122 @@ mod epoch_tests {
         );
         assert_eq!(writer.current_state(), gst::State::Null);
         assert!(rec.open.lock().await.is_empty(), "clip left registered");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ownership_survives_cancelled_close_and_failed_finalization() {
+        assert!(has_elements(&["x264enc", "mp4mux", "avdec_h264"]));
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with_camera(dir.path()).await;
+        let clips_dir = dir.path().join("clips");
+        let rec =
+            Arc::new(GstClipRecorder::new(store.clone(), &clips_dir, HashMap::new()).unwrap());
+        let (release, wait) = oneshot::channel();
+        let pump = tokio::spawn(async move {
+            let _ = wait.await;
+            PumpStats {
+                last_written_pts_ns: Some(4_000_000_000),
+                ..Default::default()
+            }
+        });
+        let started_at = Utc::now() - chrono::Duration::hours(1);
+        let (clip, _, _) = register_clip(&rec, &store, &clips_dir, 1, started_at, Some(pump)).await;
+        assert!(
+            store
+                .clip_operation_lock(clip.clip_id)
+                .try_write_owned()
+                .is_err(),
+            "open clip has no ownership"
+        );
+        fail_clip_writes(&store).await;
+        close_then_abort_caller(&rec, clip).await;
+        assert!(
+            store
+                .clip_operation_lock(clip.clip_id)
+                .try_write_owned()
+                .is_err(),
+            "cancelled close released ownership while EOS is pending"
+        );
+        let _ = release.send(());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !rec.unfinalized.lock().contains_key(&clip.clip_id) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        for _ in 0..4 {
+            let _ = rec.drain_camera(1).await;
+        }
+        assert!(
+            store
+                .clip_operation_lock(clip.clip_id)
+                .try_write_owned()
+                .is_err(),
+            "released camera's pending retry lost ownership"
+        );
+        restore_clip_writes(&store).await;
+        let step = rec.unfinalized.lock()[&clip.clip_id].step.clone();
+        assert!(retry_finalize(&store, &rec.unfinalized, clip.clip_id, 1, &step).await);
+        assert!(finalized_playable(&store, &clips_dir, clip.clip_id).await);
+        assert!(store
+            .clip_operation_lock(clip.clip_id)
+            .try_write_owned()
+            .is_ok());
+        rec.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ownership_failed_discard_survives_camera_drain_until_retry() {
+        assert!(has_elements(&["x264enc", "mp4mux"]));
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with_camera(dir.path()).await;
+        let clips_dir = dir.path().join("clips");
+        let rec = GstClipRecorder::new(store.clone(), &clips_dir, HashMap::new()).unwrap();
+        let started_at = Utc::now() - chrono::Duration::hours(1);
+        let (clip, path, _) =
+            register_samples(&rec, &store, &clips_dir, 1, started_at, None, &[]).await;
+        fs::write(crate::stills::stills_path(&path), b"stills")
+            .await
+            .unwrap();
+        fail_clip_writes(&store).await;
+        assert!(rec
+            .close(
+                clip,
+                ClipFinal {
+                    ended_at: Utc::now()
+                }
+            )
+            .await
+            .is_err());
+        for _ in 0..4 {
+            let _ = rec.drain_camera(1).await;
+        }
+        assert!(
+            store
+                .clip_operation_lock(clip.clip_id)
+                .try_write_owned()
+                .is_err(),
+            "failed discard lost its owner after camera drain"
+        );
+        restore_clip_writes(&store).await;
+        let step = rec.unfinalized.lock()[&clip.clip_id].step.clone();
+        assert!(tokio::time::timeout(
+            Duration::from_secs(2),
+            retry_finalize(&store, &rec.unfinalized, clip.clip_id, 1, &step)
+        )
+        .await
+        .unwrap());
+        assert!(store.get_clip(clip.clip_id).await.unwrap().is_none());
+        assert!(!crate::stills::stills_path(&path).exists());
+        store.pool().begin_with(format!("BEGIN; CREATE TEMP TABLE check_discard (ok INTEGER CHECK(ok = 1)); INSERT INTO check_discard VALUES (COALESCE((SELECT media_unlink = 'removed' AND stills_unlink = 'removed' FROM motion_clip_deletions WHERE clip_id = {}), 0)); DROP TABLE check_discard;", clip.clip_id))
+            .await.expect("actual discard outcomes must survive metadata retries").commit().await.unwrap();
+
+        assert!(store
+            .clip_operation_lock(clip.clip_id)
+            .try_write_owned()
+            .is_ok());
+        rec.shutdown().await;
     }
 
     /// SPEC-088 review 9: a clip whose row could not be stamped (another
@@ -7618,7 +7743,7 @@ mod epoch_tests {
             .unfinalized
             .lock()
             .get(&clip.clip_id)
-            .map(|u| matches!(u.step, FinalStep::Discard));
+            .map(|u| matches!(u.step, FinalStep::Discard { .. }));
         let linked_meanwhile = store.get_event_clip_id(&event_id).await.unwrap();
         restore_clip_writes(&store).await;
         let drained = rec.drain_camera(1).await;
@@ -7752,8 +7877,8 @@ mod epoch_tests {
             let started_at = Utc::now() - chrono::Duration::seconds(60 - 10 * n as i64);
             let path = crate::recorder::inflight_clip_path(&clips_dir, 1, started_at);
             fs::create_dir_all(path.parent().unwrap()).await.unwrap();
-            let clip_id = store
-                .open_clip(&NewClip {
+            let (clip_id, ownership) = store
+                .open_owned_clip(&NewClip {
                     camera_id: 1,
                     started_at,
                     hot_path: crate::recorder::clip_rel_path(&clips_dir, &path),
@@ -7787,6 +7912,7 @@ mod epoch_tests {
             rec.open.lock().await.insert(
                 clip_id,
                 OpenState {
+                    ownership,
                     health: rec.recording_health.begin(1, RecordingKind::Motion),
                     camera_id: 1,
                     started_at,
@@ -7952,8 +8078,8 @@ mod epoch_tests {
             let started_at = Utc::now() - chrono::Duration::seconds(60 - 10 * n as i64);
             let path = crate::recorder::inflight_clip_path(&clips_dir, 1, started_at);
             fs::create_dir_all(path.parent().unwrap()).await.unwrap();
-            let clip_id = store
-                .open_clip(&NewClip {
+            let (clip_id, ownership) = store
+                .open_owned_clip(&NewClip {
                     camera_id: 1,
                     started_at,
                     hot_path: crate::recorder::clip_rel_path(&clips_dir, &path),
@@ -7984,6 +8110,7 @@ mod epoch_tests {
             rec.open.lock().await.insert(
                 clip_id,
                 OpenState {
+                    ownership,
                     health: rec.recording_health.begin(1, RecordingKind::Motion),
                     camera_id: 1,
                     started_at,

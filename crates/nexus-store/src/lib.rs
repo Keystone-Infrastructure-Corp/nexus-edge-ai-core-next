@@ -317,9 +317,14 @@ pub struct Store {
     pool: SqlitePool,
     /// SPEC-090 accounting state that lives only in this process.
     delivery: Arc<recording_delivery::DeliveryState>,
-    clip_operations: Arc<
-        std::sync::Mutex<std::collections::HashMap<i64, std::sync::Weak<tokio::sync::RwLock<()>>>>,
-    >,
+    clip_operations: Arc<std::sync::Mutex<std::collections::HashMap<i64, ClipOperation>>>,
+    /// IDs allocated after boot can never be crash leftovers in this process.
+    startup_clip_high_water: ClipId,
+}
+
+struct ClipOperation {
+    lock: std::sync::Weak<tokio::sync::RwLock<()>>,
+    paths: std::collections::HashSet<String>,
 }
 
 /// SPEC-089 — a new opaque `recording_policy_revision`: 32 hex digits of a
@@ -337,13 +342,51 @@ impl Store {
             .clip_operations
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        locks.retain(|_, lock| lock.strong_count() > 0);
-        if let Some(lock) = locks.get(&id).and_then(std::sync::Weak::upgrade) {
+        locks.retain(|_, operation| operation.lock.strong_count() > 0);
+        if let Some(lock) = locks
+            .get(&id)
+            .and_then(|operation| operation.lock.upgrade())
+        {
             return lock;
         }
         let lock = Arc::new(tokio::sync::RwLock::new(()));
-        locks.insert(id, Arc::downgrade(&lock));
+        locks.insert(
+            id,
+            ClipOperation {
+                lock: Arc::downgrade(&lock),
+                paths: Default::default(),
+            },
+        );
         lock
+    }
+
+    /// Register an exact media path while holding this clip's read guard, before
+    /// creating/renaming the file. Failed finalization keeps these paths protected.
+    pub fn register_owned_clip_path(&self, id: ClipId, path: String) {
+        if let Some(operation) = self
+            .clip_operations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&id)
+        {
+            operation.paths.insert(path);
+        }
+    }
+
+    /// An orphan scan must recheck ownership after its filesystem snapshot.
+    pub fn clip_path_is_owned(&self, path: &str) -> bool {
+        let mut operations = self
+            .clip_operations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        operations.retain(|_, operation| operation.lock.strong_count() > 0);
+        operations.values().any(|operation| {
+            operation.paths.contains(path)
+                && operation
+                    .lock
+                    .upgrade()
+                    .is_some_and(|lock| lock.try_write_owned().is_err())
+        })
     }
 
     pub async fn open(cfg: &StoreConfig) -> Result<Self, StoreError> {
@@ -375,10 +418,15 @@ impl Store {
         };
         Self::assign_recording_policy_revisions(&mut *pool.acquire().await?).await?;
 
+        let startup_clip_high_water =
+            sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM motion_clips")
+                .fetch_one(&pool)
+                .await?;
         Ok(Self {
             pool,
             delivery: Arc::default(),
             clip_operations: Arc::default(),
+            startup_clip_high_water,
         })
     }
 

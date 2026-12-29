@@ -442,6 +442,26 @@ impl Store {
     /// populated by [`Self::close_clip`] when the recorder finalises
     /// the file.
     pub async fn open_clip(&self, new: &NewClip) -> Result<ClipId, StoreError> {
+        Self::insert_clip_on(&mut *self.pool.acquire().await?, new).await
+    }
+
+    /// Register recorder ownership before another connection can observe the row.
+    pub async fn open_owned_clip(
+        &self,
+        new: &NewClip,
+    ) -> Result<(ClipId, tokio::sync::OwnedRwLockReadGuard<()>), StoreError> {
+        let mut tx = self.begin_tx().await?;
+        let id = Self::insert_clip_on(&mut tx, new).await?;
+        let ownership = self.clip_operation_lock(id).read_owned().await;
+        self.register_owned_clip_path(id, new.hot_path.clone());
+        tx.commit().await?;
+        Ok((id, ownership))
+    }
+
+    async fn insert_clip_on(
+        conn: &mut sqlx::SqliteConnection,
+        new: &NewClip,
+    ) -> Result<ClipId, StoreError> {
         let row = sqlx::query(
             "INSERT INTO motion_clips
                  (camera_id, started_at, codec, container, hot_handle, hot_path,
@@ -457,7 +477,7 @@ impl Store {
         .bind(&new.hot_path)
         .bind(new.frame_width as i64)
         .bind(new.frame_height as i64)
-        .fetch_one(&self.pool)
+        .fetch_one(conn)
         .await?;
         Ok(row.get::<i64, _>(0))
     }
@@ -642,6 +662,66 @@ impl Store {
             .fetch_optional(&self.pool)
             .await?;
         row.map(clip_row_from_row).transpose()
+    }
+
+    /// Bounded startup-leftover scan, independent of uploaded footage availability.
+    pub async fn abandoned_clip_candidates(
+        &self,
+        before: DateTime<Utc>,
+        after_id: ClipId,
+        limit: u32,
+    ) -> Result<Vec<ClipRow>, StoreError> {
+        let rows = sqlx::query(&format!(
+            "{CLIP_SELECT_COLUMNS_BASE}
+            WHERE id > ?1 AND id <= ?2 AND ended_at IS NULL AND started_at < ?3
+              AND cold_handle IS NULL ORDER BY id LIMIT ?4"
+        ))
+        .bind(after_id)
+        .bind(self.startup_clip_high_water)
+        .bind(before.to_rfc3339())
+        .bind(i64::from(limit.min(100)))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(clip_row_from_row).collect()
+    }
+
+    /// Claim and revalidate a crash leftover before deleting its metadata. Keep the
+    /// returned guard through media/stills removal; intentional camera deletion and
+    /// recorder discard retain their separate semantics.
+    pub async fn delete_abandoned_clip(
+        &self,
+        selected: &ClipRow,
+        before: DateTime<Utc>,
+    ) -> Result<Option<tokio::sync::OwnedRwLockWriteGuard<()>>, StoreError> {
+        if selected.id > self.startup_clip_high_water {
+            return Ok(None);
+        }
+        let Ok(guard) = self.clip_operation_lock(selected.id).try_write_owned() else {
+            return Ok(None);
+        };
+        let floor = self.eviction_floor().await;
+        let mut tx = self.begin_tx().await?;
+        let eligible: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM active_motion_clips
+            WHERE id = ?1 AND id <= ?2 AND ended_at IS NULL AND started_at < ?3
+              AND cold_handle IS NULL AND hot_handle IS ?4 AND hot_path IS ?5)",
+        )
+        .bind(selected.id)
+        .bind(self.startup_clip_high_water)
+        .bind(before.to_rfc3339())
+        .bind(&selected.hot_handle)
+        .bind(&selected.hot_path)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !eligible {
+            return Ok(None);
+        }
+        self.prepare_clip_deletion_tx(&mut tx, selected.id, crate::ClipDeletionReason::Abandoned)
+            .await?;
+        self.delete_clip_metadata_tx(&mut tx, selected.id, floor, Utc::now())
+            .await?;
+        tx.commit().await?;
+        Ok(Some(guard))
     }
 
     /// Oldest (by `started_at`) finished or in-progress clip for a

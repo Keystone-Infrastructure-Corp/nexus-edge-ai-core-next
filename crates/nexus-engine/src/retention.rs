@@ -37,7 +37,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Utc};
-use nexus_store::Store;
+use nexus_store::{ClipUnlinkOutcome, Store};
 use sqlx::Row;
 use tokio::time::{interval, sleep, Instant};
 use tracing::{debug, info, warn};
@@ -49,6 +49,7 @@ pub const RETENTION_BATCH_SIZE: i64 = 500;
 const CLIP_BATCH_SIZE: i64 = 100;
 const CLIP_BATCH_BUDGET: Duration = Duration::from_secs(1);
 const CATCH_UP_DELAY: Duration = Duration::from_secs(1);
+const ABANDONED_MIN_AGE: chrono::Duration = chrono::Duration::minutes(10);
 
 #[derive(Debug, Clone)]
 pub struct RetentionConfig {
@@ -114,6 +115,7 @@ pub async fn run_retention(
             return;
         }
         info!(
+            abandoned = first.abandoned,
             orphans = first.orphans,
             missing = first.missing,
             "orphan scan finished"
@@ -375,6 +377,8 @@ pub async fn sweep_outbox_once(store: &Arc<Store>, retention_days: u32) -> anyho
 
 #[derive(Debug, Default, Clone)]
 pub struct SweepResult {
+    /// Startup-proven unfinished clips reclaimed independently of retention.
+    pub abandoned: usize,
     /// Number of `motion_clips` rows + files deleted by retention.
     pub evicted: usize,
     /// Number of orphan files on disk deleted (had no DB row).
@@ -409,10 +413,15 @@ async fn sweep_once_with_shutdown<F: std::future::Future<Output = ()>>(
     orphan_min_age: Duration,
     mut shutdown: std::pin::Pin<&mut F>,
 ) -> anyhow::Result<SweepResult> {
+    let abandoned = sweep_abandoned_with_shutdown(store, clips_dir, shutdown.as_mut()).await?;
+    if abandoned.cancelled {
+        return Ok(abandoned);
+    }
     let batch =
         sweep_retention_batch_with_shutdown(store, clips_dir, cutoff, None, shutdown.as_mut())
             .await?;
     let mut out = SweepResult {
+        abandoned: abandoned.abandoned,
         evicted: batch.deleted,
         processed: batch.processed,
         cursor: batch.cursor,
@@ -421,6 +430,7 @@ async fn sweep_once_with_shutdown<F: std::future::Future<Output = ()>>(
         cancelled: batch.cancelled,
         ..Default::default()
     };
+    out.errors.extend(abandoned.errors);
     if out.cancelled {
         return Ok(out);
     }
@@ -440,6 +450,94 @@ async fn sweep_once_with_shutdown<F: std::future::Future<Output = ()>>(
         Err(e) => out.errors.push(format!("orphan scan: {e}")),
     }
     Ok(out)
+}
+
+/// Fixed startup boundary plus a keyset cursor: protected/failed rows cannot
+/// hide later crash leftovers. Each page yields and checks shutdown.
+async fn sweep_abandoned_with_shutdown<F: std::future::Future<Output = ()>>(
+    store: &Arc<Store>,
+    clips_dir: &Path,
+    mut shutdown: std::pin::Pin<&mut F>,
+) -> anyhow::Result<SweepResult> {
+    let mut out = SweepResult::default();
+    let before = Utc::now() - ABANDONED_MIN_AGE;
+    let mut after_id = 0;
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.as_mut() => { out.cancelled = true; return Ok(out); }
+            _ = std::future::ready(()) => {}
+        }
+        let rows = store
+            .abandoned_clip_candidates(before, after_id, CLIP_BATCH_SIZE as u32)
+            .await?;
+        if rows.is_empty() {
+            break;
+        }
+        let last_id = rows.last().map(|row| row.id).unwrap_or(after_id);
+        let full_page = rows.len() == CLIP_BATCH_SIZE as usize;
+        let started = Instant::now();
+        for row in rows {
+            tokio::select! {
+                biased;
+                _ = shutdown.as_mut() => { out.cancelled = true; return Ok(out); }
+                _ = std::future::ready(()) => {}
+            }
+            if started.elapsed() >= CLIP_BATCH_BUDGET {
+                break;
+            }
+            after_id = row.id;
+            let _claim = match store.delete_abandoned_clip(&row, before).await {
+                Ok(Some(claim)) => claim,
+                Ok(None) => continue,
+                Err(e) => {
+                    out.errors
+                        .push(format!("abandoned clip {} metadata: {e}", row.id));
+                    continue;
+                }
+            };
+            out.abandoned += 1;
+            if let Some(path) = row.hot_path {
+                let path = clips_dir.join(path);
+                let media = unlink_abandoned_artifact(&path).await;
+                let stills =
+                    unlink_abandoned_artifact(&nexus_pipeline::stills::stills_path(&path)).await;
+                if matches!(media, ClipUnlinkOutcome::Failed)
+                    || matches!(stills, ClipUnlinkOutcome::Failed)
+                {
+                    out.errors
+                        .push(format!("abandoned clip {} unlink failed", row.id));
+                }
+                if let Err(e) = store
+                    .record_clip_unlink_outcome(row.id, Some(media), Some(stills))
+                    .await
+                {
+                    out.errors
+                        .push(format!("abandoned clip {} unlink journal: {e}", row.id));
+                }
+            }
+        }
+        if after_id == last_id && !full_page {
+            break;
+        }
+        tokio::select! {
+            biased;
+            _ = shutdown.as_mut() => { out.cancelled = true; return Ok(out); }
+            _ = sleep(CATCH_UP_DELAY) => {}
+        }
+    }
+    Ok(out)
+}
+
+async fn unlink_abandoned_artifact(path: &Path) -> ClipUnlinkOutcome {
+    match tokio::fs::remove_file(path).await {
+        Ok(()) => ClipUnlinkOutcome::Removed,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ClipUnlinkOutcome::NotFound,
+        Err(e) => {
+            warn!(path = %path.display(), error = %e, "abandoned clip unlink failed");
+            ClipUnlinkOutcome::Failed
+        }
+    }
 }
 
 async fn sweep_orphans_once(
@@ -504,6 +602,22 @@ async fn sweep_orphans_once(
                     path = %path.display(),
                     "orphan-file scan skipped a file younger than the grace window"
                 );
+                continue;
+            }
+            // A close can rename after the known-path snapshot, then retain its
+            // guard for hours on a failed row stamp. Recheck the exact path.
+            let rel = nexus_pipeline::recorder::clip_rel_path(clips_dir, path);
+            let media_rel = rel.strip_suffix(".stills").unwrap_or(&rel);
+            if store.clip_path_is_owned(media_rel) {
+                continue;
+            }
+            // Ownership may have just ended after a successful close. Its newly
+            // committed path must also survive this scan's older snapshot.
+            let referenced: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM motion_clips WHERE hot_path = ?1
+                 UNION ALL SELECT 1 FROM active_alert_clips WHERE path = ?2 AND state IN ('building', 'ready'))",
+            ).bind(media_rel).bind(&rel).fetch_one(store.pool()).await?;
+            if referenced {
                 continue;
             }
             match tokio::fs::remove_file(path).await {
@@ -728,6 +842,127 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn ownership_orphan_sweep_spares_renamed_pending_finalization_and_stills() {
+        use nexus_pipeline::recorder::{ClipFinal, ClipRecorder, OpenClip, StubClipRecorder};
+        let (store, _dir, clips_dir) = fixture().await;
+        let rec = StubClipRecorder::new(store.clone(), &clips_dir);
+        let started_at = Utc::now() - chrono::Duration::hours(4);
+        let clip = rec
+            .open(OpenClip {
+                camera_id: 1,
+                started_at,
+                frame_width: 960,
+                frame_height: 540,
+            })
+            .await
+            .unwrap();
+        sqlx::query("CREATE TRIGGER reject_close BEFORE UPDATE ON motion_clips BEGIN SELECT RAISE(ABORT, 'failed close'); END")
+            .execute(store.pool()).await.unwrap();
+        assert!(rec
+            .close(
+                clip,
+                ClipFinal {
+                    ended_at: started_at + chrono::Duration::seconds(5)
+                }
+            )
+            .await
+            .is_err());
+        let final_path = nexus_pipeline::recorder::final_clip_path(&clips_dir, 1, started_at, 5000);
+        let stills = seed_stills(&final_path).await;
+        for path in [&final_path, &stills] {
+            std::fs::File::open(path)
+                .unwrap()
+                .set_modified(SystemTime::now() - ORPHAN_MIN_AGE * 2)
+                .unwrap();
+        }
+        let sweep = sweep_orphans_once(&store, &clips_dir, ORPHAN_MIN_AGE)
+            .await
+            .unwrap();
+        assert_eq!(
+            sweep.orphans, 0,
+            "failed finalization's exact final media/stills were treated as orphans"
+        );
+        assert!(final_path.exists() && stills.exists());
+        drop(rec);
+        let sweep = sweep_orphans_once(&store, &clips_dir, ORPHAN_MIN_AGE)
+            .await
+            .unwrap();
+        assert_eq!(
+            sweep.orphans, 2,
+            "released truly unreferenced files should be reclaimed"
+        );
+        assert!(!final_path.exists() && !stills.exists());
+    }
+
+    async fn reopen_store(dir: &Path) -> Arc<Store> {
+        Arc::new(
+            Store::open(&StoreConfig {
+                url: format!("sqlite:{}", dir.join("nexus.db").display()),
+                seed_from_config: false,
+                duckdb_attach: false,
+                duckdb_path: dir.join("unused.duckdb"),
+            })
+            .await
+            .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn ownership_restart_reclaims_abandoned_clip_despite_uploaded_backlog() {
+        let (store, dir, clips_dir) = fixture().await;
+        let now = Utc::now();
+        let (abandoned, path) = seed_clip(
+            &store,
+            &clips_dir,
+            1,
+            now - chrono::Duration::hours(1),
+            "cam1/abandoned.partial.mp4",
+        )
+        .await;
+        let stills = seed_stills(&path).await;
+        let (young, young_path) =
+            seed_clip(&store, &clips_dir, 1, now, "cam1/young.partial.mp4").await;
+        sqlx::query("INSERT INTO storage_backends (handle, kind, config_json) VALUES ('archive', 'lan', '{}')").execute(store.pool()).await.unwrap();
+        sqlx::query("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 600) INSERT INTO motion_clips (camera_id, started_at, ended_at, hot_handle, hot_path, cold_handle, cold_path, cold_uploaded_at) SELECT 1, ?1, ?1, 'local', 'cam1/uploaded-' || x || '.mp4', 'archive', 'cold/' || x, ?1 FROM n")
+            .bind(now.to_rfc3339()).execute(store.pool()).await.unwrap();
+        store.pool().close().await;
+        drop(store);
+        let store = reopen_store(dir.path()).await;
+        let (current, current_path) = seed_clip(
+            &store,
+            &clips_dir,
+            1,
+            now - chrono::Duration::hours(2),
+            "cam1/current.partial.mp4",
+        )
+        .await;
+        sweep_once(
+            &store,
+            &clips_dir,
+            now - chrono::Duration::days(30),
+            ORPHAN_MIN_AGE,
+        )
+        .await
+        .unwrap();
+        assert!(
+            store.get_clip(abandoned).await.unwrap().is_none(),
+            "startup-proven abandoned clip was left behind uploaded backlog"
+        );
+        assert!(!path.exists() && !stills.exists());
+        assert!(store.get_clip(young).await.unwrap().is_some() && young_path.exists());
+        assert!(
+            store.get_clip(current).await.unwrap().is_some() && current_path.exists(),
+            "current-process open row aged into abandonment"
+        );
+        let journal = sqlx::query("SELECT reason, media_unlink, stills_unlink, deleted_at FROM motion_clip_deletions WHERE clip_id = ?")
+            .bind(abandoned).fetch_one(store.pool()).await.unwrap();
+        assert_eq!(journal.get::<String, _>("reason"), "abandoned");
+        assert_eq!(journal.get::<String, _>("media_unlink"), "removed");
+        assert_eq!(journal.get::<String, _>("stills_unlink"), "removed");
+        assert!(journal.get::<Option<String>, _>("deleted_at").is_some());
     }
 
     /// Helper: insert an `events` row plus one `alert_sink_outbox` row
