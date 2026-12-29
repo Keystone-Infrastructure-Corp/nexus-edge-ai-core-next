@@ -2,8 +2,8 @@
 //!
 //! Two background jobs that share one tokio task:
 //!
-//! 1. **Retention sweeper.** Once a day, deletes every
-//!    `motion_clips` row whose `started_at` is older than
+//! 1. **Retention sweeper.** Starts daily and drains bounded batches of
+//!    finalized `motion_clips` rows whose `started_at` is older than
 //!    `motion_clips_retention_days`, then unlinks the file on disk.
 //!    This is the polite, configurable counterpart to the watermark
 //!    eviction loop in `storage_safety.rs` — retention runs slowly
@@ -38,13 +38,17 @@ use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Utc};
 use nexus_store::Store;
-use tokio::time::interval;
+use sqlx::Row;
+use tokio::time::{interval, sleep, Instant};
 use tracing::{debug, info, warn};
 
 /// Cap for one sweep tick. Keeps a single retention round bounded so
 /// a long-stopped engine restarting against months of clips can't
 /// monopolise the runtime — the next tick picks up if more is owed.
 pub const RETENTION_BATCH_SIZE: i64 = 500;
+const CLIP_BATCH_SIZE: i64 = 100;
+const CLIP_BATCH_BUDGET: Duration = Duration::from_secs(1);
+const CATCH_UP_DELAY: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone)]
 pub struct RetentionConfig {
@@ -89,27 +93,254 @@ pub async fn run_retention(
         }
 
         let cutoff = Utc::now() - chrono::Duration::days(cfg.retention_days as i64);
-        match sweep_once(&store, &cfg.clips_dir, cutoff, ORPHAN_MIN_AGE).await {
-            Ok(SweepResult {
-                evicted,
-                orphans,
-                missing,
-            }) => {
-                if evicted == 0 && orphans == 0 && missing == 0 {
-                    debug!("retention sweep idle");
-                } else {
-                    info!(evicted, orphans, missing, "retention sweep complete");
-                }
+        let cycle_started = Instant::now();
+        // The filesystem walk belongs to the daily cycle, not each catch-up page.
+        let first = match sweep_once_with_shutdown(
+            &store,
+            &cfg.clips_dir,
+            cutoff,
+            ORPHAN_MIN_AGE,
+            shutdown.as_mut(),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(e) => {
+                warn!(error = %e, "retention first batch or orphan scan failed");
+                continue;
             }
-            Err(e) => warn!(error = %e, "retention sweep failed"),
+        };
+        if first.cancelled {
+            return;
         }
+        info!(
+            orphans = first.orphans,
+            missing = first.missing,
+            "orphan scan finished"
+        );
 
-        match sweep_outbox_once(&store, cfg.outbox_retention_days).await {
+        match tokio::select! {
+            biased;
+            _ = &mut shutdown => return,
+            result = sweep_outbox_once(&store, cfg.outbox_retention_days) => result,
+        } {
             Ok(0) => debug!("outbox retention idle"),
             Ok(deleted) => info!(deleted, "outbox retention sweep complete"),
             Err(e) => warn!(error = %e, "outbox retention sweep failed"),
         }
+
+        let mut total_deleted = first.evicted;
+        let mut total_processed = first.processed;
+        let mut total_errors = first.errors.len();
+        for error in &first.errors {
+            warn!(error, "retention clip deferred");
+        }
+        let mut cursor = first.cursor;
+        let mut has_more = first.has_more;
+        loop {
+            while has_more {
+                tokio::select! {
+                    biased;
+                    _ = &mut shutdown => return,
+                    _ = sleep(CATCH_UP_DELAY) => {},
+                }
+                let batch = sweep_retention_batch_with_shutdown(
+                    &store,
+                    &cfg.clips_dir,
+                    cutoff,
+                    cursor,
+                    shutdown.as_mut(),
+                )
+                .await;
+                match batch {
+                    Ok(batch) => {
+                        if batch.cancelled {
+                            return;
+                        }
+                        total_deleted += batch.deleted;
+                        total_processed += batch.processed;
+                        total_errors += batch.errors.len();
+                        for error in &batch.errors {
+                            warn!(error, "retention clip deferred");
+                        }
+                        debug!(
+                            processed = batch.processed,
+                            deleted = batch.deleted,
+                            errors = batch.errors.len(),
+                            elapsed_ms = batch.elapsed.as_millis(),
+                            has_more = batch.has_more,
+                            "retention batch complete"
+                        );
+                        cursor = batch.cursor;
+                        has_more = batch.has_more;
+                    }
+                    Err(e) => {
+                        total_errors += 1;
+                        warn!(error = %e, "retention batch failed");
+                        break;
+                    }
+                }
+            }
+            let oldest = match tokio::select! {
+                biased;
+                _ = &mut shutdown => return,
+                result = oldest_expired_finished(&store, cutoff) => result,
+            } {
+                Ok(value) => Some(value),
+                Err(e) => {
+                    total_errors += 1;
+                    warn!(error = %e, "retention backlog probe failed");
+                    None
+                }
+            };
+            info!(
+                processed = total_processed,
+                deleted = total_deleted,
+                errors = total_errors,
+                remaining_backlog = ?oldest.as_ref().map(|value| value.is_some()),
+                oldest_eligible = oldest.as_ref().and_then(|value| value.as_deref()).unwrap_or(if oldest.is_some() { "none" } else { "unknown" }),
+                elapsed_ms = cycle_started.elapsed().as_millis(),
+                "retention cycle complete"
+            );
+            // A concurrent insert or just-finalized row may be behind the cursor.
+            // A failed row waits for the next daily cycle instead of retrying tightly.
+            if !matches!(oldest, Some(Some(_))) || total_errors > 0 {
+                break;
+            }
+            cursor = None;
+            has_more = true;
+        }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct RetentionCursor {
+    pub started_at: String,
+    pub id: i64,
+}
+
+#[derive(Debug, Default)]
+pub struct RetentionBatchResult {
+    pub processed: usize,
+    pub deleted: usize,
+    pub cursor: Option<RetentionCursor>,
+    pub has_more: bool,
+    pub errors: Vec<String>,
+    pub elapsed: Duration,
+    pub cancelled: bool,
+}
+
+/// One keyset page. A failed clip advances the cursor but keeps its row for a
+/// later cycle; otherwise it would starve every later clip in the backlog.
+#[allow(dead_code)]
+pub async fn sweep_retention_batch(
+    store: &Arc<Store>,
+    clips_dir: &Path,
+    cutoff: DateTime<Utc>,
+    cursor: Option<RetentionCursor>,
+) -> anyhow::Result<RetentionBatchResult> {
+    let never = std::future::pending();
+    tokio::pin!(never);
+    sweep_retention_batch_with_shutdown(store, clips_dir, cutoff, cursor, never.as_mut()).await
+}
+
+async fn sweep_retention_batch_with_shutdown<F: std::future::Future<Output = ()>>(
+    store: &Arc<Store>,
+    clips_dir: &Path,
+    cutoff: DateTime<Utc>,
+    cursor: Option<RetentionCursor>,
+    mut shutdown: std::pin::Pin<&mut F>,
+) -> anyhow::Result<RetentionBatchResult> {
+    let started = Instant::now();
+    let cutoff_text = cutoff.to_rfc3339();
+    let rows = if let Some(ref cursor) = cursor {
+        sqlx::query(
+            "SELECT started_at, id FROM motion_clips
+             WHERE ended_at IS NOT NULL AND started_at < ?
+               AND (started_at > ? OR (started_at = ? AND id > ?))
+             ORDER BY started_at, id LIMIT ?",
+        )
+        .bind(&cutoff_text)
+        .bind(&cursor.started_at)
+        .bind(&cursor.started_at)
+        .bind(cursor.id)
+        .bind(CLIP_BATCH_SIZE + 1)
+        .fetch_all(store.pool())
+        .await?
+    } else {
+        sqlx::query(
+            "SELECT started_at, id FROM motion_clips
+             WHERE ended_at IS NOT NULL AND started_at < ?
+             ORDER BY started_at, id LIMIT ?",
+        )
+        .bind(&cutoff_text)
+        .bind(CLIP_BATCH_SIZE + 1)
+        .fetch_all(store.pool())
+        .await?
+    };
+    let mut out = RetentionBatchResult {
+        has_more: rows.len() > CLIP_BATCH_SIZE as usize,
+        ..Default::default()
+    };
+    for row in rows.into_iter().take(CLIP_BATCH_SIZE as usize) {
+        tokio::select! {
+            biased;
+            _ = shutdown.as_mut() => {
+                out.cancelled = true;
+                break;
+            },
+            _ = std::future::ready(()) => {},
+        }
+        if started.elapsed() >= CLIP_BATCH_BUDGET && out.processed > 0 {
+            out.has_more = true;
+            break;
+        }
+        let id: i64 = row.get("id");
+        out.cursor = Some(RetentionCursor {
+            started_at: row.get("started_at"),
+            id,
+        });
+        out.processed += 1;
+        let Some(clip) = store.get_clip(id).await? else {
+            continue;
+        };
+        if clip.ended_at.is_none() || clip.started_at >= cutoff {
+            continue;
+        }
+        if let Some(hot_path) = clip.hot_path.as_deref() {
+            let abs = clips_dir.join(hot_path);
+            match tokio::fs::remove_file(&abs).await {
+                Ok(()) => debug!(clip_id = id, path = %abs.display(), "retention unlinked file"),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    out.errors
+                        .push(format!("clip {id} unlink {}: {e}", abs.display()));
+                    continue;
+                }
+            }
+            remove_stills(&abs).await;
+        }
+        match store.cascade_delete_clip_metadata(id).await {
+            Ok(_) => out.deleted += 1,
+            Err(e) => out.errors.push(format!("clip {id} metadata: {e}")),
+        }
+    }
+    out.elapsed = started.elapsed();
+    Ok(out)
+}
+
+async fn oldest_expired_finished(
+    store: &Arc<Store>,
+    cutoff: DateTime<Utc>,
+) -> anyhow::Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT started_at FROM motion_clips
+         WHERE ended_at IS NOT NULL AND started_at < ?
+         ORDER BY started_at, id LIMIT 1",
+    )
+    .bind(cutoff.to_rfc3339())
+    .fetch_optional(store.pool())
+    .await?)
 }
 
 /// Trim terminal `alert_sink_outbox` rows past the horizon.
@@ -142,7 +373,7 @@ pub async fn sweep_outbox_once(store: &Arc<Store>, retention_days: u32) -> anyho
     }
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 pub struct SweepResult {
     /// Number of `motion_clips` rows + files deleted by retention.
     pub evicted: usize,
@@ -151,52 +382,72 @@ pub struct SweepResult {
     /// Number of DB rows whose file was missing on disk (NOT
     /// deleted; logged so operators can investigate).
     pub missing: usize,
+    pub processed: usize,
+    pub cursor: Option<RetentionCursor>,
+    pub has_more: bool,
+    pub errors: Vec<String>,
+    pub cancelled: bool,
 }
 
-/// One full sweep cycle. Public for tests + future ad-hoc API
-/// invocation.
+/// One retention batch plus an orphan scan, for tests and ad-hoc callers.
+#[allow(dead_code)]
 pub async fn sweep_once(
     store: &Arc<Store>,
     clips_dir: &Path,
     cutoff: DateTime<Utc>,
     orphan_min_age: Duration,
 ) -> anyhow::Result<SweepResult> {
-    let mut out = SweepResult::default();
+    let never = std::future::pending();
+    tokio::pin!(never);
+    sweep_once_with_shutdown(store, clips_dir, cutoff, orphan_min_age, never.as_mut()).await
+}
 
-    // ---- 1. Retention ----
-    let stale = store.clips_older_than(cutoff, RETENTION_BATCH_SIZE).await?;
-    for clip in &stale {
-        // Best-effort unlink the hot file. Soft-evicted clips have no
-        // hot pointer; the cascade-delete below still tears down the
-        // metadata. Cold-replicated rows are NOT special-cased here
-        // because retention is a deliberate horizon eviction —
-        // operators set the horizon precisely to discard everything
-        // past it, including cold copies (the cold backend is then
-        // responsible for its own retention; the replicator never
-        // deletes from cold). Phase 4 may revisit if customers want
-        // "keep cold forever" semantics.
-        if let Some(hot_path) = clip.hot_path.as_deref() {
-            let abs = clips_dir.join(hot_path);
-            match tokio::fs::remove_file(&abs).await {
-                Ok(()) => {
-                    debug!(clip_id = clip.id, path = %abs.display(), "retention unlinked file")
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    debug!(clip_id = clip.id, "retention: file already gone");
-                }
-                Err(e) => warn!(
-                    clip_id = clip.id,
-                    error = %e,
-                    "retention: remove_file failed; deleting metadata anyway"
-                ),
-            }
-            remove_stills(&abs).await;
-        }
-        store.cascade_delete_clip_metadata(clip.id).await?;
-        out.evicted += 1;
+async fn sweep_once_with_shutdown<F: std::future::Future<Output = ()>>(
+    store: &Arc<Store>,
+    clips_dir: &Path,
+    cutoff: DateTime<Utc>,
+    orphan_min_age: Duration,
+    mut shutdown: std::pin::Pin<&mut F>,
+) -> anyhow::Result<SweepResult> {
+    let batch =
+        sweep_retention_batch_with_shutdown(store, clips_dir, cutoff, None, shutdown.as_mut())
+            .await?;
+    let mut out = SweepResult {
+        evicted: batch.deleted,
+        processed: batch.processed,
+        cursor: batch.cursor,
+        has_more: batch.has_more,
+        errors: batch.errors,
+        cancelled: batch.cancelled,
+        ..Default::default()
+    };
+    if out.cancelled {
+        return Ok(out);
     }
+    let orphans = tokio::select! {
+        biased;
+        _ = shutdown.as_mut() => {
+            out.cancelled = true;
+            return Ok(out);
+        },
+        result = sweep_orphans_once(store, clips_dir, orphan_min_age) => result,
+    };
+    match orphans {
+        Ok(orphans) => {
+            out.orphans = orphans.orphans;
+            out.missing = orphans.missing;
+        }
+        Err(e) => out.errors.push(format!("orphan scan: {e}")),
+    }
+    Ok(out)
+}
 
-    // ---- 2. Orphan-file scan ----
+async fn sweep_orphans_once(
+    store: &Arc<Store>,
+    clips_dir: &Path,
+    orphan_min_age: Duration,
+) -> anyhow::Result<SweepResult> {
+    let mut out = SweepResult::default();
     // The known set must cover EVERY table that puts a file under
     // `clips_dir`, because the walk below owns the whole tree. It used
     // to be motion clips on the `local` backend only, which silently
@@ -463,6 +714,22 @@ pub(crate) mod tests {
         (clip_id, abs)
     }
 
+    async fn finish_clip(store: &Arc<Store>, id: i64, started: DateTime<Utc>) {
+        store
+            .close_clip(
+                id,
+                &nexus_store::ClipClose {
+                    ended_at: started + chrono::Duration::seconds(30),
+                    duration_ms: 30_000,
+                    size_bytes: 12,
+                    hot_path: None,
+                    sha256: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+
     /// Helper: insert an `events` row plus one `alert_sink_outbox` row
     /// in a given status, backdated by `age_days`. Raw SQL because the
     /// outbox is normally only written through the alert path, and
@@ -560,6 +827,7 @@ pub(crate) mod tests {
             "cam1/old.mp4",
         )
         .await;
+        finish_clip(&store, old_id, now - chrono::Duration::days(60)).await;
         let (recent_id, recent_path) = seed_clip(
             &store,
             &clips_dir,
@@ -568,6 +836,7 @@ pub(crate) mod tests {
             "cam1/recent.mp4",
         )
         .await;
+        finish_clip(&store, recent_id, now - chrono::Duration::days(1)).await;
 
         let cutoff = now - chrono::Duration::days(30);
         let res = sweep_once(&store, &clips_dir, cutoff, Duration::ZERO)
@@ -606,7 +875,7 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
-        seed_clip(&store, &clips_dir, 1, started, "cam1/open.mp4").await;
+        let (open_id, open_path) = seed_clip(&store, &clips_dir, 1, started, "cam1/open.mp4").await;
 
         let res = sweep_once(
             &store,
@@ -616,7 +885,9 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(res.evicted, 2);
+        assert_eq!(res.evicted, 1);
+        assert!(open_path.exists());
+        assert!(store.get_clip(open_id).await.unwrap().is_some());
         let snap = store
             .recording_delivery_stats(|| Utc::now() + chrono::Duration::minutes(2), None)
             .await
@@ -947,6 +1218,7 @@ pub(crate) mod tests {
             "cam1/old.mp4",
         )
         .await;
+        finish_clip(&store, old_id, now - chrono::Duration::days(60)).await;
         let old_stills = seed_stills(&old).await;
 
         let res = sweep_once(
@@ -1079,7 +1351,7 @@ pub(crate) mod tests {
     async fn run_retention_runs_first_tick_then_shuts_down_on_signal() {
         let (store, _dir, clips_dir) = fixture().await;
         let now = Utc::now();
-        let (_id, old_path) = seed_clip(
+        let (old_id, old_path) = seed_clip(
             &store,
             &clips_dir,
             1,
@@ -1087,6 +1359,7 @@ pub(crate) mod tests {
             "cam1/old.mp4",
         )
         .await;
+        finish_clip(&store, old_id, now - chrono::Duration::days(60)).await;
 
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let cfg = RetentionConfig {
@@ -1121,5 +1394,274 @@ pub(crate) mod tests {
             .await
             .expect("retention task did not shut down promptly")
             .expect("retention task panicked");
+    }
+
+    #[tokio::test]
+    async fn catch_up_drains_more_than_one_daily_batch_and_spares_open_clips() {
+        let (store, _dir, clips_dir) = fixture().await;
+        let old = (Utc::now() - chrono::Duration::days(60)).to_rfc3339();
+        sqlx::query(
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 1201)
+             INSERT INTO motion_clips (camera_id, started_at, ended_at, hot_handle, hot_path)
+             SELECT 1, ?, ?, 'local', 'cam1/old-' || x || '.mp4' FROM n",
+        )
+        .bind(&old)
+        .bind(&old)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let (open_id, open_path) = seed_clip(
+            &store,
+            &clips_dir,
+            1,
+            Utc::now() - chrono::Duration::days(90),
+            "cam1/open.mp4",
+        )
+        .await;
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let cfg = RetentionConfig {
+            clips_dir,
+            retention_days: 30,
+            outbox_retention_days: 0,
+            interval: Duration::from_secs(3600),
+        };
+        let task_store = store.clone();
+        let handle = tokio::spawn(run_retention(cfg, task_store, async {
+            let _ = rx.await;
+        }));
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let remaining: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM motion_clips WHERE ended_at IS NOT NULL",
+                )
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+                if remaining <= 1101 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            // The new row sorts behind the current keyset cursor. The
+            // fixed-cutoff cycle must notice it at end and start a new pass.
+            let late_old = (Utc::now() - chrono::Duration::days(70)).to_rfc3339();
+            sqlx::query(
+                "INSERT INTO motion_clips (camera_id, started_at, ended_at, hot_handle, hot_path)
+                 VALUES (1, ?, ?, 'local', 'cam1/late-old.mp4')",
+            )
+            .bind(&late_old)
+            .bind(&late_old)
+            .execute(store.pool())
+            .await
+            .unwrap();
+            loop {
+                let remaining: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM motion_clips WHERE ended_at IS NOT NULL",
+                )
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+                if remaining == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("catch-up stalled after its first batch");
+        assert!(open_path.exists());
+        assert!(store.get_clip(open_id).await.unwrap().is_some());
+        tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("shutdown stalled")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_unlink_keeps_metadata_but_does_not_starve_later_clips() {
+        let (store, _dir, clips_dir) = fixture().await;
+        let old = Utc::now() - chrono::Duration::days(60);
+        let (failed_id, failed_path) = seed_clip(&store, &clips_dir, 1, old, "cam1/bad.mp4").await;
+        finish_clip(&store, failed_id, old).await;
+        tokio::fs::remove_file(&failed_path).await.unwrap();
+        tokio::fs::create_dir(&failed_path).await.unwrap();
+        let (later_id, later_path) = seed_clip(
+            &store,
+            &clips_dir,
+            1,
+            old + chrono::Duration::seconds(1),
+            "cam1/later.mp4",
+        )
+        .await;
+        finish_clip(&store, later_id, old + chrono::Duration::seconds(1)).await;
+
+        let batch = sweep_retention_batch(
+            &store,
+            &clips_dir,
+            Utc::now() - chrono::Duration::days(30),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (batch.processed, batch.deleted, batch.errors.len()),
+            (2, 1, 1)
+        );
+        assert!(store.get_clip(failed_id).await.unwrap().is_some());
+        assert!(failed_path.exists());
+        assert!(store.get_clip(later_id).await.unwrap().is_none());
+        assert!(!later_path.exists());
+
+        tokio::fs::remove_dir(&failed_path).await.unwrap();
+        tokio::fs::write(&failed_path, b"now removable")
+            .await
+            .unwrap();
+        let retry = sweep_retention_batch(
+            &store,
+            &clips_dir,
+            Utc::now() - chrono::Duration::days(30),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!((retry.deleted, retry.errors.len()), (1, 0));
+        assert!(store.get_clip(failed_id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn cold_only_prefix_does_not_hide_later_expired_local_file() {
+        let (store, _dir, clips_dir) = fixture().await;
+        let older = (Utc::now() - chrono::Duration::days(70)).to_rfc3339();
+        sqlx::query("INSERT INTO storage_backends (handle, kind, config_json) VALUES ('archive', 'lan', '{}')")
+            .execute(store.pool()).await.unwrap();
+        sqlx::query(
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 501)
+             INSERT INTO motion_clips (camera_id, started_at, ended_at, cold_handle, cold_path, cold_uploaded_at)
+             SELECT 1, ?, ?, 'archive', 'cold/' || x || '.mp4', ? FROM n",
+        )
+        .bind(&older)
+        .bind(&older)
+        .bind(&older)
+        .execute(store.pool()).await.unwrap();
+        let local_start = Utc::now() - chrono::Duration::days(60);
+        let (local_id, local_path) =
+            seed_clip(&store, &clips_dir, 1, local_start, "cam1/local.mp4").await;
+        finish_clip(&store, local_id, local_start).await;
+
+        let cutoff = Utc::now() - chrono::Duration::days(30);
+        let first = sweep_retention_batch(&store, &clips_dir, cutoff, None)
+            .await
+            .unwrap();
+        assert!(first.has_more);
+        // A restarted engine has no in-memory cursor; deleted rows are
+        // durable progress, so it resumes from the oldest remaining row.
+        let mut cursor = None;
+        let mut deleted = first.deleted;
+        loop {
+            let batch = sweep_retention_batch(&store, &clips_dir, cutoff, cursor)
+                .await
+                .unwrap();
+            deleted += batch.deleted;
+            cursor = batch.cursor;
+            if !batch.has_more {
+                break;
+            }
+        }
+        assert_eq!(deleted, 502);
+        assert!(!local_path.exists());
+        assert!(store.get_clip(local_id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn cancellation_before_deletion_leaves_clip_and_file_intact() {
+        let (store, _dir, clips_dir) = fixture().await;
+        let old = Utc::now() - chrono::Duration::days(60);
+        let (id, path) = seed_clip(&store, &clips_dir, 1, old, "cam1/cancel.mp4").await;
+        finish_clip(&store, id, old).await;
+        let mut shutdown = std::future::ready(());
+        let batch = sweep_retention_batch_with_shutdown(
+            &store,
+            &clips_dir,
+            Utc::now() - chrono::Duration::days(30),
+            None,
+            std::pin::Pin::new(&mut shutdown),
+        )
+        .await
+        .unwrap();
+        assert!(batch.cancelled);
+        assert_eq!(batch.deleted, 0);
+        assert!(path.exists());
+        assert!(store.get_clip(id).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    #[ignore = "manual synthetic writer-latency benchmark"]
+    async fn large_cascade_with_concurrent_recording_writes_benchmark() {
+        let (store, _dir, clips_dir) = fixture().await;
+        let old = Utc::now() - chrono::Duration::days(60);
+        let (id, _) = seed_clip(&store, &clips_dir, 1, old, "cam1/large.mp4").await;
+        finish_clip(&store, id, old).await;
+        for _ in 0..64 {
+            sqlx::query(
+                "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 1024)
+                 INSERT INTO motion_events (camera_id, clip_id, track_id, kind, captured_at,
+                   bbox_x1, bbox_y1, bbox_x2, bbox_y2, label, confidence)
+                 SELECT 1, ?, x, 'updated', ?, 0, 0, 1, 1, 'person', 0.9 FROM n",
+            )
+            .bind(id)
+            .bind(old.to_rfc3339())
+            .execute(store.pool())
+            .await
+            .unwrap();
+        }
+        let writer_store = store.clone();
+        let writer = tokio::spawn(async move {
+            let mut max_write = Duration::ZERO;
+            for i in 0..32 {
+                let now = Utc::now();
+                let started = Instant::now();
+                let clip_id = writer_store
+                    .open_clip(&NewClip {
+                        camera_id: 1,
+                        started_at: now,
+                        hot_path: format!("cam1/new-{i}.mp4"),
+                        codec: "stub".into(),
+                        container: "mp4".into(),
+                        hot_handle: "local".into(),
+                        frame_width: 960,
+                        frame_height: 540,
+                    })
+                    .await
+                    .unwrap();
+                finish_clip(&writer_store, clip_id, now).await;
+                max_write = max_write.max(started.elapsed());
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            max_write
+        });
+        tokio::task::yield_now().await;
+        let batch = sweep_retention_batch(
+            &store,
+            &clips_dir,
+            Utc::now() - chrono::Duration::days(30),
+            None,
+        )
+        .await
+        .unwrap();
+        let max_write = writer.await.unwrap();
+        assert_eq!(batch.deleted, 1);
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM motion_events WHERE clip_id = ?")
+                .bind(id)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(remaining, 0);
+        eprintln!(
+            "retention benchmark: 65536 events, delete_ms={}, max_recording_write_ms={}",
+            batch.elapsed.as_millis(),
+            max_write.as_millis()
+        );
     }
 }
