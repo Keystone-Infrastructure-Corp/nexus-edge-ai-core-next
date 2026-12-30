@@ -34,6 +34,7 @@ mod cloud_tunnel;
 mod cloud_update;
 mod cold_read_cache;
 mod cold_replicator;
+mod database_storage;
 mod decode_verdict;
 mod delivery_reload;
 mod device_control;
@@ -1301,6 +1302,47 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
         })
     };
 
+    // Database pressure is observed independently. In particular, it must
+    // never feed the clip-eviction loop when the files live on another disk.
+    let (database_monitor_shutdown_tx, mut database_monitor_shutdown_rx) =
+        tokio::sync::oneshot::channel::<()>();
+    let database_monitor_handle = {
+        let store = store.clone();
+        let clips_dir = clips_dir.clone();
+        let low_pct = effective_low_pct;
+        let panic_pct = effective_panic_pct;
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = &mut database_monitor_shutdown_rx => break,
+                    _ = tick.tick() => {
+                        match database_storage::sample(&store, &clips_dir).await {
+                            Some(db) => {
+                                tracing::info!(
+                                    logical_bytes = ?db.logical_bytes,
+                                    reusable_bytes = ?db.reusable_bytes,
+                                    wal_bytes = ?db.wal_bytes,
+                                    fs_free_bytes = ?db.fs_free_bytes,
+                                    fs_total_bytes = ?db.fs_total_bytes,
+                                    same_filesystem_as_clips = ?db.same_filesystem_as_clips,
+                                    "database storage snapshot"
+                                );
+                                if let Some(level @ ("low" | "panic")) =
+                                    database_storage::classify_distinct_pressure(&db, low_pct, panic_pct)
+                                {
+                                    tracing::warn!(level, "database disk pressure on separate filesystem");
+                                }
+                            }
+                            None => tracing::warn!("database storage snapshot unavailable"),
+                        }
+                    }
+                }
+            }
+        })
+    };
+
     // M2.2 cold-mirror replicator. Hydrate the registry from the
     // `storage_backends` table at boot and spawn the follower task.
     // The registry is shared (cheap Arc clone) — the API layer can
@@ -2423,6 +2465,7 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
     // An unfinished batch rolls back and is rediscovered on the next boot.
     camera_cleanup.abort();
     let _ = cold_shutdown_tx.send(());
+    let _ = database_monitor_shutdown_tx.send(());
     let _ = alert_upload_shutdown_tx.send(());
     let _ = retention_shutdown_tx.send(());
     let _ = audit_retention_shutdown_tx.send(());
@@ -2436,6 +2479,7 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
         tokio::join!(
             camera_cleanup,
             cold_handle,
+            database_monitor_handle,
             alert_upload_handle,
             retention_handle,
             audit_retention_handle,

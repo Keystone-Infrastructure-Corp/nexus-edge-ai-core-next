@@ -322,6 +322,21 @@ pub struct DeletedClip {
     pub held: bool,
 }
 
+/// A successful pressure claim is logical deletion; the durable worker drains
+/// children and files before physical removal. Ownership extends through each step.
+#[derive(Debug)]
+pub enum PressureDelete {
+    Deleted {
+        deleted: DeletedClip,
+        guard: tokio::sync::OwnedRwLockWriteGuard<()>,
+    },
+    Owned,
+    Changed,
+    SoftAvailable,
+    /// Finish previously claimed work before destroying more unique footage.
+    Pending,
+}
+
 /// Failure modes for [`Store::delete_storage_backend`]. The store
 /// rejects deletion when removing the row would either violate the
 /// `ON DELETE RESTRICT` FK on `motion_clips` or strand the
@@ -430,6 +445,26 @@ impl Store {
     /// populated by [`Self::close_clip`] when the recorder finalises
     /// the file.
     pub async fn open_clip(&self, new: &NewClip) -> Result<ClipId, StoreError> {
+        Self::insert_clip_on(&mut *self.pool.acquire().await?, new).await
+    }
+
+    /// Register recorder ownership before another connection can observe the row.
+    pub async fn open_owned_clip(
+        &self,
+        new: &NewClip,
+    ) -> Result<(ClipId, tokio::sync::OwnedRwLockReadGuard<()>), StoreError> {
+        let mut tx = self.begin_tx().await?;
+        let id = Self::insert_clip_on(&mut tx, new).await?;
+        let ownership = self.clip_operation_lock(id).read_owned().await;
+        self.register_owned_clip_path(id, new.hot_path.clone());
+        tx.commit().await?;
+        Ok((id, ownership))
+    }
+
+    async fn insert_clip_on(
+        conn: &mut sqlx::SqliteConnection,
+        new: &NewClip,
+    ) -> Result<ClipId, StoreError> {
         let row = sqlx::query(
             "INSERT INTO motion_clips
                  (camera_id, started_at, codec, container, hot_handle, hot_path,
@@ -445,7 +480,7 @@ impl Store {
         .bind(&new.hot_path)
         .bind(new.frame_width as i64)
         .bind(new.frame_height as i64)
-        .fetch_one(&self.pool)
+        .fetch_one(conn)
         .await?;
         Ok(row.get::<i64, _>(0))
     }
@@ -632,6 +667,69 @@ impl Store {
         row.map(clip_row_from_row).transpose()
     }
 
+    /// Bounded startup-leftover scan, independent of uploaded footage availability.
+    pub async fn abandoned_clip_candidates(
+        &self,
+        before: DateTime<Utc>,
+        after_id: ClipId,
+        limit: u32,
+    ) -> Result<Vec<ClipRow>, StoreError> {
+        let rows = sqlx::query(&format!(
+            "{CLIP_SELECT_COLUMNS_BASE}
+            WHERE id > ?1 AND id <= ?2 AND ended_at IS NULL AND started_at < ?3
+              AND cold_handle IS NULL ORDER BY id LIMIT ?4"
+        ))
+        .bind(after_id)
+        .bind(self.startup_clip_high_water)
+        .bind(before.to_rfc3339())
+        .bind(i64::from(limit.min(100)))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(clip_row_from_row).collect()
+    }
+
+    /// Claim and revalidate a crash leftover for bounded deletion. Keep the
+    /// returned guard through media/stills removal; intentional camera deletion and
+    /// recorder discard retain their separate semantics.
+    pub async fn delete_abandoned_clip(
+        &self,
+        selected: &ClipRow,
+        before: DateTime<Utc>,
+    ) -> Result<Option<tokio::sync::OwnedRwLockWriteGuard<()>>, StoreError> {
+        if selected.id > self.startup_clip_high_water {
+            return Ok(None);
+        }
+        let Ok(guard) = self.clip_operation_lock(selected.id).try_write_owned() else {
+            return Ok(None);
+        };
+        let floor = self.eviction_floor().await;
+        let mut tx = self.begin_tx().await?;
+        let eligible: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM active_motion_clips
+            WHERE id = ?1 AND id <= ?2 AND ended_at IS NULL AND started_at < ?3
+              AND cold_handle IS NULL AND hot_handle IS ?4 AND hot_path IS ?5)",
+        )
+        .bind(selected.id)
+        .bind(self.startup_clip_high_water)
+        .bind(before.to_rfc3339())
+        .bind(&selected.hot_handle)
+        .bind(&selected.hot_path)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !eligible {
+            return Ok(None);
+        }
+        self.claim_clip_deletion_tx(
+            &mut tx,
+            selected.id,
+            crate::ClipDeletionReason::Abandoned,
+            floor,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Some(guard))
+    }
+
     /// Oldest (by `started_at`) finished or in-progress clip for a
     /// camera. M2.1 used this for round-robin oldest-first
     /// eviction. M2.2 splits the call into
@@ -717,8 +815,8 @@ impl Store {
     /// effective directory, so one join resolves them all.
     pub async fn known_clip_paths(&self) -> Result<Vec<String>, StoreError> {
         let rows = sqlx::query(
-            "SELECT hot_path FROM active_motion_clips AS motion_clips
-              WHERE hot_path IS NOT NULL",
+            "SELECT hot_path FROM motion_clips
+              WHERE hot_path IS NOT NULL AND (camera_id NOT IN deleted_cameras OR id IN pending_clip_deletions)",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -757,6 +855,37 @@ impl Store {
         let now = Utc::now();
         // Read-then-write, so the write lock is taken up front (BUG-334).
         let mut tx = self.begin_tx().await?;
+        let deleted = self
+            .delete_clip_metadata_tx(&mut tx, clip_id, floor, now)
+            .await?;
+        tx.commit().await?;
+        Ok(deleted)
+    }
+
+    async fn delete_clip_metadata_tx(
+        &self,
+        tx: &mut crate::SqliteTx<'_>,
+        clip_id: ClipId,
+        floor: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Result<DeletedClip, StoreError> {
+        let deleted = self
+            .account_clip_deletion_tx(tx, clip_id, floor, now)
+            .await?;
+        sqlx::query("DELETE FROM motion_clips WHERE id = ?")
+            .bind(clip_id)
+            .execute(&mut **tx)
+            .await?;
+        Ok(deleted)
+    }
+
+    pub(crate) async fn account_clip_deletion_tx(
+        &self,
+        tx: &mut crate::SqliteTx<'_>,
+        clip_id: ClipId,
+        floor: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Result<DeletedClip, StoreError> {
         // SPEC-202 — the gate is read before the DELETE: `events.clip_id`
         // cascades and `RETURNING` sees the row after it, so a gate read
         // there never sees the clip's own alert and calls a matched clip held.
@@ -767,19 +896,15 @@ impl Store {
         ))
         .bind(clip_id)
         .bind(floor)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?
         .ok_or_else(|| StoreError::NotFound(format!("motion_clip id={clip_id}")))?;
-        sqlx::query("DELETE FROM motion_clips WHERE id = ?")
-            .bind(clip_id)
-            .execute(&mut *tx)
-            .await?;
         let (queued, selected) = (row.get::<bool, _>(2), row.get::<bool, _>(3));
         if queued && selected {
             let evicted = DeliveryCounters::evicted(row.get(1));
             add_to_bucket(
                 self,
-                &mut tx,
+                tx,
                 row.get(0),
                 RecordingSource::Ordinary,
                 now,
@@ -794,15 +919,76 @@ impl Store {
             .bind(row.get::<CameraId, _>(0))
             .bind(row.get::<i64, _>(1))
             .bind(now.to_rfc3339_opts(SecondsFormat::Millis, true))
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         }
-        tx.commit().await?;
         Ok(DeletedClip {
             camera_id: row.get(0),
             size_bytes: row.get(1),
             held: queued && !selected,
         })
+    }
+
+    /// Pressure-specific deletion. Unlike retention, upload completion must win.
+    pub async fn pressure_delete_clip(
+        &self,
+        selected: &ClipRow,
+        finished_before: DateTime<Utc>,
+        hot_handles: &[String],
+    ) -> Result<PressureDelete, StoreError> {
+        let Ok(guard) = self.clip_operation_lock(selected.id).try_write_owned() else {
+            return Ok(PressureDelete::Owned);
+        };
+        let floor = self.eviction_floor().await;
+        let mut tx = self.begin_tx().await?;
+        let eligible: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM active_motion_clips
+              WHERE id = ?1 AND cold_handle IS NULL AND ended_at <= ?2
+                AND hot_handle = ?3 AND hot_path = ?4
+                AND hot_handle IN (SELECT value FROM json_each(?5)) AND cold_quarantined = ?6)",
+        )
+        .bind(selected.id)
+        .bind(finished_before.to_rfc3339())
+        .bind(&selected.hot_handle)
+        .bind(&selected.hot_path)
+        .bind(serde_json::to_string(hot_handles)?)
+        .bind(selected.cold_quarantined)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !eligible {
+            return Ok(PressureDelete::Changed);
+        }
+        let soft_available: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM active_motion_clips
+              WHERE hot_handle IS NOT NULL AND cold_handle IS NOT NULL
+                AND hot_handle IN (SELECT value FROM json_each(?1)))",
+        )
+        .bind(serde_json::to_string(hot_handles)?)
+        .fetch_one(&mut *tx)
+        .await?;
+        if soft_available {
+            return Ok(PressureDelete::SoftAvailable);
+        }
+        let pending: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM motion_clips WHERE id IN pending_clip_deletions
+              AND hot_handle IN (SELECT value FROM json_each(?1)))",
+        )
+        .bind(serde_json::to_string(hot_handles)?)
+        .fetch_one(&mut *tx)
+        .await?;
+        if pending {
+            return Ok(PressureDelete::Pending);
+        }
+        let reason = if selected.cold_quarantined {
+            crate::ClipDeletionReason::Quarantine
+        } else {
+            crate::ClipDeletionReason::Pressure
+        };
+        let deleted = self
+            .claim_clip_deletion_tx(&mut tx, selected.id, reason, floor)
+            .await?;
+        tx.commit().await?;
+        Ok(PressureDelete::Deleted { deleted, guard })
     }
 
     /// Clip rows older than the supplied cutoff, oldest-first. Used by
@@ -1834,58 +2020,111 @@ impl Store {
         row.map(clip_row_from_row).transpose()
     }
 
-    /// Hard-evict candidate: oldest *closed* clip per camera that has
-    /// NEVER been replicated to cold. Hard-eviction goes through
-    /// [`Self::cascade_delete_clip_metadata`] which removes
-    /// `motion_events` + linked `events` via FK CASCADE. Replaces
-    /// the M2.1 [`Self::oldest_clip_for_camera`] for the eviction
-    /// loop's Pass 2.
-    ///
-    /// **Never returns a clip the recorder is still writing.** An
-    /// in-flight clip has `ended_at IS NULL` and — because the cold
-    /// replicator only uploads a clip once `close_clip` has stamped
-    /// its `sha256` — also `cold_handle IS NULL`. Without the
-    /// `ended_at` guard it therefore matched this query, and on a box
-    /// whose replicator is healthy (every closed clip already cold)
-    /// it was frequently the *only* match, so disk pressure
-    /// cascade-deleted the row out from under the running supervisor.
-    /// The supervisor kept its now-dangling `ClipHandle` until the
-    /// next rotation and every `insert_motion_event` in between died
-    /// on `FOREIGN KEY constraint failed` — minutes of motion history
-    /// lost per pressure episode. See BUG-170.
-    ///
-    /// `abandoned_cutoff` keeps that guard from becoming a storage
-    /// leak: a clip whose `ended_at` is still NULL but which started
-    /// before the cutoff was orphaned by a crash (the supervisor
-    /// rotates a clip once it exceeds its max duration, so an older
-    /// still-open row has no recorder behind it), so it stays
-    /// evictable. Without this escape a single hard kill mid-clip
-    /// would leave an undeletable row per camera and a full disk could
-    /// never be reclaimed.
-    ///
-    /// Returns `Ok(None)` when every clip for this camera has been
-    /// cold-replicated or is still being recorded — at that point the
-    /// eviction loop must either fall back to soft-eviction (already
-    /// failed in Pass 1 for this camera) or refuse to evict (cold-only
-    /// clips are undeletable until the operator clears cold).
+    /// Oldest finished, unreplicated clip eligible at the supplied grace cutoff.
+    /// Open rows require recorder reconciliation, never an age-only assumption.
     pub async fn find_hard_evict_candidate(
         &self,
         camera_id: CameraId,
-        abandoned_cutoff: DateTime<Utc>,
+        finished_before: DateTime<Utc>,
     ) -> Result<Option<ClipRow>, StoreError> {
-        let row = sqlx::query(&format!(
+        let handles: Vec<String> = self
+            .list_storage_backends()
+            .await?
+            .into_iter()
+            .map(|b| b.handle)
+            .collect();
+        self.find_pressure_hard_candidate(camera_id, finished_before, &handles)
+            .await
+    }
+
+    pub async fn find_pressure_hard_candidate(
+        &self,
+        camera_id: CameraId,
+        finished_before: DateTime<Utc>,
+        hot_handles: &[String],
+    ) -> Result<Option<ClipRow>, StoreError> {
+        Ok(self
+            .pressure_hard_candidates(camera_id, finished_before, hot_handles, None, 1)
+            .await?
+            .pop())
+    }
+
+    /// Keyset pages let pressure skip owned/stale rows without starving a camera.
+    pub async fn pressure_hard_candidates(
+        &self,
+        camera_id: CameraId,
+        finished_before: DateTime<Utc>,
+        hot_handles: &[String],
+        after: Option<(DateTime<Utc>, ClipId)>,
+        limit: i64,
+    ) -> Result<Vec<ClipRow>, StoreError> {
+        let rows = sqlx::query(&format!(
             "{CLIP_SELECT_COLUMNS_BASE}
-              WHERE camera_id = ?
-                AND cold_handle IS NULL
-                AND (ended_at IS NOT NULL OR started_at < ?)
-              ORDER BY started_at ASC
-              LIMIT 1"
+              WHERE camera_id = ?1 AND cold_handle IS NULL
+                AND ended_at <= ?2
+                AND hot_handle IN (SELECT value FROM json_each(?3))
+                AND (?4 IS NULL OR (started_at, id) > (?4, ?5))
+              ORDER BY started_at ASC, id ASC LIMIT ?6"
         ))
         .bind(camera_id)
-        .bind(abandoned_cutoff.to_rfc3339())
-        .fetch_optional(&self.pool)
+        .bind(finished_before.to_rfc3339())
+        .bind(serde_json::to_string(hot_handles)?)
+        .bind(after.map(|(at, _)| at.to_rfc3339()))
+        .bind(after.map(|(_, id)| id))
+        .bind(limit.clamp(1, 128))
+        .fetch_all(&self.pool)
         .await?;
-        row.map(clip_row_from_row).transpose()
+        rows.into_iter().map(clip_row_from_row).collect()
+    }
+
+    /// Filter physical scope and completion grace before biggest-first ranking.
+    pub async fn pressure_quarantined_candidates(
+        &self,
+        finished_before: DateTime<Utc>,
+        hot_handles: &[String],
+        after: Option<(i64, ClipId)>,
+        limit: i64,
+    ) -> Result<Vec<ClipRow>, StoreError> {
+        let rows = sqlx::query(&format!(
+            "{CLIP_SELECT_COLUMNS_BASE}
+              WHERE cold_quarantined = 1 AND cold_handle IS NULL
+                AND ended_at <= ?1
+                AND hot_handle IN (SELECT value FROM json_each(?2))
+                AND (?3 IS NULL OR size_bytes < ?3 OR (size_bytes = ?3 AND id > ?4))
+              ORDER BY size_bytes DESC, id ASC LIMIT ?5"
+        ))
+        .bind(finished_before.to_rfc3339())
+        .bind(serde_json::to_string(hot_handles)?)
+        .bind(after.map(|(size, _)| size))
+        .bind(after.map(|(_, id)| id))
+        .bind(limit.clamp(1, 128))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(clip_row_from_row).collect()
+    }
+
+    /// A bounded page of redundant copies, globally oldest first. The caller
+    /// supplies only backends on the filesystem whose pressure is being relieved.
+    pub async fn pressure_soft_candidates(
+        &self,
+        hot_handles: &[String],
+        after: Option<(DateTime<Utc>, ClipId)>,
+        limit: i64,
+    ) -> Result<Vec<ClipRow>, StoreError> {
+        let rows = sqlx::query(&format!(
+            "{CLIP_SELECT_COLUMNS_BASE}
+              WHERE hot_handle IS NOT NULL AND cold_handle IS NOT NULL
+                AND hot_handle IN (SELECT value FROM json_each(?1))
+                AND (?2 IS NULL OR (started_at, id) > (?2, ?3))
+              ORDER BY started_at ASC, id ASC LIMIT ?4"
+        ))
+        .bind(serde_json::to_string(hot_handles)?)
+        .bind(after.map(|(at, _)| at.to_rfc3339()))
+        .bind(after.map(|(_, id)| id))
+        .bind(limit.clamp(1, 128))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(clip_row_from_row).collect()
     }
 
     /// The largest quarantined clip still occupying hot storage.
@@ -2287,7 +2526,8 @@ const HELD_WHERE: &str = "cold_handle IS NULL AND ended_at IS NOT NULL
     AND cold_quarantined = 0
     AND (?1 IS NULL OR started_at >= ?1)";
 
-const CLIP_SELECT_COLUMNS_BASE: &str = "SELECT id, camera_id, started_at, ended_at, duration_ms,
+pub(crate) const CLIP_SELECT_COLUMNS_BASE: &str =
+    "SELECT id, camera_id, started_at, ended_at, duration_ms,
             size_bytes, codec, container,
             hot_handle, hot_path, cold_handle, cold_path, cold_uploaded_at, sha256,
             priority, frame_width, frame_height,
@@ -2304,7 +2544,7 @@ const CLIP_SELECT_COLUMNS_WHERE_ID: &str =
             cold_quarantined, cold_last_error
        FROM active_motion_clips AS motion_clips WHERE id = ?";
 
-fn clip_row_from_row(row: sqlx::sqlite::SqliteRow) -> Result<ClipRow, StoreError> {
+pub(crate) fn clip_row_from_row(row: sqlx::sqlite::SqliteRow) -> Result<ClipRow, StoreError> {
     let started_at = parse_ts(row.get::<String, _>(2).as_str())?;
     let ended_at = row
         .try_get::<Option<String>, _>(3)?

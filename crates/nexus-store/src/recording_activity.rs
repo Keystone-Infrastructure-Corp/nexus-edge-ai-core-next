@@ -346,6 +346,8 @@ mod tests {
         Store {
             pool,
             delivery: Default::default(),
+            clip_operations: Default::default(),
+            startup_clip_high_water: 0,
         }
     }
 

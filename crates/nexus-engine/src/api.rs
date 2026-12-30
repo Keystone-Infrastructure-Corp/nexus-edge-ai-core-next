@@ -4105,6 +4105,8 @@ struct StorageLocalResponse {
     fs_free_bytes: Option<u64>,
     /// Free-pct under clips_dir, 0..=100.
     free_pct: Option<f32>,
+    /// Read-only database/WAL and database-filesystem snapshot.
+    database: Option<crate::database_storage::DatabaseStorage>,
 
     // --- watermark FSM snapshot ---
     /// Current watermark level: `"ok" | "low" | "panic"`. Derived
@@ -4136,6 +4138,7 @@ async fn get_storage_local(
         s.panic_watermark_pct,
     );
     let per_camera = s.store.per_camera_clip_stats().await?;
+    let database = crate::database_storage::sample(&s.store, &s.clips_dir).await;
     Ok(Json(StorageLocalResponse {
         recorder_kind: s.recorder.kind(),
         panic,
@@ -4144,6 +4147,7 @@ async fn get_storage_local(
         fs_used_bytes: stats.used_bytes,
         fs_free_bytes: stats.free_bytes,
         free_pct: stats.free_pct,
+        database,
         watermark_state,
         watermark_low_pct: s.low_watermark_pct,
         watermark_panic_pct: s.panic_watermark_pct,
@@ -4463,6 +4467,7 @@ async fn get_storage(State(s): State<ApiState>) -> Result<Json<StorageResponse>,
         s.panic_watermark_pct,
     );
     let per_camera = s.store.per_camera_clip_stats().await?;
+    let database = crate::database_storage::sample(&s.store, &s.clips_dir).await;
     let hot = StorageLocalResponse {
         recorder_kind: s.recorder.kind(),
         panic,
@@ -4471,6 +4476,7 @@ async fn get_storage(State(s): State<ApiState>) -> Result<Json<StorageResponse>,
         fs_used_bytes: stats.used_bytes,
         fs_free_bytes: stats.free_bytes,
         free_pct: stats.free_pct,
+        database,
         watermark_state,
         watermark_low_pct: s.low_watermark_pct,
         watermark_panic_pct: s.panic_watermark_pct,
@@ -19087,6 +19093,36 @@ pub(crate) mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         let body = to_bytes(res.into_body(), 256 * 1024).await.unwrap();
         serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn storage_responses_report_database_space_without_losing_hot_fields() {
+        let (state, _store, _dir, _reg, _bus) = build_test_state(None).await;
+        let app = super::router(state);
+        let combined = get_storage_json(app.clone()).await;
+        assert!(combined["hot"]["database"].is_object(), "{combined}");
+        assert!(combined["hot"]["database"]["logical_bytes"]
+            .as_u64()
+            .is_some());
+        assert_eq!(
+            combined["hot"]["database"]["same_filesystem_as_clips"],
+            true
+        );
+        assert!(combined["hot"]["clips_dir"].is_string());
+        assert!(combined["usb"].is_object());
+
+        let mut req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/storage/local")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(loopback_peer()));
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), 256 * 1024).await.unwrap();
+        let local: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(local["database"].is_object(), "{local}");
+        assert!(local["fs_free_bytes"].as_u64().is_some());
     }
 
     /// SPEC-090 — the storage-status read carries the versioned

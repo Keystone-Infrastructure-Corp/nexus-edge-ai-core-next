@@ -81,6 +81,8 @@ name = "nexus-netd"
 path = "src/bin/nexus_netd.rs"
 
 [dependencies]
+# Read-only retention and database-space queries use the existing workspace SQLx.
+sqlx = { workspace = true }
 nexus-types = { workspace = true }
 nexus-config = { workspace = true }
 nexus-bus = { workspace = true }
@@ -319,7 +321,6 @@ rand = { workspace = true }
 # Used by audit_retention tests to backdate `audit_log.created_at`
 # (Store has no public API for inserting at a specified historical
 # timestamp — by design; sweeper tests are the only consumer).
-sqlx = { workspace = true }
 # M6 Phase 3 Step 3.1 — fake OIDC IdP for the discovery + JWKS
 # fetch path. `wiremock` boots a real tokio HTTP server so we
 # can validate the live HTTP code-path, not just a mocked

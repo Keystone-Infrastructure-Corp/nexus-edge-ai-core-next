@@ -1373,6 +1373,15 @@ async fn upload_one(
     clip: &ClipRow,
     attached_history: Option<bool>,
 ) -> Result<(), UploadError> {
+    // Acquiring after deletion is harmless: re-read before touching the source.
+    // Cancellation and failed attempts drop ownership along with the transfer guard.
+    let _ownership = store.clip_operation_lock(clip.id).read_owned().await;
+    let Some(current) = store.get_clip(clip.id).await.map_err(UploadError::Store)? else {
+        return Ok(());
+    };
+    if current.hot_path != clip.hot_path || current.hot_handle != clip.hot_handle {
+        return Ok(());
+    }
     // SPEC-090 — in flight until this returns, after the completion commits.
     let _transfer = store.begin_transfer(RecordingSource::Ordinary, clip.id);
     let hot_path_rel = clip
@@ -3273,6 +3282,50 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn pressure_cannot_destroy_an_in_flight_motion_upload() {
+        let (store, clip_id, clips_dir, _dir) = seed_one_pending_clip().await;
+        sqlx::query("UPDATE motion_clips SET ended_at = ? WHERE id = ?")
+            .bind((Utc::now() - ChronoDuration::hours(1)).to_rfc3339())
+            .bind(clip_id)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let backend = MockBackend::new("mock", HealthStatus::Ok);
+        let evictor = store.clone();
+        let root = clips_dir.clone();
+        *backend.first_put_hook.lock() = Some(Box::pin(async move {
+            let bus: Arc<dyn nexus_bus::Bus> = Arc::new(nexus_bus::BroadcastBus::new(64));
+            assert!(
+                !crate::storage_safety::evict_one(&evictor, &root, &bus, &mut Default::default())
+                    .await
+                    .unwrap(),
+                "pressure must not delete an owned upload"
+            );
+            assert!(evictor.get_clip(clip_id).await.unwrap().is_some());
+        }));
+        let clip = store.get_clip(clip_id).await.unwrap().unwrap();
+        let cfg = announce_cfg(clips_dir, Arc::new(TunnelOutbox::new()));
+        upload_one(
+            &cfg,
+            &store,
+            &*backend,
+            &TokenBucket::new(0),
+            "mock",
+            &clip,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(store
+            .get_clip(clip_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .cold_handle
+            .is_some());
+    }
+
     /// PR #404 review — the evictor deletes a motion clip's row (counting it
     /// lost) while its PUT is in flight with the bytes already read. The PUT
     /// still lands, with or without a blob URL to announce, so the clip
@@ -3643,6 +3696,10 @@ mod tests {
         let stopped = snap().await;
         assert_eq!(stopped.ordinary.in_flight.unwrap().count, 0, "not stale");
         assert_eq!(stopped.ordinary.ready.count, 1, "still queued");
+        assert!(
+            store.clip_operation_lock(clip_id).try_write_owned().is_ok(),
+            "cancellation releases the source ownership guard"
+        );
 
         run_tick(&store, &clips_dir, &backend).await;
         let restarted = snap().await;

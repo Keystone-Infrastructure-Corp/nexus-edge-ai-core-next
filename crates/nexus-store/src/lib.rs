@@ -10,6 +10,7 @@
 
 pub mod alert_clip;
 pub mod audit;
+pub mod clip_deletion;
 pub mod cloud;
 pub mod diag_snapshot;
 pub mod entity;
@@ -28,6 +29,7 @@ pub mod users;
 pub mod visual_prompts;
 pub use alert_clip::{AlertClipColdMark, AlertClipId, AlertClipRow, NewAlertClip};
 pub use audit::{AuditActorKind, AuditEntry, AuditFilter, AuditOutcome, NewAuditEntry};
+pub use clip_deletion::{ClipDeletionReason, ClipUnlinkOutcome, PendingClipDeletion};
 pub use entity::{EntityLocalRecord, EntityLocalUpsert};
 pub use fleet::{FleetManagedMarker, FleetMarkerWrite};
 pub use motion::{
@@ -270,6 +272,18 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0048_camera_cleanup",
         include_str!("../migrations/0048_camera_cleanup.sql"),
     ),
+    (
+        "0049_clip_reclaim_order",
+        include_str!("../migrations/0049_clip_reclaim_order.sql"),
+    ),
+    (
+        "0050_clip_deletion_journal",
+        include_str!("../migrations/0050_clip_deletion_journal.sql"),
+    ),
+    (
+        "0051_pending_clip_deletion",
+        include_str!("../migrations/0051_pending_clip_deletion.sql"),
+    ),
 ];
 
 #[derive(Debug, Error)]
@@ -307,6 +321,14 @@ pub struct Store {
     pool: SqlitePool,
     /// SPEC-090 accounting state that lives only in this process.
     delivery: Arc<recording_delivery::DeliveryState>,
+    clip_operations: Arc<std::sync::Mutex<std::collections::HashMap<i64, ClipOperation>>>,
+    /// IDs allocated after boot can never be crash leftovers in this process.
+    startup_clip_high_water: ClipId,
+}
+
+struct ClipOperation {
+    lock: std::sync::Weak<tokio::sync::RwLock<()>>,
+    paths: std::collections::HashSet<String>,
 }
 
 /// SPEC-089 — a new opaque `recording_policy_revision`: 32 hex digits of a
@@ -317,6 +339,60 @@ pub fn new_recording_policy_revision() -> String {
 }
 
 impl Store {
+    /// Shared ownership from recording/upload through completion. Destructive
+    /// cleanup takes an exclusive guard and keeps it through file removal.
+    pub fn clip_operation_lock(&self, id: i64) -> Arc<tokio::sync::RwLock<()>> {
+        let mut locks = self
+            .clip_operations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        locks.retain(|_, operation| operation.lock.strong_count() > 0);
+        if let Some(lock) = locks
+            .get(&id)
+            .and_then(|operation| operation.lock.upgrade())
+        {
+            return lock;
+        }
+        let lock = Arc::new(tokio::sync::RwLock::new(()));
+        locks.insert(
+            id,
+            ClipOperation {
+                lock: Arc::downgrade(&lock),
+                paths: Default::default(),
+            },
+        );
+        lock
+    }
+
+    /// Register an exact media path while holding this clip's read guard, before
+    /// creating/renaming the file. Failed finalization keeps these paths protected.
+    pub fn register_owned_clip_path(&self, id: ClipId, path: String) {
+        if let Some(operation) = self
+            .clip_operations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&id)
+        {
+            operation.paths.insert(path);
+        }
+    }
+
+    /// An orphan scan must recheck ownership after its filesystem snapshot.
+    pub fn clip_path_is_owned(&self, path: &str) -> bool {
+        let mut operations = self
+            .clip_operations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        operations.retain(|_, operation| operation.lock.strong_count() > 0);
+        operations.values().any(|operation| {
+            operation.paths.contains(path)
+                && operation
+                    .lock
+                    .upgrade()
+                    .is_some_and(|lock| lock.try_write_owned().is_err())
+        })
+    }
+
     pub async fn open(cfg: &StoreConfig) -> Result<Self, StoreError> {
         // Strip leading `sqlite:` so SqliteConnectOptions::from_str-style parsing works.
         let url = cfg.url.trim_start_matches("sqlite:");
@@ -346,9 +422,15 @@ impl Store {
         };
         Self::assign_recording_policy_revisions(&mut *pool.acquire().await?).await?;
 
+        let startup_clip_high_water =
+            sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM motion_clips")
+                .fetch_one(&pool)
+                .await?;
         Ok(Self {
             pool,
             delivery: Arc::default(),
+            clip_operations: Arc::default(),
+            startup_clip_high_water,
         })
     }
 
@@ -753,7 +835,18 @@ impl Store {
     pub async fn cleanup_camera_batch(&self) -> Result<bool, StoreError> {
         // Never upgrade a read snapshot or hold a writer while idle.
         let Some(id): Option<CameraId> =
-            sqlx::query_scalar("SELECT id FROM deleted_cameras LIMIT 1")
+            sqlx::query_scalar(
+                "SELECT id FROM deleted_cameras c WHERE
+                    NOT EXISTS (SELECT 1 FROM motion_clips WHERE camera_id = c.id AND id IN pending_clip_deletions)
+                    OR EXISTS (SELECT 1 FROM motion_clips WHERE camera_id = c.id AND id NOT IN pending_clip_deletions)
+                    OR EXISTS (SELECT 1 FROM motion_events WHERE camera_id = c.id)
+                    OR EXISTS (SELECT 1 FROM events WHERE camera_id = c.id)
+                    OR EXISTS (SELECT 1 FROM alert_clips WHERE camera_id = c.id)
+                    OR EXISTS (SELECT 1 FROM camera_visual_prompts WHERE camera_id = c.id)
+                    OR EXISTS (SELECT 1 FROM motion_events WHERE clip_id IN
+                        (SELECT id FROM motion_clips WHERE camera_id = c.id AND id NOT IN pending_clip_deletions))
+                 ORDER BY id LIMIT 1",
+            )
                 .fetch_optional(&self.pool)
                 .await?
         else {
@@ -790,14 +883,14 @@ impl Store {
             // camera's alerts instead of cascading through its outbox.
             "DELETE FROM motion_events WHERE id IN (
                  SELECT id FROM motion_events WHERE clip_id IN (
-                     SELECT id FROM motion_clips WHERE camera_id = ?1
+                     SELECT id FROM motion_clips WHERE camera_id = ?1 AND id NOT IN pending_clip_deletions
                       ORDER BY started_at, id LIMIT ?2) LIMIT ?2)",
             "UPDATE events SET clip_id = NULL WHERE rowid IN (
                  SELECT rowid FROM events WHERE clip_id IN (
-                     SELECT id FROM motion_clips WHERE camera_id = ?1
+                     SELECT id FROM motion_clips WHERE camera_id = ?1 AND id NOT IN pending_clip_deletions
                       ORDER BY started_at, id LIMIT ?2) LIMIT ?2)",
             "DELETE FROM motion_clips WHERE id IN (
-                 SELECT id FROM motion_clips WHERE camera_id = ?1
+                 SELECT id FROM motion_clips WHERE camera_id = ?1 AND id NOT IN pending_clip_deletions
                   ORDER BY started_at, id LIMIT ?2)",
             "UPDATE events SET alert_clip_id = NULL WHERE rowid IN (
                  SELECT rowid FROM events WHERE alert_clip_id IN (
@@ -822,8 +915,12 @@ impl Store {
             }
         }
         Self::finish_camera_delete(&mut tx, id).await?;
+        let remains: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cameras WHERE id = ?)")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
         tx.commit().await?;
-        Ok(true)
+        Ok(!remains)
     }
 
     pub async fn list_rules(&self) -> Result<Vec<RuleConfig>, StoreError> {
@@ -1138,6 +1235,8 @@ impl Store {
         if !exists {
             return Err(StoreError::NotFound(format!("motion_clip id={clip_id}")));
         }
+        self.prepare_clip_deletion_tx(&mut tx, clip_id, ClipDeletionReason::RecorderDiscard)
+            .await?;
         sqlx::query("UPDATE events SET clip_id = NULL WHERE clip_id = ?")
             .bind(clip_id)
             .execute(&mut *tx)
@@ -1343,7 +1442,7 @@ impl Store {
                FROM alert_sink_outbox INDEXED BY idx_alert_sink_outbox_drain
               WHERE status = 'pending'
                 AND NOT EXISTS (SELECT 1 FROM events e WHERE e.event_id = alert_sink_outbox.event_id
-                                AND e.camera_id IN deleted_cameras)
+                                AND (e.camera_id IN deleted_cameras OR e.clip_id IN pending_clip_deletions))
                 AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
               ORDER BY id ASC
               LIMIT ?",
