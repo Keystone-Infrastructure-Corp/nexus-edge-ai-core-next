@@ -249,6 +249,10 @@ impl RemoteAccess {
 /// answer rather than a timeout while sshd is slow to reload.
 const ADOPT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Principal readiness and both transport dials share one bounded setup
+/// budget; the original session deadline can end the wait sooner.
+const SETUP_WAIT: Duration = Duration::from_secs(10);
+
 /// The two privileged operations that write sshd's principal file. A
 /// trait only so tests can observe their order; production is
 /// [`HostApplier`].
@@ -357,31 +361,32 @@ impl RemoteShellManager {
     /// Called on every open and every close, including refusals, so a crashed
     /// or force-killed session can never leave a usable principal behind.
     ///
-    /// Fire-and-forget on purpose. The byte pump must not wait on a `sudo`
-    /// round trip, and a failure here is fail-*closed* for new logins in the
-    /// open direction (no principal → no login) while an already-established
-    /// TCP session is still killed by the pump's own cancellation path.
+    /// New sessions await the result before dialing; close cleanup detaches.
+    /// The task owns the writer lock even if its caller stops waiting, because
+    /// dropping the applier future cannot stop its `spawn_blocking` write.
     ///
     /// The write runs under `principals_writer` and snapshots the live set
     /// only once it holds it, so whichever write lands last is the current
     /// set — never a stale spawn-time snapshot, never undone by a CA install.
-    fn resync_principals(self: &Arc<Self>) {
+    fn resync_principals(
+        self: &Arc<Self>,
+    ) -> tokio::task::JoinHandle<Result<(), crate::ssh_ca::SshCaError>> {
         let this = Arc::clone(self);
         tokio::spawn(async move {
             let _writer = this.principals_writer.lock().await;
-            this.write_principals().await;
-        });
+            this.write_principals().await
+        })
     }
 
     /// Write the current live set. Caller holds `principals_writer`.
-    async fn write_principals(&self) {
+    async fn write_principals(&self) -> Result<(), crate::ssh_ca::SshCaError> {
         let live: std::collections::BTreeSet<String> = self.live.lock().keys().cloned().collect();
-        if let Err(e) = self.applier.sync_principals(live).await {
+        self.applier.sync_principals(live).await.inspect_err(|e| {
             warn!(
                 reason = e.code(),
                 "remote access: could not sync session principals"
             );
-        }
+        })
     }
 
     /// Run [`Self::adopt_ssh_ca`] on its own task. The task takes
@@ -424,7 +429,7 @@ impl RemoteShellManager {
                 "remote access: SSH CA adoption failed; native sessions will be refused"
             ),
         }
-        self.write_principals().await;
+        let _ = self.write_principals().await;
     }
 
     /// A queued policy update may revoke access before this open.
@@ -499,10 +504,9 @@ impl RemoteShellManager {
             );
             return;
         }
-        // Authorise this session's principal BEFORE announcing the session as
-        // open. The recipient still has to paste an ssh command, so the
-        // applier round trip is never on a latency-sensitive path.
-        self.resync_principals();
+        // Readiness consumes the original session budget, including time
+        // queued before this detached task is first polled.
+        let deadline = self.deadline(payload.expires_at.as_str());
 
         info!(
             session_id = %session_id,
@@ -512,7 +516,7 @@ impl RemoteShellManager {
 
         let this = Arc::clone(self);
         tokio::spawn(async move {
-            let outcome = this.run(&payload, cancel_rx, &stop_slot).await;
+            let outcome = this.run(&payload, cancel_rx, &stop_slot, deadline).await;
             this.live.lock().remove(&outcome.session_id);
             this.resync_principals();
             info!(
@@ -645,38 +649,72 @@ impl RemoteShellManager {
 
     /// Run one session to completion.
     async fn run(
-        &self,
+        self: &Arc<Self>,
         payload: &ShellSessionOpenPayload,
         mut cancel_rx: tokio::sync::mpsc::Receiver<()>,
         stop_slot: &Mutex<Option<Stop>>,
+        deadline: tokio::time::Instant,
     ) -> Outcome {
         let session_id = payload.session_id.clone();
-        let deadline = self.deadline(payload.expires_at.as_str());
-
-        let ws = match self
-            .tunnel
-            .connect_side_channel(&payload.side_channel_url)
-            .await
-        {
-            Ok(ws) => ws,
-            Err(e) => {
-                return Outcome::failed(
-                    session_id,
-                    reason::SIDE_CHANNEL_FAILED,
-                    format!("side channel dial failed: {e}"),
-                )
-            }
-        };
-
-        let tcp = match TcpStream::connect(&self.cfg().target).await {
-            Ok(s) => s,
-            Err(e) => {
-                return Outcome::failed(
-                    session_id,
+        if deadline <= tokio::time::Instant::now() {
+            return Outcome::failed(
+                session_id,
+                reason::EXPIRED,
+                "remote shell expired before setup".to_string(),
+            );
+        }
+        let setup = async {
+            self.resync_principals()
+                .await
+                .unwrap_or(Err(crate::ssh_ca::SshCaError::Stage))
+                .map_err(|e| {
+                    Outcome::failed(
+                        session_id.clone(),
+                        reason::SSHD_UNREACHABLE,
+                        format!("session principal sync failed: {}", e.code()),
+                    )
+                })?;
+            let ws = self
+                .tunnel
+                .connect_side_channel(&payload.side_channel_url)
+                .await
+                .map_err(|e| {
+                    Outcome::failed(
+                        session_id.clone(),
+                        reason::SIDE_CHANNEL_FAILED,
+                        format!("side channel dial failed: {e}"),
+                    )
+                })?;
+            let tcp = TcpStream::connect(&self.cfg().target).await.map_err(|e| {
+                Outcome::failed(
+                    session_id.clone(),
                     reason::SSHD_UNREACHABLE,
                     format!("cannot reach {}: {}", self.cfg().target, e.kind()),
                 )
-            }
+            })?;
+            Ok((ws, tcp))
+        };
+        let (ws, tcp) = tokio::select! {
+            biased;
+            _ = cancel_rx.recv() => return Outcome::failed(
+                session_id.clone(),
+                cancelled_reason(*stop_slot.lock()),
+                "remote shell stopped during setup".to_string(),
+            ),
+            _ = tokio::time::sleep_until(deadline) => return Outcome::failed(
+                session_id.clone(),
+                reason::EXPIRED,
+                "remote shell expired during setup".to_string(),
+            ),
+            result = tokio::time::timeout(SETUP_WAIT, setup) => match result {
+                Ok(Ok(transport)) => transport,
+                Ok(Err(outcome)) => return outcome,
+                Err(_) => return Outcome::failed(
+                    session_id.clone(),
+                    reason::SSHD_UNREACHABLE,
+                    "remote shell setup timed out".to_string(),
+                ),
+            },
         };
 
         let tally = pump_shell(ws, tcp, deadline, payload.max_bytes, &mut cancel_rx).await;
@@ -1040,6 +1078,7 @@ pub(crate) mod tests {
         /// When set, the next sync parks on this gate until released.
         hold_next_sync: parking_lot::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
         sync_parked: AtomicBool,
+        fail_next_sync: parking_lot::Mutex<Option<crate::ssh_ca::SshCaError>>,
         /// When set, the next install parks on this gate until released —
         /// an sshd reload stuck on the systemd job timeout.
         hold_next_install: parking_lot::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
@@ -1076,6 +1115,9 @@ pub(crate) mod tests {
             if let Some(gate) = gate {
                 self.sync_parked.store(true, Ordering::SeqCst);
                 drop(gate.acquire().await);
+            }
+            if let Some(error) = self.fail_next_sync.lock().take() {
+                return Err(error);
             }
             *self.file.lock() = live;
             self.syncs.fetch_add(1, Ordering::SeqCst);
@@ -1127,6 +1169,298 @@ pub(crate) mod tests {
 
     fn set(ids: &[&str]) -> BTreeSet<String> {
         ids.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    fn opening_fixture(
+        max_session_secs: u64,
+    ) -> (
+        Arc<RemoteShellManager>,
+        Arc<FakeApplier>,
+        Arc<CapturingTunnel>,
+    ) {
+        let access = Arc::new(RemoteAccess::new(
+            nexus_config::RemoteAccessConfig {
+                max_session_secs,
+                ..Default::default()
+            },
+            true,
+        ));
+        let (manager, fake) = unattached_manager_with_fake(&access);
+        let tunnel = Arc::new(CapturingTunnel::default());
+        manager.outbox.set_handle(Some(tunnel.clone()));
+        (manager, fake, tunnel)
+    }
+
+    fn opening_payload() -> nexus_cloud_protocol::v1::ShellSessionOpenPayload {
+        nexus_cloud_protocol::v1::ShellSessionOpenPayload {
+            actor_token: String::new(),
+            expires_at: (Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+            max_bytes: None,
+            session_id: "00000000-0000-4000-8000-000000000001".to_string(),
+            side_channel_url: "wss://cloud.invalid/shell/test".to_string(),
+        }
+    }
+
+    fn closed(tunnel: &CapturingTunnel) -> nexus_cloud_protocol::v1::ShellSessionClosedPayload {
+        let sent = tunnel.sent.lock();
+        assert_eq!(sent.len(), 1, "one terminal report per session");
+        match &sent[0].body {
+            nexus_cloud_protocol::v1::EnvelopeBody::ShellSessionClosed(payload) => payload.clone(),
+            other => panic!("unexpected envelope: {other:?}"),
+        }
+    }
+
+    async fn park_opening(
+        manager: &Arc<RemoteShellManager>,
+        fake: &FakeApplier,
+        payload: nexus_cloud_protocol::v1::ShellSessionOpenPayload,
+    ) -> Arc<tokio::sync::Semaphore> {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *fake.hold_next_sync.lock() = Some(gate.clone());
+        manager.start(payload);
+        settle().await;
+        assert!(fake.sync_parked.load(Ordering::SeqCst));
+        gate
+    }
+
+    /// A real TCP listener observes the first transport dial. A valid
+    /// client identity lets it reach TLS; the peer then leaves TLS pending.
+    async fn side_channel_listener(
+        manager: &mut Arc<RemoteShellManager>,
+        payload: &mut nexus_cloud_protocol::v1::ShellSessionOpenPayload,
+    ) -> tokio::net::TcpListener {
+        crate::tls::install_default_crypto_provider();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("wss://{}", listener.local_addr().unwrap());
+        Arc::get_mut(manager).unwrap().tunnel = nexus_cloud_client::TunnelClient::new(
+            format!("{base}/tunnel"),
+            cert.pem().into_bytes(),
+            key.serialize_pem().into_bytes(),
+            cert.pem().into_bytes(),
+        );
+        payload.side_channel_url = format!("{base}/shell/test");
+        listener
+    }
+
+    #[tokio::test]
+    async fn remote_shell_readiness_precedes_the_first_transport_dial() {
+        let (mut manager, fake, tunnel) = opening_fixture(60);
+        let mut payload = opening_payload();
+        let listener = side_channel_listener(&mut manager, &mut payload).await;
+        let session_id = payload.session_id.clone();
+        let gate = park_opening(&manager, &fake, payload).await;
+
+        let early_dial =
+            tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept()).await;
+        assert!(
+            early_dial.is_err(),
+            "no dial while principal sync is blocked"
+        );
+        assert!(tunnel.sent.lock().is_empty(), "startup remains pending");
+        gate.add_permits(1);
+        let (_peer, _) = tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept())
+            .await
+            .expect("transport starts after readiness")
+            .unwrap();
+        assert_eq!(*fake.file.lock(), set(&[&session_id]));
+
+        manager.close_all();
+        settle().await;
+        assert_eq!(closed(&tunnel).reason, super::reason::CORE_SHUTDOWN);
+        assert!(fake.file.lock().is_empty(), "close revokes the principal");
+    }
+
+    #[tokio::test]
+    async fn remote_shell_readiness_failure_refuses_transport_with_safe_detail() {
+        let (manager, fake, tunnel) = opening_fixture(60);
+        *fake.fail_next_sync.lock() = Some(crate::ssh_ca::SshCaError::ApplierFailed);
+        manager.start(opening_payload());
+        settle().await;
+
+        let report = closed(&tunnel);
+        assert_eq!(report.reason, super::reason::SSHD_UNREACHABLE);
+        assert_eq!(report.bytes_up, Some(0));
+        assert_eq!(report.bytes_down, Some(0));
+        assert_eq!(
+            report.error_message.as_deref(),
+            Some("session principal sync failed: applier_failed")
+        );
+        assert!(manager.live.lock().is_empty());
+        assert!(fake.file.lock().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn remote_shell_readiness_timeout_keeps_writer_locked_until_cleanup() {
+        let (manager, fake, tunnel) = opening_fixture(60);
+        let payload = opening_payload();
+        let gate = park_opening(&manager, &fake, payload).await;
+        let _sibling = manager.insert_test_session("sibling");
+        tokio::time::advance(std::time::Duration::from_secs(11)).await;
+        settle().await;
+
+        let report = closed(&tunnel);
+        assert_eq!(report.reason, super::reason::SSHD_UNREACHABLE);
+        assert!(report.error_message.unwrap().contains("timed out"));
+        assert_eq!(manager.live.lock().len(), 1, "only the sibling stays live");
+        assert!(
+            manager.principals_writer.try_lock().is_err(),
+            "timed-out write still owns the lock"
+        );
+        assert_eq!(
+            fake.syncs.load(Ordering::SeqCst),
+            0,
+            "cleanup cannot overtake the old write"
+        );
+
+        gate.add_permits(1);
+        settle().await;
+        assert_eq!(
+            *fake.file.lock(),
+            set(&["sibling"]),
+            "late write is followed by current live-set cleanup"
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_shell_readiness_cancellation_and_disable_cleanup_the_late_write() {
+        for (stop, expected) in [
+            (super::Stop::Operator, super::reason::OPERATOR_KILL),
+            (super::Stop::Disabled, super::reason::DISABLED_ON_CORE),
+            (super::Stop::Shutdown, super::reason::CORE_SHUTDOWN),
+        ] {
+            let (manager, fake, tunnel) = opening_fixture(60);
+            let payload = opening_payload();
+            let session_id = payload.session_id.clone();
+            let gate = park_opening(&manager, &fake, payload).await;
+            match stop {
+                super::Stop::Operator => {
+                    manager.on_close(&nexus_cloud_protocol::v1::ShellSessionClosePayload {
+                        reason: "operator_kill".to_string(),
+                        session_id,
+                    })
+                }
+                super::Stop::Disabled => {
+                    // No CA install is needed to exercise the attached disable path.
+                    manager.access.attach(&manager, None);
+                    manager.access.set_enabled(false).await;
+                }
+                super::Stop::Shutdown => manager.close_all(),
+            }
+            settle().await;
+
+            assert_eq!(closed(&tunnel).reason, expected);
+            assert!(manager.live.lock().is_empty());
+            assert!(manager.principals_writer.try_lock().is_err());
+            assert_eq!(fake.syncs.load(Ordering::SeqCst), 0);
+            gate.add_permits(1);
+            settle().await;
+            assert!(
+                fake.file.lock().is_empty(),
+                "cancelled principal must not survive its late write"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn remote_shell_readiness_obeys_cloud_and_local_expiry() {
+        for cloud_expires_first in [false, true] {
+            let (manager, fake, tunnel) = opening_fixture(if cloud_expires_first { 60 } else { 2 });
+            let mut payload = opening_payload();
+            if cloud_expires_first {
+                payload.expires_at = (Utc::now() + chrono::Duration::seconds(2)).to_rfc3339();
+            }
+            let gate = park_opening(&manager, &fake, payload).await;
+            tokio::time::advance(std::time::Duration::from_secs(3)).await;
+            settle().await;
+            assert_eq!(closed(&tunnel).reason, super::reason::EXPIRED);
+            assert!(manager.live.lock().is_empty());
+            gate.add_permits(1);
+            settle().await;
+            assert!(fake.file.lock().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_shell_readiness_expired_session_never_authorizes_or_dials() {
+        let (manager, fake, tunnel) = opening_fixture(60);
+        let mut payload = opening_payload();
+        payload.expires_at = (Utc::now() - chrono::Duration::seconds(1)).to_rfc3339();
+        manager.start(payload);
+        settle().await;
+
+        assert_eq!(closed(&tunnel).reason, super::reason::EXPIRED);
+        assert!(fake.file.lock().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn remote_shell_readiness_waits_behind_adoption_and_close_cleanup() {
+        let (manager, fake, tunnel) = opening_fixture(60);
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *fake.hold_next_install.lock() = Some(gate.clone());
+        manager.access.attach(&manager, Some(FAKE_CA.to_string()));
+        settle().await;
+        assert!(fake.install_parked.load(Ordering::SeqCst));
+        manager.start(opening_payload());
+        settle().await;
+        assert!(
+            tunnel.sent.lock().is_empty(),
+            "transport waits behind the CA writer"
+        );
+        assert_eq!(fake.syncs.load(Ordering::SeqCst), 0);
+
+        manager.close_all();
+        settle().await;
+        assert_eq!(closed(&tunnel).reason, super::reason::CORE_SHUTDOWN);
+        gate.add_permits(1);
+        settle().await;
+        assert!(fake.file.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn remote_shell_readiness_and_dial_share_the_original_local_deadline() {
+        let (mut manager, fake, tunnel) = opening_fixture(4);
+        let mut payload = opening_payload();
+        let listener = side_channel_listener(&mut manager, &mut payload).await;
+        let gate = park_opening(&manager, &fake, payload).await;
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(3)).await;
+        tokio::time::resume();
+        gate.add_permits(1);
+        let (_peer, _) = tokio::time::timeout(std::time::Duration::from_secs(1), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        settle().await;
+
+        assert_eq!(closed(&tunnel).reason, super::reason::EXPIRED);
+        assert!(fake.file.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn remote_shell_readiness_setup_timeout_also_bounds_a_stalled_dial() {
+        let (mut manager, fake, tunnel) = opening_fixture(60);
+        let mut payload = opening_payload();
+        let listener = side_channel_listener(&mut manager, &mut payload).await;
+        manager.start(payload);
+        let (_peer, _) = tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(11)).await;
+        settle().await;
+
+        let report = closed(&tunnel);
+        assert_eq!(report.reason, super::reason::SSHD_UNREACHABLE);
+        assert!(report.error_message.unwrap().contains("timed out"));
+        assert!(fake.file.lock().is_empty());
     }
 
     /// An enable while already on is a no-op: the CA installer truncates
