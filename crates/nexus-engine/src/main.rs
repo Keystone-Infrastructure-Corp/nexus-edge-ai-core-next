@@ -1089,7 +1089,11 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
             admin_runtime::open_reid_extractor(&mut cfg.reid, toml_reid, |reid| {
                 build_reid_extractor(reid, &cfg.inference)
             });
-        reid_model_error = refused.or(reid_model_error);
+        // Both can be set: the stored model unusable, then `nexus.toml`'s refused.
+        reid_model_error = match (reid_model_error, refused) {
+            (Some(stored), Some(refused)) => Some(format!("{stored} {refused}")),
+            (stored, refused) => stored.or(refused),
+        };
         reid_running_model_id = extractor.model_id().to_owned();
         let hook = cloud_sighting::CloudEntitySightingHook::spawn(
             extractor,

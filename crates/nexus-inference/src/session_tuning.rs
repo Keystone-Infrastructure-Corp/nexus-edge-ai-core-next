@@ -303,10 +303,11 @@ fn lock_shared_webgpu_context(shared: bool) -> Option<MutexGuard<'static, ()>> {
 
 /// An ORT [`Session`] that serialises itself against every other
 /// session on ORT's shared WebGPU context. It exposes `run`
-/// and the declared shapes only, and releases the session under the same lock, so no caller can reach
-/// the underlying session without it. Don't keep an owned output past
-/// the `OrtSession`: it keeps the ORT session alive, and the final
-/// release would then happen outside the lock.
+/// and the declared shapes only, and releases the session under the
+/// same lock, so no caller can reach the underlying session without
+/// it. Don't keep an owned output past the `OrtSession`: it keeps the
+/// ORT session alive, and the final release would then happen outside
+/// the lock.
 pub struct OrtSession {
     /// `Some` until [`Drop`] releases it under the lock.
     session: Option<Session>,

@@ -440,8 +440,9 @@ pub fn router(state: ApiState) -> Router {
         // writer. Restart-required (the worker's ORT session is built
         // once at boot); persists to `engine_runtime_settings`
         // (`reid_enabled`, `reid_model_id`) and returns
-        // `{ restart_required: true }`. The cloud console reaches this via the generic `/admin/*` passthrough proxy,
-        // so a human-initiated enable carries a verified actor_token.
+        // `{ restart_required: true }`. The cloud console reaches this
+        // via the generic `/admin/*` passthrough proxy, so a
+        // human-initiated enable carries a verified actor_token.
         .route(
             "/v1/admin/reid/config",
             put(crate::admin_runtime::put_reid_config),
@@ -6226,7 +6227,7 @@ async fn get_admin_reid_status(
     let pending_model_id = crate::admin_runtime::read_stored_reid_model_id(&s.store)
         .await
         .map_err(unread)?
-        .filter(|id| *id != cfg.model_id);
+        .filter(|id| **id != *s.reid_running_model_id);
     let models = s
         .reid_models
         .iter()
@@ -10021,39 +10022,39 @@ pub(crate) mod tests {
     }
 
     /// When the chosen model did not open at boot the status names what runs
-    /// in its place, why, and that a restart will try the choice again.
+    /// in its place, why, and that a restart will try the choice again, also
+    /// when `nexus.toml` names the same model (DINOv2-S here).
     #[tokio::test]
     async fn reid_status_names_what_runs_when_the_choice_did_not_open() {
         const ADMIN_SECRET: &[u8] = b"reid-model-error-secret-abc";
-        let (mut state, store, _dir, _reg, _bus) = build_test_state(Some(ADMIN_SECRET)).await;
-        state.reid_running_model_id = "mock_dinov2-s-v1".into();
-        state.reid_model_error = Some("osnet-ain-x1.0-v1 could not be opened.".into());
-        store
-            .write_runtime_setting(
-                crate::admin_runtime::KEY_REID_MODEL_ID,
-                Some("osnet-ain-x1.0-v1"),
-            )
-            .await
-            .unwrap();
-        let mut req = Request::builder()
-            .uri("/api/v1/admin/reid/status")
-            .header(
-                "authorization",
-                format!("Bearer {}", sign_admin_jwt(ADMIN_SECRET)),
-            )
-            .body(Body::empty())
-            .unwrap();
-        req.extensions_mut().insert(ConnectInfo(loopback_peer()));
-        let res = super::router(state).oneshot(req).await.unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(v["model_id"], "mock_dinov2-s-v1");
-        assert_eq!(v["model_error"], "osnet-ain-x1.0-v1 could not be opened.");
-        assert_eq!(v["pending_model_id"], "osnet-ain-x1.0-v1");
-        assert_eq!(v["restart_required"], true);
+        for chosen in ["osnet-ain-x1.0-v1", "dinov2-s-v1"] {
+            let (mut state, store, _dir, _reg, _bus) = build_test_state(Some(ADMIN_SECRET)).await;
+            state.reid_running_model_id = "mock_dinov2-s-v1".into();
+            state.reid_model_error = Some("It could not be opened.".into());
+            store
+                .write_runtime_setting(crate::admin_runtime::KEY_REID_MODEL_ID, Some(chosen))
+                .await
+                .unwrap();
+            let mut req = Request::builder()
+                .uri("/api/v1/admin/reid/status")
+                .header(
+                    "authorization",
+                    format!("Bearer {}", sign_admin_jwt(ADMIN_SECRET)),
+                )
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(loopback_peer()));
+            let res = super::router(state).oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(v["model_id"], "mock_dinov2-s-v1");
+            assert_eq!(v["model_error"], "It could not be opened.");
+            assert_eq!(v["pending_model_id"], chosen);
+            assert_eq!(v["restart_required"], true);
+        }
     }
 
     /// The critical at-rest test: PUT a cloud backend with a
