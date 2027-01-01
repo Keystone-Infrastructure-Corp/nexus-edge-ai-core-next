@@ -60,6 +60,7 @@ mod oauth_sessions;
 // Only an engine that can build ORT sessions has any to prewarm.
 #[cfg(feature = "ort")]
 mod ov_prewarm;
+mod plate_crops;
 mod plate_key;
 mod plate_links;
 mod plate_uplink;
@@ -1171,6 +1172,9 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
     // SPEC-253 — sends field crops once the tunnel installs its issuer.
     let (field_crops, crop_queue) = field_crops::FieldCrops::new(plate_keys.clone());
     tokio::spawn(field_crops.clone().run(crop_queue));
+    // SPEC-254 — sends the plate crops of live cameras, over the same issuer.
+    let plate_crops = plate_crops::PlateCrops::new(field_crops.clone());
+    tokio::spawn(plate_crops.clone().run());
     // SPEC-254 — written by the worker, read by the cloud alert sink.
     let plate_links = Arc::<plate_links::PlateLinks>::default();
     let (alpr_feed, alpr_handle) = alpr_worker::AlprWorker::spawn_live(
@@ -1181,6 +1185,7 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
             keys: plate_keys.clone(),
             recogniser_model: recogniser_model.unwrap_or_default(),
             links: plate_links.clone(),
+            crops: plate_crops.clone(),
         },
         Some(field_crops.clone()),
     );
@@ -1804,11 +1809,12 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
     // SPEC-253 — sends the plate spool to the cloud. It runs whether or not
     // the plate pipeline can: rows an earlier run left must still drain.
     let plate_uplink = Arc::new(plate_uplink::PlateUplink::default());
-    tokio::spawn(
-        plate_uplink
-            .clone()
-            .run(store.clone(), cloud_outbox.clone(), plate_keys.clone()),
-    );
+    tokio::spawn(plate_uplink.clone().run(
+        store.clone(),
+        cloud_outbox.clone(),
+        plate_keys.clone(),
+        plate_crops,
+    ));
 
     let (cloud_tunnel_shutdown_tx, cloud_tunnel_handle) = cloud_tunnel::spawn_tunnel(
         store.clone(),
