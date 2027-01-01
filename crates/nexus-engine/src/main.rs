@@ -627,6 +627,20 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
     // [`admin_runtime::resolve_persisted_reid_enabled`].
     cfg.reid.enabled =
         admin_runtime::resolve_persisted_reid_enabled(&store, cfg.reid.enabled).await;
+    // SPEC-243 — same for the chosen model. The file list comes first: it
+    // must see `nexus.toml`'s own `model_id` and `model_path`.
+    let reid_models = admin_runtime::reid_model_files(&cfg.reid);
+    let (toml_reid, mut reid_model_error) = match admin_runtime::resolve_persisted_reid_model(
+        &store,
+        &mut cfg.reid,
+        &reid_models,
+    )
+    .await
+    {
+        Ok(toml) => (toml, None),
+        Err(why) => (None, Some(why)),
+    };
+    let mut reid_running_model_id = cfg.reid.model_id.clone();
 
     // First-boot admin: deferred to the UI's first-run-setup
     // form. When `auth.mode` permits local users AND the
@@ -1071,7 +1085,16 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
         Arc<dyn nexus_pipeline::SightingHook>,
         nexus_pipeline::supervisor::SightingSchedulerConfig,
     ) = if cfg.reid.enabled {
-        let extractor = build_reid_extractor(&cfg.reid, &cfg.inference);
+        let (extractor, refused) =
+            admin_runtime::open_reid_extractor(&mut cfg.reid, toml_reid, |reid| {
+                build_reid_extractor(reid, &cfg.inference)
+            });
+        // Both can be set: the stored model unusable, then `nexus.toml`'s refused.
+        reid_model_error = match (reid_model_error, refused) {
+            (Some(stored), Some(refused)) => Some(format!("{stored} {refused}")),
+            (stored, refused) => stored.or(refused),
+        };
+        reid_running_model_id = extractor.model_id().to_owned();
         let hook = cloud_sighting::CloudEntitySightingHook::spawn(
             extractor,
             cloud_outbox.clone(),
@@ -1108,6 +1131,9 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
             nexus_pipeline::supervisor::SightingSchedulerConfig::default(),
         )
     };
+    if let Some(why) = &reid_model_error {
+        tracing::warn!(why, running = %reid_running_model_id, "the re-ID model that was set is not running");
+    }
 
     // M7 per-rule sink routing — the registry is the single live
     // source of "which sinks are configured". It is populated further
@@ -2049,6 +2075,9 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
         // shared per-camera stats registry the worker bumps on
         // every successful extract. Drive `/v1/admin/reid/status`.
         reid_config: Arc::new(cfg.reid.clone()),
+        reid_models: Arc::new(reid_models),
+        reid_running_model_id: reid_running_model_id.into(),
+        reid_model_error: reid_model_error.map(Into::into),
         lan_proxy_enabled: cfg.lan_proxy.enabled,
         remote_access,
         reid_stats: reid_stats.clone(),
@@ -2669,53 +2698,43 @@ fn plate_models(pack: Option<&std::path::Path>) -> Option<(alpr_worker::PlateMod
 ///
 /// Selection rules:
 ///
-/// * When the `ort` feature AND a `model_path` are present, attempt
-///   to open the real `DinoV2Extractor` (DINOv2-S 224, 384-dim,
-///   Apache-2.0 weights). Failure falls back to a `MockExtractor`
-///   parameterised with the configured `model_id` + `dim` so the
-///   engine still boots — the cloud-side allowlist gate will then
-///   reject the mock submissions (which is the correct behaviour
-///   when the operator misconfigured the model path).
-/// * When the `ort` feature is present but `model_path` is unset,
-///   try the canonical release-staged path
-///   (`<exe-dir>/../share/models/dinov2_s_224.onnx`, i.e.
-///   `/opt/nexus/current/share/models/dinov2_s_224.onnx` on a
-///   standard install). This matches the layout assembled by
-///   `.github/workflows/release.yml` and lets a vanilla
-///   `[reid] enabled = true` block in `nexus.toml` resolve a
-///   real extractor without operator path-hunting.
-/// * Otherwise (feature off OR no bundled weights found), build a
-///   `MockExtractor` directly. The wire-submission path in
-///   `cloud_sighting::run_worker` short-circuits when the
-///   extractor's `model_id` starts with `"mock_"`, so no cloud
-///   round-trip is wasted.
+/// * With the `ort` feature, open the [`nexus_config::REID_MODELS`] row
+///   `cfg.model_id` names, from [`admin_runtime::reid_model_path`]: the
+///   configured `model_path`, or the release's own `share/models/<file>`
+///   so a vanilla `[reid] enabled = true` needs no path. A model that
+///   fails to open falls back to a `MockExtractor` so the engine still
+///   boots.
+/// * Otherwise (feature off, unknown `model_id`, or no bundled weights),
+///   build a `MockExtractor` directly.
+///
+/// The mock's id is `mock_<model_id>`. `cloud_sighting::run_worker` skips
+/// the cloud publish for such an id, and
+/// [`admin_runtime::open_reid_extractor`] reads it as "did not open".
 fn build_reid_extractor(
     cfg: &nexus_config::ReidConfig,
     #[cfg_attr(not(feature = "ort"), allow(unused_variables))]
     inference: &nexus_config::InferenceConfig,
 ) -> Arc<dyn nexus_reid::Extractor> {
+    let model = nexus_config::reid_model(&cfg.model_id);
+    if model.is_none() {
+        tracing::error!(
+            model_id = %cfg.model_id,
+            "reid: [reid] model_id is not a model this engine knows; using the mock, so nothing is sent to the cloud"
+        );
+    }
     #[cfg(feature = "ort")]
     {
-        let explicit = cfg.model_path.clone();
-        // Auto-discovery is intentionally narrow: only the canonical
-        // tarball-staged path is probed. We do NOT walk PWD, $PATH,
-        // /usr/local/share, etc. — operators with non-standard
-        // layouts must set `model_path` explicitly.
-        let candidate = explicit.or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
-                .and_then(|bin_dir| bin_dir.parent().map(std::path::Path::to_path_buf))
-                .map(|release_dir| release_dir.join("share/models/dinov2_s_224.onnx"))
-                .filter(|p| p.exists())
-        });
-        if let Some(path) = candidate {
+        let found = model
+            .map(|m| (m, admin_runtime::reid_model_path(cfg, &m)))
+            .filter(|(_, path)| cfg.model_path.is_some() || path.exists());
+        if let Some((model, path)) = found {
             // The extractor session shares the process with every
             // detector session, so the auto-sizer must divide the box
-            // by all of them — not just by this one. DINOv2-S is a ViT:
-            // on the CPU EP it will happily take every core it is
-            // offered and then spend the time spinning at fork-join
-            // barriers it can't win against the camera pipelines.
+            // by all of them — not just by this one. On the CPU EP a
+            // re-ID model (DINOv2-S, a ViT, above all) will happily
+            // take every core it is offered and then spend the time
+            // spinning at fork-join barriers it can't win against the
+            // camera pipelines.
             let tuning = nexus_inference::session_tuning::SessionTuning::new(
                 cfg.ort_intra_threads,
                 cfg.ort_allow_spinning,
@@ -2723,25 +2742,28 @@ fn build_reid_extractor(
             );
             match nexus_reid::ort_dinov2::DinoV2Extractor::open(
                 &path,
-                cfg.model_id.clone(),
+                model.id,
+                model.input_w,
+                model.input_h,
+                model.dim,
                 cfg.ep_priority.as_slice(),
                 tuning,
             ) {
                 Ok(x) => {
                     info!(
                         model_path = %path.display(),
-                        model_id = %cfg.model_id,
-                        dim = cfg.dim,
-                        auto_discovered = cfg.model_path.is_none(),
-                        "reid: DinoV2 extractor opened"
+                        model_id = model.id,
+                        dim = model.dim,
+                        "reid: extractor opened"
                     );
                     return Arc::new(x);
                 }
                 Err(e) => {
                     tracing::error!(
                         model_path = %path.display(),
+                        model_id = model.id,
                         error = %e,
-                        "reid: DinoV2 extractor failed to open; falling back to mock (cloud will reject)"
+                        "reid: extractor failed to open; using the mock in its place"
                     );
                 }
             }
@@ -2750,7 +2772,7 @@ fn build_reid_extractor(
     info!(
         model_id = %cfg.model_id,
         dim = cfg.dim,
-        "reid: using MockExtractor (no model_path configured or `ort` feature off); cloud publish disabled"
+        "reid: using MockExtractor (no usable model, or `ort` feature off); cloud publish disabled"
     );
     Arc::new(nexus_reid::MockExtractor::with_config(
         format!("mock_{}", cfg.model_id),

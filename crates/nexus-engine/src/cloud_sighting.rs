@@ -24,7 +24,8 @@
 //! ### Cloud-allowlist gate
 //!
 //! The cloud's edge-gateway rejects any `embedding_model` not in
-//! `('dinov2-s-v1', 'osnet-x1.0-v1')` (see migration `0035` CHECK).
+//! its allowlist: `dinov2-s-v1` today, `osnet-ain-x1.0-v1` once the
+//! cloud adds it.
 //! When the configured extractor's `model_id` starts with `"mock_"`
 //! we treat this as a dev-mode round-trip test and skip the cloud
 //! publish entirely (just log at debug). That lets a developer run
@@ -69,7 +70,8 @@ struct QueuedSighting {
     track_id: u64,
     entity_local_id: String,
     /// Pre-cropped + pre-resized RGB24 buffer at the extractor's
-    /// expected input dims (typically 224×224 for DINOv2-S).
+    /// expected input dims (224×224 for DINOv2-S, 128×256 for
+    /// OSNet-AIN).
     /// `Arc` so the engine's batched ORT path can hand the worker
     /// stable references without copying.
     crop: Arc<Vec<u8>>,
@@ -257,7 +259,7 @@ impl CloudEntitySightingHook {
     /// dimension to disable that floor. The floor applies to the
     /// source bbox dims (pre-resize), not to the fixed-size crop
     /// — a 30×60 bbox is dropped even though the resulting crop
-    /// is always 224×224.
+    /// is always the model's input size.
     #[must_use]
     pub fn spawn(
         extractor: Arc<dyn Extractor>,
@@ -581,7 +583,7 @@ async fn extract_projection(
     // observe the same drop policy). The floor is checked against
     // the ORIGINAL bbox in supervisor-frame pixels, not the
     // fixed-size crop — a 30×60 source bbox must still be dropped
-    // even though the cropped buffer is always 224×224.
+    // even though the cropped buffer is always the model's input size.
     if min_crop_w_px > 0 || min_crop_h_px > 0 {
         let w = snapshot.bbox.width().max(0.0).round() as u32;
         let h = snapshot.bbox.height().max(0.0).round() as u32;

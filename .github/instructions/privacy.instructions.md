@@ -6,7 +6,7 @@ applyTo: "models/**,crates/nexus-reid/**,crates/nexus-store/**,crates/nexus-stor
 
 - No face-recognition models at the edge in v1. `xtask check-models` fails on
   AdaFace, ArcFace, InsightFace, Buffalo, FaceNet, SphereFace, CosFace and MagFace.
-- Re-ID produces appearance embeddings only (DINOv2-S default, OSNet-x1.0 opt-in).
+- Re-ID produces appearance embeddings only (DINOv2-S default, OSNet-AIN x1.0 opt-in).
   It must never produce face-recognition embeddings.
 - Every weights file needs a manifest artifact `path`. A file no manifest names
   fails the check, whatever its licence.

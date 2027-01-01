@@ -34,6 +34,7 @@ repo's `models/` directory by absolute path.
 | `gen_yolo26n_hailo.py` | `models/yolo26n_{512x288,1024x576,1536x864}_hailo.hef` (~6&ndash;20&nbsp;MB each) | M_HAILO_EP + M_NATIVE_ASPECT — Hailo-8 quantized build of yolo26n. No rectangular shape has a public Hailo Model Zoo prebuild, so **every** shape is a local DFC compile from the per-shape ONNX. |
 | `gen_yolo_world_hailo.py` | `models/yolo_world_v2_s_{512x288,1024x576,1536x864}_hailo.hef` | M_HAILO_EP — Hailo-8 quantized open-vocab. Prompts must already be baked into the ONNX (see `gen_yolo_world.py`); changing the vocab requires re-running both generators. |
 | `gen_yoloe_hailo.py` | `models/yoloe26_s_{512x288,1024x576,1536x864}_hailo.hef` | M_HAILO_EP — Hailo-8 quantized YOLOE. Same prompt-baking caveat as YOLO-World. |
+| `gen_osnet.py` | `models/osnet_ain_x1_0_256x128.onnx` (~9 MB) | OSNet-AIN re-id model (`osnet-ain-x1.0-v1`), off by default. You supply the checkpoint and the model code to regenerate it. |
 | `gen_dinov2_hailo.py` | `models/dinov2_s_224_hailo.hef` (~25&nbsp;MB) | M_HAILO_EP \u2014 Hailo-8 quantized appearance backbone. Calibrated on ImageNet-val. Re-tune the cloud linker's `COSINE_MAX` if switching the appearance pipeline to this HEF in production (int8 quant may shift cosine distances by <1%). |
 
 Run them from the repo root with the venv active:

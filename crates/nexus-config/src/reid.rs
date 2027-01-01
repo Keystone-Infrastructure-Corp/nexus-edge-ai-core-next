@@ -4,6 +4,40 @@ use crate::inference::default_ep_priority;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// A re-ID model the engine can load: its wire id, its file name in the
+/// model pack, and the input size and embedding length it was exported with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReidModel {
+    pub id: &'static str,
+    pub file: &'static str,
+    pub input_w: u32,
+    pub input_h: u32,
+    pub dim: usize,
+}
+
+/// Every re-ID model the engine knows. The first row is the default.
+pub const REID_MODELS: [ReidModel; 2] = [
+    ReidModel {
+        id: "dinov2-s-v1",
+        file: "dinov2_s_224.onnx",
+        input_w: 224,
+        input_h: 224,
+        dim: 384,
+    },
+    ReidModel {
+        id: "osnet-ain-x1.0-v1",
+        file: "osnet_ain_x1_0_256x128.onnx",
+        input_w: 128,
+        input_h: 256,
+        dim: 512,
+    },
+];
+
+/// The [`REID_MODELS`] row with this id.
+pub fn reid_model(id: &str) -> Option<ReidModel> {
+    REID_MODELS.into_iter().find(|m| m.id == id)
+}
+
 /// `[reid]` block. Disabled by default. When `enabled = true`, the
 /// per-camera supervisor runs the configured [`nexus_reid::Extractor`]
 /// on each stable track once on first-stable and again every
@@ -20,22 +54,23 @@ pub struct ReidConfig {
     /// cloud.
     #[serde(default)]
     pub enabled: bool,
-    /// Optional ONNX model path. When `Some(_)` AND the engine is
-    /// built with `--features ort`, the engine loads
-    /// `nexus_reid::DinoV2Extractor`. When `None` (or `ort` feature
-    /// off), the engine falls back to
-    /// `nexus_reid::MockExtractor::with_config(model_id, dim)` —
-    /// useful for end-to-end wire tests against a real cloud without
-    /// shipping ONNX weights to the dev box.
+    /// Optional ONNX file for the model named by `model_id`, and only
+    /// that one. `None` uses the release's own `share/models/<file>`
+    /// ([`ReidModel::file`]). With no usable file, or the engine's `ort`
+    /// feature off, a `nexus_reid::MockExtractor` runs instead and nothing
+    /// is published. A file copied by hand into `share/models` is lost at
+    /// the next engine upgrade; a path outside the release folder is kept.
     #[serde(default)]
     pub model_path: Option<PathBuf>,
     /// Model id string. MUST match the cloud's wire allowlist —
-    /// "dinov2-s-v1" (384-dim, default) or "osnet-x1.0-v1" (512-dim).
-    /// Anything else is rejected by the edge-gateway at ingest time.
+    /// "dinov2-s-v1" (384-dim, default) or "osnet-ain-x1.0-v1" (512-dim);
+    /// see [`REID_MODELS`]. Anything else logs an error and runs the mock.
+    /// A model chosen through the admin API wins over this one.
     #[serde(default = "default_reid_model_id")]
     pub model_id: String,
-    /// Embedding dimension. Must match `model_id`'s declared dim
-    /// (384 for dinov2-s-v1, 512 for osnet-x1.0-v1).
+    /// Embedding dimension. For a known `model_id` the engine uses the
+    /// model's own (384 for dinov2-s-v1, 512 for osnet-ain-x1.0-v1) and
+    /// warns when this disagrees.
     #[serde(default = "default_reid_dim")]
     pub dim: usize,
     /// Periodic re-emit cadence in seconds. After the first
@@ -104,7 +139,7 @@ pub struct ReidConfig {
     #[serde(default = "default_reid_max_overlap_iou")]
     pub max_overlap_iou: f32,
     /// EP priority list for the ORT session. Applies to the auto-discovered
-    /// release-staged `dinov2_s_224.onnx` too, not just an explicit
+    /// release-staged model file too, not just an explicit
     /// `model_path`. `nexus-probe emit-config` pins this per box; the
     /// default chain below matches no shipped hardware.
     ///
@@ -186,5 +221,25 @@ mod tests {
         assert_eq!(c.min_crop_w_px, 16);
         assert_eq!(c.min_crop_h_px, 40);
         assert_eq!(ReidConfig::default().max_overlap_iou, 0.1);
+    }
+
+    #[test]
+    fn reid_model_lookup_gives_each_models_own_shape() {
+        let shape = |id| reid_model(id).map(|m| (m.file, m.input_w, m.input_h, m.dim));
+        assert_eq!(
+            shape("dinov2-s-v1"),
+            Some(("dinov2_s_224.onnx", 224, 224, 384))
+        );
+        assert_eq!(
+            shape("osnet-ain-x1.0-v1"),
+            Some(("osnet_ain_x1_0_256x128.onnx", 128, 256, 512))
+        );
+        assert_eq!(shape("osnet-x1.0-v1"), None);
+    }
+
+    #[test]
+    fn default_model_id_and_dim_match_a_known_model() {
+        let c = ReidConfig::default();
+        assert_eq!(reid_model(&c.model_id).map(|m| m.dim), Some(c.dim));
     }
 }

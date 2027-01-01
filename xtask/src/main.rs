@@ -26,8 +26,8 @@
 //! 3. **Dataset-license deny list.** `weights_dataset_license` is
 //!    rejected when it contains a `LICENSE_DENYLIST` substring
 //!    (`non-commercial`, `cc-by-nc`, `research`, `academic`, ...;
-//!    case-insensitive). A hit is always an error; there is no
-//!    waiver mechanism.
+//!    case-insensitive). The only way through is an exact entry in
+//!    `CLEARED_DATASETS` below; nothing in the manifest can waive it.
 //!
 //! 4. **Missing license / weights_dataset_license fields.** Warned
 //!    by default and elevated to an error under `--strict`.
@@ -171,6 +171,14 @@ const LICENSE_DENYLIST: &[&str] = &[
     "academic",
     "unknown",
     "proprietary",
+];
+
+/// Weights the owner has cleared for shipping although their training-data
+/// terms hit `LICENSE_DENYLIST`: exact model `id` and exact
+/// `weights_dataset_license`. Each entry needs a clearance recorded in an ADR.
+const CLEARED_DATASETS: &[(&str, &str)] = &[
+    // Cleared 2026-12-31, ADR-111 in nexus-cloud-console.
+    ("osnet-ain-x1.0-v1", "MSMT17:research-only"),
 ];
 
 /// Subset of `models-manifest.json` that the check needs to inspect.
@@ -340,11 +348,12 @@ fn audit_model(model: &ManifestModel, report: &mut CheckReport) {
         }
     }
 
-    // Rule 3: dataset-license deny list. A hit is always an error.
+    // Rule 3: dataset-license deny list. A hit is an error unless cleared.
     match &model.weights_dataset_license {
         Some(lic) => {
             let hits = license_denylist_hits(lic);
-            if !hits.is_empty() {
+            let cleared = CLEARED_DATASETS.contains(&(model.id.as_str(), lic.as_str()));
+            if !hits.is_empty() && !cleared {
                 report.error(format!(
                     "model '{}' weights_dataset_license '{}' contains denylisted {}",
                     model.id,
@@ -645,6 +654,22 @@ mod tests {
         for token in ["'research'", "'unknown'", "'proprietary'"] {
             assert!(r.errors[0].contains(token), "{token}: {:?}", r.errors);
         }
+    }
+
+    #[test]
+    fn a_clearance_covers_only_its_exact_model_and_dataset() {
+        let errors = |id: &str, dataset: &str| {
+            let json =
+                model_json("MIT", dataset).replace(r#""id":"x""#, &format!(r#""id":"{id}""#));
+            audit_manifest(&parse(&json)).errors.len()
+        };
+        assert_eq!(errors("osnet-ain-x1.0-v1", "MSMT17:research-only"), 0);
+        assert_eq!(errors("osnet-x1.0-v1", "MSMT17:research-only"), 1);
+        assert_eq!(errors("osnet-ain-x1.0-v1", "MS1M:research-only"), 1);
+        assert_eq!(
+            errors("osnet-ain-x1.0-v1", "MSMT17:research-only, MS1M:research"),
+            1
+        );
     }
 
     #[test]

@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use nexus_inference::session_tuning::SessionTuning;
 use nexus_reid::ort_dinov2::DinoV2Extractor;
-use nexus_reid::Extractor;
+use nexus_reid::{Extractor, ExtractorError};
 use nexus_types::{BBox, Frame, PixelFormat};
 
 fn dinov2_onnx() -> PathBuf {
@@ -65,6 +65,9 @@ async fn dinov2_extractor_runs_on_core() {
     let ex = DinoV2Extractor::open(
         &model,
         "dinov2-s-v1",
+        224,
+        224,
+        384,
         &["cpu".into()],
         SessionTuning::default(),
     )
@@ -92,4 +95,24 @@ async fn dinov2_extractor_runs_on_core() {
         (norm - 1.0).abs() < 1e-3,
         "embedding must be L2-normalised, got {norm}"
     );
+}
+
+/// Uses the pack's weights, so CI covers the load-time refusal too.
+#[test]
+fn dinov2_opened_with_the_wrong_dimension_is_refused() {
+    let model = dinov2_onnx();
+    if !model.exists() {
+        eprintln!("[dinov2-core] {} not found, skipping", model.display());
+        return;
+    }
+    let result = DinoV2Extractor::open(
+        &model,
+        "dinov2-s-v1",
+        224,
+        224,
+        512,
+        &["cpu".into()],
+        SessionTuning::default(),
+    );
+    assert!(matches!(result, Err(ExtractorError::ModelLoad(_))));
 }

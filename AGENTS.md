@@ -45,12 +45,14 @@ is not in the standard sibling layout.
    [models-manifest.json](models/models-manifest.json) declares `license` (exactly one of
    `Apache-2.0`, `MIT`, `BSD-3-Clause`, `Apache-2.0 WITH LLVM-exception`, `AGPL-3.0`,
    `GPL-3.0`) and `weights_dataset_license` (e.g. `COCO:CC-BY-4.0`). A dataset tagged
-   `research`, `academic`, `non-commercial` or another denylisted token is always an
-   error, as is a weights file in `--models-dir` that no manifest `path` names.
+   `research`, `academic`, `non-commercial` or another denylisted token is an
+   error, unless `CLEARED_DATASETS` in [xtask](xtask/src/main.rs) names that exact id and
+   value: add one only when the owner has cleared those weights and a cloud ADR records
+   it. A weights file in `--models-dir` that no manifest `path` names is an error.
    **No face-recognition model at the edge in v1 (hard product invariant).** Names
    containing (any case) `AdaFace`, `ArcFace`, `InsightFace`, `Buffalo`, `FaceNet`,
    `SphereFace`, `CosFace` or `MagFace` fail unconditionally. Body and clothing
-   appearance (DINOv2-S default, OSNet-x1.0 opt-in) is the substrate.
+   appearance (DINOv2-S default, OSNet-AIN x1.0 opt-in) is the substrate.
 3. **Repo boundary is sacred (R1–R3).** No cloud-side crate here; the cloud never
    depends on this repo. The only cross-repo artifact is the generated
    [v1.rs](crates/nexus-cloud-protocol/src/v1.rs) plus `v1.CHECKSUM` of the cloud's

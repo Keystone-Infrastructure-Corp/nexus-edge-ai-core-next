@@ -15,7 +15,7 @@ against the model-license + product-invariant rules recorded in
 | --- | --- |
 | Face-recognition denylist substrings in model `id` or artifact `path` (`AdaFace`, `ArcFace`, `InsightFace`, `Buffalo`, `FaceNet`, `SphereFace`, `CosFace`, `MagFace`) | **Hard error.** These never ship at the edge in v1. |
 | `license` not exactly one of `Apache-2.0`, `MIT`, `BSD-3-Clause`, `Apache-2.0 WITH LLVM-exception`, `AGPL-3.0`, `GPL-3.0` | **Hard error.** Exact match. |
-| `weights_dataset_license` deny values (`non-commercial`, `nc-4.0`, `cc-by-nc`, `research`, `research-only`, `academic`, `unknown`, `proprietary`) | **Hard error.** Case-insensitive substring match; a hit is always an error. |
+| `weights_dataset_license` deny values (`non-commercial`, `nc-4.0`, `cc-by-nc`, `research`, `research-only`, `academic`, `unknown`, `proprietary`) | **Hard error.** Case-insensitive substring match. The only way through is an exact `id` and value pair in `CLEARED_DATASETS`, added in code after the owner clears those weights and an ADR records it; a manifest field cannot do it. |
 | Missing `license` or `weights_dataset_license` on any entry | **Warning** by default; **error** under `--strict`. |
 | A file under the models directory that no artifact `path` names (exempt: `models-manifest.json`, `.gitkeep`, `<artifact>.sha256` sidecars of listed artifacts); every file name is also checked against the face-recognition denylist | **Hard error.** The directory is the manifest's own by default; `--models-dir <path>` points the scan at downloaded weights. |
 

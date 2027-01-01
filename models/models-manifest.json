@@ -1,7 +1,7 @@
 {
   "version": "v2",
-  "pack_version": "v9",
-  "_pack_version_comment": "Bumped only when ONNX/HEF bytes change OR a new artifact filename is introduced. Engine release workflow pulls model assets from the `models-${pack_version}` GitHub Release (cut once, reused by every engine cut). Workflow: regenerate ONNX (`gen_*.py --all-static`) -> compile HEFs (`gen_*_hailo.py`) -> bump this field -> commit -> `gh release create models-vN --prerelease ...` -> upload models there. Bumping this WITHOUT cutting the matching `models-vN` release breaks the next engine release build. v9 (SPEC-227) adds the yolo26s ONNX ladder (yolo26s_512x288/1024x576/1536x864.onnx); all v8 artifacts are byte-identical. v7 adds the text-to-speech voices under tts/ (uploaded to the pack release as ONE asset, `tts.tar`, which unpacks to tts/...; release.yml checks every `sherpa-onnx` artifact's sha256 after unpacking); all v6 artifacts are byte-identical. v6 (BUG-221) recompiles the yolo26n and yoloe26_s HEFs with a clamped class-branch quantisation range; ONNX and all other artifacts are byte-identical to v5. v5 (M_NATIVE_ASPECT) retired the square inputs: every detector ships the native 16:9 ladder (512x288/1024x576/1536x864) for both ONNX and Hailo-8 HEF; dinov2-s-v1 stays 224 (crop encoder). All rectangular HEFs are operator-compiled via the DFC (no public prebuilt) and ship sha256=PENDING_COMPILE + requires_compile=true until compiled. See /memories/repo/nexus-models-manifest-pending-compile.md and tools/models/README.md \u00a7'Hailo HEF compilation'.",
+  "pack_version": "v10",
+  "_pack_version_comment": "Bumped only when ONNX/HEF bytes change OR a new artifact filename is introduced. Engine release workflow pulls model assets from the `models-${pack_version}` GitHub Release (cut once, reused by every engine cut). Workflow: regenerate ONNX (`gen_*.py --all-static`) -> compile HEFs (`gen_*_hailo.py`) -> bump this field -> commit -> `gh release create models-vN --prerelease ...` -> upload models there. Bumping this WITHOUT cutting the matching `models-vN` release breaks the next engine release build. v10 (SPEC-243) adds osnet_ain_x1_0_256x128.onnx; all v9 artifacts are byte-identical. v9 (SPEC-227) adds the yolo26s ONNX ladder (yolo26s_512x288/1024x576/1536x864.onnx); all v8 artifacts are byte-identical. v7 adds the text-to-speech voices under tts/ (uploaded to the pack release as ONE asset, `tts.tar`, which unpacks to tts/...; release.yml checks every `sherpa-onnx` artifact's sha256 after unpacking); all v6 artifacts are byte-identical. v6 (BUG-221) recompiles the yolo26n and yoloe26_s HEFs with a clamped class-branch quantisation range; ONNX and all other artifacts are byte-identical to v5. v5 (M_NATIVE_ASPECT) retired the square inputs: every detector ships the native 16:9 ladder (512x288/1024x576/1536x864) for both ONNX and Hailo-8 HEF; dinov2-s-v1 stays 224 (crop encoder). All rectangular HEFs are operator-compiled via the DFC (no public prebuilt) and ship sha256=PENDING_COMPILE + requires_compile=true until compiled. See /memories/repo/nexus-models-manifest-pending-compile.md and tools/models/README.md \u00a7'Hailo HEF compilation'.",
   "_comment": "Model pack v2 manifest. See models/MODEL_PACK_V2.md for the schema reference. Paths are resolved relative to this file. sha256 is verified at engine load time when artifact verification is wired up (W-DETECT D5).",
   "_generated_by": "models/tools/generate_model_pack.py (or hand-edited at the repo root for the ship-in-tree models below)",
   "models": [
@@ -573,6 +573,38 @@
       ],
       "default_preset": "224",
       "embedding_dim": 384
+    },
+    {
+      "id": "osnet-ain-x1.0-v1",
+      "task": "embed",
+      "_comment": "SPEC-243 - OSNet-AIN x1.0 body-appearance re-ID model, off by default: `[reid] model_id` or the admin API selects it in place of dinov2-s-v1. 128 wide x 256 high RGB crop -> 512-dim vector. Code and weights are MIT (KaiyangZhou/deep-person-reid); the weights were trained on MSMT17, whose terms are research-only, and shipping them is cleared by the owner (ADR-111 in nexus-cloud-console), which is what CLEARED_DATASETS in xtask names. ONNX Runtime only, no Hailo build. Static batch=1. Regenerate via `python tools/models/gen_osnet.py`.",
+      "license": "MIT",
+      "weights_dataset_license": "MSMT17:research-only",
+      "_license_notice": "MIT License\n\nCopyright (c) 2018 Kaiyang Zhou\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.",
+      "input": {
+        "width": 128,
+        "height": 256,
+        "channels": 3,
+        "format": "RGB"
+      },
+      "artifacts": [
+        {
+          "backend": "onnx",
+          "path": "osnet_ain_x1_0_256x128.onnx",
+          "preset": "256x128",
+          "sha256": "18788f6be39b84adffa3f6043e477acd6dd2b45e59b93fce9d063f3a2a23dff7"
+        }
+      ],
+      "presets": [
+        {
+          "name": "256x128",
+          "inputWidth": 128,
+          "inputHeight": 256,
+          "artifact": "osnet_ain_x1_0_256x128.onnx"
+        }
+      ],
+      "default_preset": "256x128",
+      "embedding_dim": 512
     },
     {
       "id": "tts-en-US-female",
