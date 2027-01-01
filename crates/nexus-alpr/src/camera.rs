@@ -66,10 +66,30 @@ pub struct SightingEvent {
     pub is_final: bool,
 }
 
+/// The sighting of one live track, which has its id before any read and
+/// keeps it without one.
+#[derive(Debug, Clone, Copy)]
+pub struct TrackSighting {
+    pub track_id: TrackId,
+    /// The id the track's events carry, once it has any. A first text that
+    /// reopens an ended sighting changes it to that sighting's.
+    pub sighting_id: uuid::Uuid,
+    /// The wall time of the frame this track id was first seen on, worked or
+    /// not; a few milliseconds off, as the track's age is.
+    pub since: DateTime<Utc>,
+    /// The wall time of the track's last detection.
+    pub seen_at: DateTime<Utc>,
+}
+
 /// The state of one track, carried over to a track that takes it over.
 struct TrackState {
     /// The ring key: tracks merged into one sighting share it.
     sighting: u64,
+    /// UUIDv7, made when the vehicle is first taken on. It says nothing of a
+    /// read: `report` does.
+    sighting_id: uuid::Uuid,
+    /// See [`TrackSighting::since`].
+    since: DateTime<Utc>,
     /// Seen with a detection at [`STABLE_AGE_FRAMES`] or more; only a stable
     /// track is written to the ring.
     stable: bool,
@@ -113,9 +133,9 @@ struct PlateSeen {
 }
 
 /// What the wire knows of a track's sighting. The revision lives here, so a
-/// take-over or a same-text adoption carries it on.
+/// take-over or a same-text adoption carries it on, with the track's
+/// `sighting_id`.
 struct Report {
-    id: uuid::Uuid,
     revision: u64,
     /// The last reported text and its confidence.
     text: PlateText,
@@ -130,9 +150,15 @@ struct Report {
 }
 
 impl Report {
-    fn event(&self, track_id: TrackId, plate: PlateSeen, at: DateTime<Utc>) -> SightingEvent {
+    fn event(
+        &self,
+        sighting_id: uuid::Uuid,
+        track_id: TrackId,
+        plate: PlateSeen,
+        at: DateTime<Utc>,
+    ) -> SightingEvent {
         SightingEvent {
-            sighting_id: self.id,
+            sighting_id,
             track_id,
             text: self.text.clone(),
             confidence: self.confidence,
@@ -238,9 +264,12 @@ impl AlprCamera {
                 continue;
             };
             if !self.live.contains_key(&t.track_id) {
-                let state = self
+                let mut state = self
                     .take_over(bbox, &coasting)
                     .unwrap_or_else(|| self.fresh(bbox, frame.captured_at));
+                // This track id's birth: frames before this one may have been
+                // dropped, and a state taken over had another id's.
+                state.since = frame.captured_at - chrono::TimeDelta::milliseconds(t.age_ms as i64);
                 self.live.insert(t.track_id, state);
             }
             let (frame_no, localiser, recogniser) =
@@ -291,6 +320,16 @@ impl AlprCamera {
         std::mem::take(&mut self.events)
     }
 
+    /// The sighting of each live track, read or not.
+    pub fn sightings(&self) -> impl Iterator<Item = TrackSighting> + '_ {
+        self.live.iter().map(|(id, state)| TrackSighting {
+            track_id: *id,
+            sighting_id: state.sighting_id,
+            since: state.since,
+            seen_at: state.seen_at,
+        })
+    }
+
     /// Sends the final of each live track's sighting that first reported
     /// [`FINAL_TIMEOUT`] or more before `now`.
     fn time_out(&mut self, at: DateTime<Utc>, now: Instant) {
@@ -302,7 +341,8 @@ impl AlprCamera {
                 report.revision += 1;
                 report.closed = true;
                 report.timed_out = true;
-                self.events.push(report.event(*id, plate, at));
+                self.events
+                    .push(report.event(state.sighting_id, *id, plate, at));
             }
         }
     }
@@ -315,6 +355,8 @@ impl AlprCamera {
         self.next_sighting += 1;
         TrackState {
             sighting: self.next_sighting,
+            sighting_id: uuid::Uuid::now_v7(),
+            since: seen_at,
             stable: false,
             attempts: 0,
             reported: 0,
@@ -376,7 +418,8 @@ impl AlprCamera {
                     report.text = text.clone();
                     report.confidence = confidence;
                 }
-                self.events.push(report.event(id, plate, state.seen_at));
+                self.events
+                    .push(report.event(state.sighting_id, id, plate, state.seen_at));
             }
         }
         if let Some(i) = self
@@ -438,9 +481,15 @@ fn report_read(
                 .iter_mut()
                 .filter(|e| e.text.as_ref() == Some(&text))
                 .filter(|e| e.state.report.as_ref().is_some_and(|r| !r.timed_out))
-                .find_map(|e| e.state.report.take());
+                .find_map(|e| {
+                    let report = e.state.report.take()?;
+                    // A later track may still take the ended state over: a
+                    // fresh id keeps it from reporting under this one again.
+                    state.sighting_id =
+                        std::mem::replace(&mut e.state.sighting_id, uuid::Uuid::now_v7());
+                    Some(report)
+                });
             state.report.insert(earlier.unwrap_or_else(|| Report {
-                id: uuid::Uuid::now_v7(),
                 revision: 0,
                 text: text.clone(),
                 confidence,
@@ -455,7 +504,7 @@ fn report_read(
     report.closed = false;
     report.text = text;
     report.confidence = confidence;
-    events.push(report.event(track_id, plate, state.seen_at));
+    events.push(report.event(state.sighting_id, track_id, plate, state.seen_at));
 }
 
 /// One frame's work on one track.
@@ -1373,5 +1422,111 @@ mod tests {
         }
         sim.step(&[]);
         assert_eq!(sim.events(), Vec::new());
+    }
+
+    // ── SPEC-254: a track's sighting before its read ──
+
+    impl Sim {
+        /// A step one second of wall time after the last.
+        fn step_1s(&mut self, tracked: &[TrackedObject]) -> DateTime<Utc> {
+            self.frame.captured_at += chrono::TimeDelta::seconds(1);
+            self.step(tracked);
+            self.frame.captured_at
+        }
+
+        /// The sighting of the only live track.
+        fn sighting(&self) -> TrackSighting {
+            let all: Vec<_> = self.cam.sightings().collect();
+            assert_eq!(all.len(), 1, "{all:?}");
+            all[0]
+        }
+    }
+
+    #[test]
+    fn a_track_has_the_id_it_reports_under_from_its_first_frame() {
+        let mut sim = Sim::new(1536, true, 300.0, vec![read(A, 0.99)]);
+        sim.step(&[vehicle(1, 0, VEHICLE)]);
+        let taken_on = sim.sighting();
+        assert_eq!(taken_on.track_id, 1);
+        assert_eq!(taken_on.sighting_id.get_version_num(), 7);
+        assert_eq!(sim.events(), Vec::new());
+        for age in 1..20 {
+            sim.step(&[vehicle(1, age, VEHICLE)]);
+        }
+        assert_eq!(sim.sighting().sighting_id, taken_on.sighting_id);
+        sim.step(&[]);
+        assert_eq!(sim.cam.sightings().count(), 0);
+        let events = sim.events();
+        assert_eq!(one_sighting(&events), [(1, false, A), (2, true, A)]);
+        assert_eq!(events[0].0, taken_on.sighting_id);
+    }
+
+    #[test]
+    fn a_sighting_spans_its_track_id_from_take_on_to_its_last_detection() {
+        let mut sim = Sim::new(1536, true, 300.0, vec![read(A, 0.3)]);
+        let first = sim.step_1s(&[vehicle(1, 0, VEHICLE)]);
+        let last = sim.step_1s(&[vehicle(1, 1, VEHICLE)]);
+        sim.step_1s(&[coasting(1, 2, VEHICLE)]);
+        let one = sim.sighting();
+        assert_eq!((one.since, one.seen_at), (first, last));
+
+        // Id 2 takes the state over while id 1 coasts, id 3 once it ended.
+        let born = sim.step_1s(&[coasting(1, 3, VEHICLE), vehicle(2, 0, VEHICLE)]);
+        let two = sim.sighting();
+        assert_eq!((two.track_id, two.sighting_id), (2, one.sighting_id));
+        assert_eq!((two.since, two.seen_at), (born, born));
+        sim.step_1s(&[]);
+        let born = sim.step_1s(&[vehicle(3, 0, VEHICLE)]);
+        let three = sim.sighting();
+        assert_eq!((three.track_id, three.sighting_id), (3, one.sighting_id));
+        assert_eq!((three.since, three.seen_at), (born, born));
+    }
+
+    /// The worker drops frames, so the first it works is not the track's first.
+    #[test]
+    fn a_sighting_spans_back_to_its_tracks_birth_before_take_on() {
+        let mut sim = Sim::new(1536, true, 300.0, vec![read(A, 0.3)]);
+        let taken_on = sim.step_1s(&[vehicle(1, 7, VEHICLE)]);
+        let born = taken_on - chrono::TimeDelta::milliseconds(700);
+        sim.step_1s(&[vehicle(1, 17, VEHICLE)]);
+        assert_eq!(sim.sighting().since, born);
+    }
+
+    #[test]
+    fn a_track_that_reopens_an_ended_sighting_goes_on_under_its_id() {
+        let mut sim = Sim::new(1536, true, 300.0, vec![read(A, 0.99)]);
+        sim.track(1, VEHICLE, 20);
+        let ended = sim.events()[0].0;
+        sim.step(&[vehicle(2, 0, OTHER_VEHICLE)]);
+        assert_ne!(sim.sighting().sighting_id, ended);
+        for age in 1..20 {
+            sim.step(&[vehicle(2, age, OTHER_VEHICLE)]);
+        }
+        assert_eq!(sim.events()[0].0, ended);
+        assert_eq!(sim.sighting().sighting_id, ended);
+    }
+
+    #[test]
+    fn a_track_that_takes_over_a_reopened_state_reports_under_another_id() {
+        let mut sim = Sim::new(1536, true, 300.0, vec![read(A, 0.99)]);
+        // One read, so that the state it leaves is still worked on.
+        sim.track(1, VEHICLE, 6);
+        for age in 0..20 {
+            sim.step(&[vehicle(2, age, OTHER_VEHICLE)]);
+        }
+        let reopened = sim.events();
+        assert_eq!(
+            one_sighting(&reopened),
+            [(1, false, A), (2, true, A), (3, false, A)]
+        );
+        for age in 0..20 {
+            sim.step(&[
+                vehicle(2, 20 + age, OTHER_VEHICLE),
+                vehicle(3, age, VEHICLE),
+            ]);
+        }
+        let taken_over = sim.events();
+        assert_eq!(one_sighting(&taken_over), [(1, false, A)]);
+        assert_ne!(taken_over[0].0, reopened[0].0);
     }
 }

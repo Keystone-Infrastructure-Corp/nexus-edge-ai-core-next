@@ -66,6 +66,11 @@ impl FieldCrops {
         *self.issuer.lock() = Some(issuer);
     }
 
+    /// What asks for the upload URLs; the plate crops (SPEC-254) ask the same.
+    pub fn issuer(&self) -> Option<GatewaySasIssuer> {
+        self.issuer.lock().clone()
+    }
+
     /// Names the enrolment a crop may be cut and sent under; `None` while the
     /// box has no way to ask for a URL or its enrolment has ended.
     pub fn enrolment(&self) -> Option<u64> {
@@ -93,8 +98,7 @@ impl FieldCrops {
 
     /// Sends the queued crops, one at a time, for as long as the engine runs.
     pub async fn run(self: Arc<Self>, mut queue: mpsc::Receiver<Crop>) {
-        // Not the camera client: this one checks the server's certificate.
-        let Ok(blobs) = reqwest::Client::builder().timeout(UPLOAD_TIMEOUT).build() else {
+        let Ok(blobs) = blob_client() else {
             warn!("alpr: no HTTP client for field crops; none are sent");
             return;
         };
@@ -112,7 +116,7 @@ impl FieldCrops {
                 debug!("alpr: a field crop that makes no small JPEG was dropped");
                 continue;
             };
-            let Some(issuer) = self.issuer.lock().clone() else {
+            let Some(issuer) = self.issuer() else {
                 continue;
             };
             // Random, so that the id says nothing of the crop or its time.
@@ -139,8 +143,14 @@ impl FieldCrops {
     }
 }
 
+/// The client crops are uploaded with. Not the camera client: this one checks
+/// the server's certificate.
+pub fn blob_client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder().timeout(UPLOAD_TIMEOUT).build()
+}
+
 /// The crop as a JPEG of at most [`MAX_JPEG_BYTES`].
-fn encode(crop: &Crop) -> Option<Vec<u8>> {
+pub fn encode(crop: &Crop) -> Option<Vec<u8>> {
     [90, 60]
         .into_iter()
         .filter_map(|quality| encode_rgb24(&crop.rgb, crop.width, crop.height, quality).ok())
@@ -190,8 +200,12 @@ pub(crate) mod tests {
             Self { server, seen }
         }
 
+        pub(crate) fn uri(&self) -> String {
+            self.server.uri()
+        }
+
         pub(crate) fn issuer(&self) -> GatewaySasIssuer {
-            GatewaySasIssuer::new(reqwest::Client::new(), self.server.uri())
+            GatewaySasIssuer::new(reqwest::Client::new(), self.uri())
         }
 
         pub(crate) fn sent(&self, method: &str) -> Vec<Request> {

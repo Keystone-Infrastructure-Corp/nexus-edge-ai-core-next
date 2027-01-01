@@ -6247,11 +6247,13 @@ mod heartbeat_ack_tests {
         outbox.update_caps(Some(&["plate_sighting_batch".to_string()]));
         let uplink = Arc::new(crate::plate_uplink::PlateUplink::default());
         let plate_keys = crate::alpr_worker::tests::keys(_dir.path(), true);
-        let task = tokio::spawn(
-            uplink
-                .clone()
-                .run(store.clone(), outbox.clone(), plate_keys),
-        );
+        let crops = crate::plate_crops::tests::unused(&plate_keys);
+        let task = tokio::spawn(uplink.clone().run(
+            store.clone(),
+            outbox.clone(),
+            plate_keys,
+            crops,
+        ));
         let sent = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if let Some(batch) = cloud.sent().first() {
@@ -6444,13 +6446,16 @@ mod enrollment_wait_tests {
     /// tunnel writes its own row through the store, not that API.
     #[tokio::test]
     async fn the_tunnel_still_installs_its_own_cloud_row() {
+        use crate::field_crops::tests::{crop_id, grant, Cloud};
         let (store, _tmp) = fresh_store().await;
         let key = rcgen::KeyPair::generate().unwrap();
         let cert = rcgen::CertificateParams::new(vec!["core.test".to_string()])
             .unwrap()
             .self_signed(&key)
             .unwrap();
+        let cloud = Cloud::start(grant).await;
         let enrollment = CloudEnrollment {
+            gateway_url: format!("{}/v1/tunnel", cloud.uri().replace("http:", "ws:")),
             cert_pem: cert.pem(),
             private_key_pem: key.serialize_pem(),
             ca_chain_pem: cert.pem(),
@@ -6458,6 +6463,7 @@ mod enrollment_wait_tests {
         };
         let keys = crate::alpr_worker::tests::keys(_tmp.path(), false);
         let (field_crops, _queue) = crate::field_crops::FieldCrops::new(keys);
+        let plate_crops = crate::plate_crops::PlateCrops::new(field_crops.clone());
         assert_eq!(field_crops.enrolment(), None);
         install_cloud_blob_backend(
             &enrollment,
@@ -6476,6 +6482,12 @@ mod enrollment_wait_tests {
             .expect("the tunnel's row");
         assert_eq!(row.kind, crate::cold_replicator::CLOUD_KIND);
         assert_eq!(field_crops.enrolment(), Some(0));
+        // SPEC-254 — the one install serves the plate crops too.
+        plate_crops.hold("s-1".into(), 1, b"x".to_vec(), 0);
+        plate_crops.stored("s-1", 1);
+        tokio::spawn(plate_crops.run(crate::plate_crops::tests::takes_crops()));
+        cloud.until_sent("PUT", 1).await;
+        assert_eq!(crop_id(&cloud.sent("POST")[0]), "s-1");
     }
 
     /// BUG-201 — `nexus-engine enroll` runs in its OWN process, so it can

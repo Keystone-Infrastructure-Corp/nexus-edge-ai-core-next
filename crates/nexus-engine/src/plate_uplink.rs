@@ -4,7 +4,9 @@
 //! previous org's rows and prunes it, connected or not, before it sends.
 //!
 //! It sends only while the cloud advertises `plate_sighting_batch` and the
-//! tunnel is up. Logs carry counts and the wire's fixed reason words, never a
+//! tunnel is up. What the cloud answers for a final also settles the plate crop
+//! held for that sighting (SPEC-254), which [`PlateCrops`] uploads in a task of
+//! its own. Logs carry counts and the wire's fixed reason words, never a
 //! token or a sealed value.
 
 use std::collections::{BTreeMap, HashMap};
@@ -22,6 +24,7 @@ use tokio::sync::oneshot;
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
+use crate::plate_crops::PlateCrops;
 use crate::plate_key::PlateKeyStore;
 
 /// The most items the wire takes in one batch.
@@ -87,6 +90,7 @@ impl PlateUplink {
         store: Arc<Store>,
         outbox: Arc<TunnelOutbox>,
         keys: Arc<PlateKeyStore>,
+        crops: Arc<PlateCrops>,
     ) -> impl Future<Output = ()> + Send {
         if keys.current().is_none() {
             keys.taint_spool();
@@ -95,7 +99,10 @@ impl PlateUplink {
             let mut pruned_at = None;
             loop {
                 let pause = match self.keep_up(&store, &keys, &mut pruned_at).await {
-                    Ok(clean_at) => self.send_one(&store, &outbox, &keys, clean_at).await,
+                    Ok(clean_at) => {
+                        self.send_one(&store, &outbox, &keys, &crops, clean_at)
+                            .await
+                    }
                     Err(e) => {
                         warn!(error = %e, "plate uplink: spool clear or prune failed; sending nothing");
                         STORE_BACKOFF
@@ -139,6 +146,7 @@ impl PlateUplink {
         store: &Store,
         outbox: &TunnelOutbox,
         keys: &PlateKeyStore,
+        crops: &PlateCrops,
         clean_at: u64,
     ) -> Duration {
         let ready = || {
@@ -166,6 +174,11 @@ impl PlateUplink {
             .iter()
             .map(|r| (r.sighting_id.clone(), r.revision))
             .collect();
+        let finals: Vec<(String, u64)> = rows
+            .iter()
+            .filter(|r| r.is_final)
+            .map(|r| (r.sighting_id.clone(), r.revision))
+            .collect();
         let envelope =
             build_plate_sighting_batch_envelope(rows.into_iter().map(|r| r.item).collect());
         let (tx, rx) = oneshot::channel();
@@ -179,6 +192,7 @@ impl PlateUplink {
             debug!(rows = sent.len(), "plate uplink: no ack; will send again");
             return SEND_INTERVAL;
         };
+        settle_crops(crops, &finals, &ack);
         self.settle(store, sent, ack).await
     }
 
@@ -236,6 +250,19 @@ impl PlateUplink {
     }
 }
 
+/// Lets the crops of the `finals` sent go to the cloud, or drops them, by the
+/// ack. One the ack does not name waits for the next: its row is sent again.
+fn settle_crops(crops: &PlateCrops, finals: &[(String, u64)], ack: &PlateSightingBatchAckPayload) {
+    let rejected = ack.rejected.as_deref().unwrap_or_default();
+    for (id, revision) in finals {
+        if ack.refused.is_some() || rejected.iter().any(|r| r.sighting_id == *id) {
+            crops.discard(id, *revision);
+        } else if ack.stored.contains(id) {
+            crops.stored(id, *revision);
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::path::Path;
@@ -243,6 +270,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::alpr_worker::tests::{keys, test_store};
+    use crate::plate_crops::tests::{held, unused};
     use async_trait::async_trait;
     use nexus_cloud_client::{TunnelError, TunnelHandle};
     use nexus_cloud_protocol::v1::{Envelope, EnvelopeBody, PlateSighting, PlateSightingRejection};
@@ -279,11 +307,11 @@ pub(crate) mod tests {
         pub id: String,
         at: Instant,
         /// `(sighting_id, revision)` of each item.
-        rows: Vec<(String, u64)>,
+        pub rows: Vec<(String, u64)>,
     }
 
     impl Batch {
-        fn ids(&self) -> Vec<String> {
+        pub fn ids(&self) -> Vec<String> {
             self.rows.iter().map(|(id, _)| id.clone()).collect()
         }
     }
@@ -324,7 +352,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn stored(ids: Vec<String>) -> PlateSightingBatchAckPayload {
+    pub(crate) fn stored(ids: Vec<String>) -> PlateSightingBatchAckPayload {
         PlateSightingBatchAckPayload {
             refused: None,
             rejected: None,
@@ -371,6 +399,7 @@ pub(crate) mod tests {
         cloud: Arc<FakeCloud>,
         uplink: Arc<PlateUplink>,
         keys: Arc<PlateKeyStore>,
+        crops: Arc<PlateCrops>,
         task: tokio::task::JoinHandle<()>,
         _clock: Clock,
     }
@@ -386,10 +415,12 @@ pub(crate) mod tests {
         fn start((store, clock): (Arc<Store>, Clock), keys: Arc<PlateKeyStore>) -> Self {
             let outbox = Arc::new(TunnelOutbox::new());
             let uplink = Arc::new(PlateUplink::default());
+            let crops = unused(&keys);
             let task = tokio::spawn(uplink.clone().run(
                 store.clone(),
                 outbox.clone(),
                 keys.clone(),
+                crops.clone(),
             ));
             Self {
                 store,
@@ -397,6 +428,7 @@ pub(crate) mod tests {
                 cloud: Arc::default(),
                 uplink,
                 keys,
+                crops,
                 task,
                 _clock: clock,
             }
@@ -694,6 +726,8 @@ pub(crate) mod tests {
             store: store.clone(),
             keys: keys.clone(),
             recogniser_model: String::new(),
+            links: Arc::default(),
+            crops: unused(&keys),
         };
         let (_feed, handle) =
             crate::alpr_worker::AlprWorker::spawn_live(None, Some("cpu"), spool, None);
@@ -782,5 +816,107 @@ pub(crate) mod tests {
         rig.pass(Duration::from_secs(5)).await;
         assert_eq!(rig.cloud.sent().len(), 0);
         assert_eq!(rig.left().await, []);
+    }
+
+    // ── SPEC-254: what an ack does to a held plate crop ──
+
+    fn refused() -> PlateSightingBatchAckPayload {
+        PlateSightingBatchAckPayload {
+            refused: Some("test_refusal".into()),
+            ..stored(Vec::new())
+        }
+    }
+
+    fn rejected(id: &str) -> PlateSightingBatchAckPayload {
+        PlateSightingBatchAckPayload {
+            rejected: Some(vec![PlateSightingRejection {
+                reason: "test_reason".into(),
+                sighting_id: id.into(),
+            }]),
+            ..stored(Vec::new())
+        }
+    }
+
+    impl Rig {
+        /// Holds the crop of a final of `id`, connects, and answers the first
+        /// batch with `ack`.
+        async fn settle_with_a_crop(
+            &self,
+            (id, revision): (&str, u64),
+            ack: PlateSightingBatchAckPayload,
+        ) {
+            self.crops.hold(id.into(), revision, Vec::new(), 0);
+            self.go_online();
+            let first = self.batch(1).await;
+            assert_eq!(held(&self.crops), [(id.to_string(), false)]);
+            assert!(self.uplink.ack(&first.id, ack));
+            self.pass(Duration::from_secs(1)).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_ack_of_a_final_settles_its_crop() {
+        let all = || stored(vec!["s".into()]);
+        let waits = Some(false);
+        let uploads = Some(true);
+        for (name, is_final, ack, want) in [
+            ("stored", true, all(), uploads),
+            ("rejected", true, rejected("s"), None),
+            ("refused", true, refused(), None),
+            ("not named", true, stored(Vec::new()), waits),
+            ("interim stored", false, all(), waits),
+            ("interim rejected", false, rejected("s"), waits),
+            ("interim refused", false, refused(), waits),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let rig = Rig::offline(dir.path(), 0).await;
+            let row = PlateSighting {
+                is_final,
+                ..item("s", 1)
+            };
+            rig.store.plate_spool_upsert(&row).await.unwrap();
+            rig.settle_with_a_crop(("s", 1), ack).await;
+            let want: Vec<_> = want.map(|up| ("s".to_string(), up)).into_iter().collect();
+            assert_eq!(held(&rig.crops), want, "{name}");
+        }
+    }
+
+    /// The sighting was reopened and ended again while its ack was on the way.
+    #[tokio::test(start_paused = true)]
+    async fn the_ack_of_an_earlier_final_settles_no_later_crop() {
+        for ack in [stored(vec!["s000".into()]), rejected("s000"), refused()] {
+            let dir = tempfile::tempdir().unwrap();
+            let rig = Rig::offline(dir.path(), 1).await;
+            rig.settle_with_a_crop(("s000", 3), ack).await;
+            assert_eq!(held(&rig.crops), [("s000".to_string(), false)]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_acked_id_that_was_not_in_the_batch_settles_no_crop() {
+        for ack in [stored(vec!["s032".into()]), rejected("s032"), refused()] {
+            let dir = tempfile::tempdir().unwrap();
+            let rig = Rig::offline(dir.path(), 33).await;
+            rig.settle_with_a_crop(("s032", 1), ack).await;
+            assert_eq!(held(&rig.crops), [("s032".to_string(), false)]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_crop_is_settled_though_its_row_cannot_be_deleted() {
+        for (ack, want) in [
+            (
+                stored(vec!["s000".into()]),
+                vec![("s000".to_string(), true)],
+            ),
+            (refused(), vec![]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let rig = Rig::offline(dir.path(), 1).await;
+            sql(&rig.store, BREAK_DELETES).await;
+            rig.settle_with_a_crop(("s000", 1), ack).await;
+            assert_eq!(held(&rig.crops), want);
+            assert_eq!(rig.left().await.len(), 1);
+        }
     }
 }

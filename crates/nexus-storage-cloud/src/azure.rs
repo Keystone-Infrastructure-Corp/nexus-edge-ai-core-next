@@ -203,12 +203,28 @@ impl GatewaySasIssuer {
     /// The gateway refused or could not be asked, or its URL names another
     /// blob.
     pub async fn issue_crop_put(&self, crop_id: &str) -> Result<IssuedSas, BackendError> {
-        let sas = self.request_blob(crop_id, "put", Some("crop")).await?;
+        self.request_jpeg_put(crop_id, "crop").await
+    }
+
+    /// SPEC-254 — issue a **write** SAS for the plate crop of one sighting, a
+    /// JPEG named by the `sighting_id` alone. An inherent method for the same
+    /// reason as [`Self::issue_snapshot_put`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::issue_crop_put`].
+    pub async fn issue_plate_put(&self, sighting_id: &str) -> Result<IssuedSas, BackendError> {
+        self.request_jpeg_put(sighting_id, "plate").await
+    }
+
+    /// A write SAS of the class `blob`, refused unless it names `{id}.jpg`.
+    async fn request_jpeg_put(&self, id: &str, blob: &str) -> Result<IssuedSas, BackendError> {
+        let sas = self.request_blob(id, "put", Some(blob)).await?;
         // A very old gateway ignores the blob class and issues a clip URL.
-        let name = format!("/{crop_id}.jpg");
+        let name = format!("/{id}.jpg");
         if !reqwest::Url::parse(&sas.url).is_ok_and(|u| u.path().ends_with(&name)) {
             return Err(BackendError::Other(
-                "crop SAS does not name the crop's blob".into(),
+                "upload SAS does not name the blob asked for".into(),
             ));
         }
         Ok(sas)
@@ -1503,15 +1519,16 @@ mod tests {
             assert_eq!(sas.container, "stills");
         }
 
-        /// A gateway that answers one crop request with a URL of `blob`.
-        async fn crop_gateway(blob: &str) -> (MockServer, GatewaySasIssuer) {
+        /// A gateway that answers one request for `crop-1` in `class` with a
+        /// URL of `blob`.
+        async fn crop_gateway(class: &str, blob: &str) -> (MockServer, GatewaySasIssuer) {
             let mock = MockServer::start().await;
             Mock::given(method("POST"))
                 .and(path("/v1/edge/blob-sas"))
                 .and(wiremock::matchers::body_json(serde_json::json!({
                     "edge_clip_id": "crop-1",
                     "kind": "put",
-                    "blob": "crop",
+                    "blob": class,
                 })))
                 .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "url": format!("https://example.test/{blob}?sig=SUPERSECRETSIGNATURE"),
@@ -1529,7 +1546,7 @@ mod tests {
 
         #[tokio::test]
         async fn the_gateway_issues_a_crop_sas_in_the_crop_class() {
-            let (_mock, issuer) = crop_gateway("crops/crop-1.jpg").await;
+            let (_mock, issuer) = crop_gateway("crop", "crops/crop-1.jpg").await;
             let sas = issuer.issue_crop_put("crop-1").await.expect("issue ok");
             assert_eq!(
                 sas.url,
@@ -1542,9 +1559,36 @@ mod tests {
         #[tokio::test]
         async fn a_write_url_that_is_not_the_crops_blob_is_refused() {
             for blob in ["clips/crop-1.mp4", "crops/not-crop-1.jpg"] {
-                let (_mock, issuer) = crop_gateway(blob).await;
+                let (_mock, issuer) = crop_gateway("crop", blob).await;
                 let err = issuer
                     .issue_crop_put("crop-1")
+                    .await
+                    .expect_err("another blob's URL is refused");
+                let text = format!("{err} {err:?}");
+                assert!(matches!(err, BackendError::Other(_)), "{text}");
+                for part in ["example.test", "crop-1", "sig="] {
+                    assert!(!text.contains(part), "URL in the error: {text}");
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn the_gateway_issues_a_plate_sas_in_the_plate_class() {
+            let (_mock, issuer) = crop_gateway("plate", "plates/crop-1.jpg").await;
+            let sas = issuer.issue_plate_put("crop-1").await.expect("issue ok");
+            assert_eq!(
+                sas.url,
+                "https://example.test/plates/crop-1.jpg?sig=SUPERSECRETSIGNATURE"
+            );
+        }
+
+        /// The same check as the field crop's.
+        #[tokio::test]
+        async fn a_write_url_that_is_not_the_plates_blob_is_refused() {
+            for blob in ["clips/crop-1.mp4", "plates/not-crop-1.jpg"] {
+                let (_mock, issuer) = crop_gateway("plate", blob).await;
+                let err = issuer
+                    .issue_plate_put("crop-1")
                     .await
                     .expect_err("another blob's URL is refused");
                 let text = format!("{err} {err:?}");

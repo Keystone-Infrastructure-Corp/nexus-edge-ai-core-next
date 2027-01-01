@@ -55,6 +55,8 @@ pub mod caps {
     /// Cloud accepts plate sighting batches, sends the plate key and reads
     /// `plate_key_version` (SPEC-253).
     pub const PLATE_SIGHTING_BATCH: &str = "plate_sighting_batch";
+    /// Cloud accepts `AlertPayload.plate_sighting_id` (SPEC-254).
+    pub const ALERT_PLATE_SIGHTING_ID: &str = "alert_plate_sighting_id";
 }
 
 /// Shared, swappable tunnel handle slot. See module docs.
@@ -217,6 +219,7 @@ mod tests {
                 verdict_evidence: None,
                 verdict_confidence: None,
                 evidence_clip_ref: None,
+                plate_sighting_id: None,
             }),
         }
     }

@@ -73,6 +73,9 @@ pub struct AlertPayload {
     pub evidence_clip_ref: Option<EvidenceClipRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched_label: Option<String>,
+    /// Additive on v=1. The `sighting_id` of the plate sighting on the vehicle track that fired this alert. Sent only after the cloud advertised `alert_plate_sighting_id` in `HeartbeatAckPayload.cloud_capabilities`. The sighting itself may arrive later or never.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plate_sighting_id: Option<String>,
     pub severity: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_blob_url: Option<String>,
@@ -463,7 +466,7 @@ pub struct EvidenceClipRef {
 pub struct HeartbeatAckPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cert_rotate: Option<HeartbeatAckPayloadCertRotate>,
-    /// Phase M_PERF_CROWD A: advertised gateway capabilities. Edge enables a feature only if the corresponding tag is present. Defined tags so far: `entity_sighting_batch` (gateway routes batched envelopes), `embedding_dtype_f16` (gateway decodes FP16 embeddings), `camera_roster_alpr` (gateway accepts the `alpr` property of a `CameraRosterEntry`; the edge sends it only after seeing this tag), `plate_sighting_batch` (gateway accepts `plate_sighting_batch` and `HeartbeatPayload.plate_key_version`, and sends `plate_sighting_batch_ack` and `plate_key_update`; the edge sends neither before seeing this tag). Unknown tags are ignored; missing field is treated identically to an empty array (pre-Phase-A gateway).
+    /// Phase M_PERF_CROWD A: advertised gateway capabilities. Edge enables a feature only if the corresponding tag is present. Defined tags so far: `entity_sighting_batch` (gateway routes batched envelopes), `embedding_dtype_f16` (gateway decodes FP16 embeddings), `camera_roster_alpr` (gateway accepts the `alpr` property of a `CameraRosterEntry`; the edge sends it only after seeing this tag), `plate_sighting_batch` (gateway accepts `plate_sighting_batch` and `HeartbeatPayload.plate_key_version`, and sends `plate_sighting_batch_ack` and `plate_key_update`; the edge sends neither before seeing this tag), `alert_plate_sighting_id` (gateway accepts `AlertPayload.plate_sighting_id` and signs an upload URL for the blob class `plate`; the edge sends the field and asks for that URL only after seeing this tag). Unknown tags are ignored; missing field is treated identically to an empty array (pre-Phase-A gateway).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_capabilities: Option<Vec<String>>,
     pub server_ts: Timestamp,

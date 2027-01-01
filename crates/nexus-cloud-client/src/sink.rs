@@ -65,6 +65,10 @@ pub struct AlertProjection {
     /// match; `None` = legacy (cloud treats as alert). Routes the cloud
     /// events-audit vs alerts-queue split.
     pub alerted: Option<bool>,
+    /// The `sighting_id` of the plate sighting on the alert's vehicle track
+    /// (SPEC-254). Callers MUST set it only while the cloud advertises
+    /// [`crate::cloud_capabilities::ALERT_PLATE_SIGHTING_ID`].
+    pub plate_sighting_id: Option<String>,
 }
 
 /// Sink shell. Wraps any [`TunnelHandle`] impl so the engine can
@@ -181,6 +185,7 @@ pub fn build_alert_envelope(alert: AlertProjection) -> (Envelope, String) {
         verdict_evidence: None,
         verdict_confidence: None,
         evidence_clip_ref: None,
+        plate_sighting_id: alert.plate_sighting_id,
     };
     // Stamp the edge's W3C trace id into meta.trace so the cloud can wire
     // the alert to its end-to-end App Insights trace. The alert is a root
@@ -709,6 +714,7 @@ mod tests {
             verification_state: Some(VerificationState::Verified),
             trace_id: Some("0af7651916cd43dd8448eb211c80319c".into()),
             alerted: None,
+            plate_sighting_id: None,
         })
         .await
         .expect("send");
@@ -726,6 +732,57 @@ mod tests {
             }
             other => panic!("expected Alert, got {other:?}"),
         }
+    }
+
+    /// The wire JSON of one alert with fixed envelope fields.
+    fn alert_json(plate_sighting_id: Option<&str>) -> String {
+        let (mut envelope, _) = build_alert_envelope(AlertProjection {
+            edge_event_id: "evt-1".into(),
+            ts: DateTime::UNIX_EPOCH,
+            camera_id: 7,
+            severity: 3,
+            edge_rule_id: Some("rule_vehicle".into()),
+            matched_label: Some("vehicle.car".into()),
+            confidence: Some(0.5),
+            bbox: Some(vec![0.25, 0.25, 0.5, 0.5]),
+            snapshot_blob_url: Some("https://blob.example/x.jpg".into()),
+            clip_blob_url: None,
+            attached_history: None,
+            verification_state: Some(VerificationState::Verified),
+            trace_id: Some("0af7651916cd43dd8448eb211c80319c".into()),
+            alerted: Some(true),
+            plate_sighting_id: plate_sighting_id.map(Into::into),
+        });
+        envelope.meta.id = "env-1".into();
+        envelope.meta.ts = "1970-01-01T00:00:00+00:00".into();
+        envelope.meta.trace.as_mut().unwrap().parent_span_id = "00f067aa0ba902b7".into();
+        serde_json::to_string(&envelope).unwrap()
+    }
+
+    /// Byte for byte what [`alert_json`] was before SPEC-254.
+    const ALERT_JSON: &str = concat!(
+        r#"{"id":"env-1","trace":{"parent_span_id":"00f067aa0ba902b7","#,
+        r#""trace_id":"0af7651916cd43dd8448eb211c80319c"},"#,
+        r#""ts":"1970-01-01T00:00:00+00:00","v":1,"kind":"alert","#,
+        r#""payload":{"alerted":true,"bbox":[0.25,0.25,0.5,0.5],"camera_id":7,"#,
+        r#""confidence":0.5,"edge_event_id":"evt-1","edge_rule_id":"rule_vehicle","#,
+        r#""matched_label":"vehicle.car","severity":3,"#,
+        r#""snapshot_blob_url":"https://blob.example/x.jpg","#,
+        r#""ts":"1970-01-01T00:00:00+00:00","verification_state":"verified"}}"#,
+    );
+
+    #[test]
+    fn an_alert_without_a_plate_sighting_serialises_as_before() {
+        assert_eq!(alert_json(None), ALERT_JSON);
+    }
+
+    #[test]
+    fn a_plate_sighting_adds_its_one_key_to_an_alert() {
+        let want = ALERT_JSON.replace(
+            r#""severity":3"#,
+            r#""plate_sighting_id":"sighting-1","severity":3"#,
+        );
+        assert_eq!(alert_json(Some("sighting-1")), want);
     }
 
     #[tokio::test]

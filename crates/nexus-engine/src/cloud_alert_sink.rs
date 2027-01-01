@@ -43,12 +43,15 @@ use tokio::sync::oneshot;
 use tracing::{debug, warn};
 
 use nexus_cloud_client::entitlements::EntitlementCache;
+use nexus_cloud_client::outbox::caps;
 use nexus_cloud_client::{build_alert_envelope, AlertProjection, TunnelOutbox};
 use nexus_cloud_protocol::v1::VerificationState;
 use nexus_sinks::dispatcher::{DeliveryPolicy, DeliveryVerdict};
 use nexus_sinks::{AlertSink, SinkError, SinkId};
 use nexus_store::{OutboxRow, Store, SuppressionReason};
 use nexus_types::{AlertEvent, Severity};
+
+use crate::plate_links::PlateLinks;
 
 /// `<kind>` half of the reserved cloud sink id.
 const CLOUD_SINK_KIND: &str = "cloud";
@@ -206,6 +209,8 @@ pub fn project_alert(event: &AlertEvent) -> AlertProjection {
         // Set by the sink's `deliver` from `Store::event_alerted`; the pure
         // projection has no DB access, so default None here.
         alerted: None,
+        // Set by `deliver` too, from the plate worker's links.
+        plate_sighting_id: None,
         verification_state,
         trace_id: Some(event.trace_id.clone()).filter(|t| !t.is_empty()),
     }
@@ -247,6 +252,8 @@ pub struct CloudConsoleAlertSink {
     /// verdict + gate the snapshot upload (off-schedule audit-only matches
     /// skip it). `None` in tests / pre-wiring → treated as alerted.
     store: Option<Arc<Store>>,
+    /// The plate sighting of each live camera's vehicle tracks (SPEC-254).
+    plate_links: Arc<PlateLinks>,
 }
 
 impl CloudConsoleAlertSink {
@@ -273,6 +280,7 @@ impl CloudConsoleAlertSink {
             snapshots_dir,
             uploader_slot,
             store: None,
+            plate_links: Arc::default(),
         }
     }
 
@@ -282,6 +290,14 @@ impl CloudConsoleAlertSink {
     #[must_use]
     pub fn with_store(mut self, store: Arc<Store>) -> Self {
         self.store = Some(store);
+        self
+    }
+
+    /// Attach the links the plate worker writes, so `deliver` can name the
+    /// plate sighting of an alert's vehicle track.
+    #[must_use]
+    pub fn with_plate_links(mut self, links: Arc<PlateLinks>) -> Self {
+        self.plate_links = links;
         self
     }
 
@@ -344,6 +360,18 @@ impl AlertSink for CloudConsoleAlertSink {
             if let Some(url) = self.maybe_upload_snapshot(&event_id).await {
                 projection.snapshot_blob_url = Some(url);
             }
+        }
+        // SPEC-254: last, so that no await lets another session, whose cloud
+        // may not take the field, come between the tag and the send.
+        if self.outbox.supports(caps::ALERT_PLATE_SIGHTING_ID) && event.label.starts_with("vehicle")
+        {
+            projection.plate_sighting_id = event
+                .track_id
+                .and_then(|track| {
+                    self.plate_links
+                        .sighting_id(event.camera_id, track, event.captured_at)
+                })
+                .map(|id| id.to_string());
         }
         let (envelope, envelope_id) = build_alert_envelope(projection);
         // Register the pending-ack waiter BEFORE sending so a fast ack can't
@@ -430,7 +458,7 @@ impl DeliveryPolicy for CloudAwarePolicy {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::Mutex;
 
@@ -770,5 +798,182 @@ mod tests {
             v,
             DeliveryVerdict::Suppressed(SuppressionReason::GlobalDisabled)
         );
+    }
+
+    // ── SPEC-254: the plate sighting of the alert's track ──
+
+    use crate::plate_links::tests::link;
+    use caps::ALERT_PLATE_SIGHTING_ID;
+
+    /// A sink over a connected tunnel that acks, whose cloud advertised
+    /// `tags`.
+    pub(crate) struct Delivery {
+        outbox: Arc<TunnelOutbox>,
+        handle: Arc<AckingHandle>,
+        sink: CloudConsoleAlertSink,
+    }
+
+    impl Delivery {
+        pub(crate) fn new(links: Arc<PlateLinks>, tags: &[&str]) -> Self {
+            let acks = Arc::new(PendingAckRegistry::new());
+            let handle = Arc::new(AckingHandle {
+                last: Mutex::new(None),
+                acks: acks.clone(),
+                outcome: AckOutcome::Stored,
+            });
+            let outbox = Arc::new(TunnelOutbox::new());
+            let sink = CloudConsoleAlertSink::new(
+                outbox.clone(),
+                acks,
+                snapshots_dir(),
+                empty_uploader_slot(),
+            )
+            .with_plate_links(links);
+            let delivery = Self {
+                outbox,
+                handle,
+                sink,
+            };
+            delivery.connect();
+            let tags: Vec<String> = tags.iter().map(ToString::to_string).collect();
+            delivery.outbox.update_caps(Some(&tags));
+            delivery
+        }
+
+        fn connect(&self) {
+            self.outbox.set_handle(Some(self.handle.clone()));
+        }
+
+        /// Delivers `event`; the envelope the tunnel was given.
+        pub(crate) async fn send(&self, event: &AlertEvent) -> Envelope {
+            self.sink.deliver(event).await.expect("deliver ok");
+            self.handle.last.lock().unwrap().take().expect("sent")
+        }
+    }
+
+    pub(crate) fn vehicle_event(
+        camera_id: i64,
+        track_id: u64,
+        captured_at: DateTime<Utc>,
+    ) -> AlertEvent {
+        AlertEvent {
+            camera_id,
+            track_id: Some(track_id),
+            label: "vehicle.car".into(),
+            captured_at,
+            ..sample_event()
+        }
+    }
+
+    /// The field as it is in the envelope's JSON; `None` without the key.
+    pub(crate) fn plate_sighting_id(envelope: &Envelope) -> Option<String> {
+        let json = serde_json::to_value(envelope).unwrap();
+        let field = json["payload"]
+            .as_object()
+            .unwrap()
+            .get("plate_sighting_id")?;
+        Some(field.as_str().expect("a string").to_string())
+    }
+
+    /// Camera 7's track 1 over 5 s to 8 s after the epoch, and its id.
+    fn one_link() -> (Arc<PlateLinks>, String) {
+        let links = Arc::<PlateLinks>::default();
+        let link = link(1, 5_000, 8_000);
+        links.put(7, link);
+        (links, link.sighting_id.to_string())
+    }
+
+    fn secs(secs: i64) -> DateTime<Utc> {
+        DateTime::UNIX_EPOCH + chrono::TimeDelta::seconds(secs)
+    }
+
+    #[tokio::test]
+    async fn without_the_tag_an_alert_is_sent_as_if_there_were_no_link() {
+        let (links, _) = one_link();
+        let event = vehicle_event(7, 1, secs(6));
+        let body = |e: Envelope| serde_json::to_string(&e.body).unwrap();
+        let linked = Delivery::new(links, &["plate_sighting_batch"]);
+        let linked = body(linked.send(&event).await);
+        let bare = Delivery::new(Arc::default(), &["plate_sighting_batch"]);
+        assert_eq!(linked, body(bare.send(&event).await));
+        assert!(!linked.contains("plate_sighting_id"), "{linked}");
+    }
+
+    #[tokio::test]
+    async fn with_the_tag_a_vehicle_alert_names_the_sighting_of_its_track() {
+        let (links, id) = one_link();
+        let delivery = Delivery::new(links, &[ALERT_PLATE_SIGHTING_ID]);
+        for at in [5, 18] {
+            let sent = delivery.send(&vehicle_event(7, 1, secs(at))).await;
+            assert_eq!(plate_sighting_id(&sent), Some(id.clone()), "{at} s");
+        }
+    }
+
+    #[tokio::test]
+    async fn with_the_tag_an_alert_that_is_not_the_tracks_names_no_sighting() {
+        let (links, _) = one_link();
+        let delivery = Delivery::new(links, &[ALERT_PLATE_SIGHTING_ID]);
+        let event = vehicle_event(7, 1, secs(6));
+        let no_track = AlertEvent {
+            track_id: None,
+            ..event.clone()
+        };
+        let person = AlertEvent {
+            label: "person".into(),
+            ..event
+        };
+        for (name, event) in [
+            ("no track", no_track),
+            ("a person", person),
+            ("an unknown track", vehicle_event(7, 2, secs(6))),
+            ("another camera", vehicle_event(8, 1, secs(6))),
+            ("before the track", vehicle_event(7, 1, secs(4))),
+            ("past the slack", vehicle_event(7, 1, secs(19))),
+        ] {
+            let sent = delivery.send(&event).await;
+            assert_eq!(plate_sighting_id(&sent), None, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_session_that_has_not_advertised_the_tag_gets_no_sighting() {
+        let (links, id) = one_link();
+        let delivery = Delivery::new(links, &[ALERT_PLATE_SIGHTING_ID]);
+        let event = vehicle_event(7, 1, secs(6));
+        let sent = delivery.send(&event).await;
+        assert_eq!(plate_sighting_id(&sent), Some(id));
+        delivery.outbox.set_handle(None);
+        delivery.connect();
+        let sent = delivery.send(&event).await;
+        assert_eq!(plate_sighting_id(&sent), None);
+    }
+
+    /// An upload during which the tunnel reconnects.
+    struct ReconnectingUploader(Arc<TunnelOutbox>, Arc<AckingHandle>);
+
+    #[async_trait]
+    impl SnapshotUploader for ReconnectingUploader {
+        async fn upload(&self, _event_id: &str, _jpeg: Vec<u8>) -> Result<String, String> {
+            self.0.set_handle(None);
+            self.0.set_handle(Some(self.1.clone()));
+            Ok("https://acct.blob.core.windows.net/snapshots/x.jpg".to_string())
+        }
+    }
+
+    #[tokio::test]
+    async fn the_tag_is_read_after_the_snapshot_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let (links, _) = one_link();
+        let mut delivery = Delivery::new(links, &[ALERT_PLATE_SIGHTING_ID]);
+        let event = vehicle_event(7, 1, secs(6));
+        std::fs::write(dir.path().join(format!("{}.jpg", event.event_id)), b"x").unwrap();
+        delivery.sink.snapshots_dir = dir.path().to_path_buf();
+        *delivery.sink.uploader_slot.write() = Some(Arc::new(ReconnectingUploader(
+            delivery.outbox.clone(),
+            delivery.handle.clone(),
+        )));
+        let sent = delivery.send(&event).await;
+        assert!(matches!(&sent.body, EnvelopeBody::Alert(p) if p.snapshot_blob_url.is_some()));
+        assert_eq!(plate_sighting_id(&sent), None);
     }
 }
