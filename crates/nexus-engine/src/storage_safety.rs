@@ -542,6 +542,9 @@ pub async fn run_storage_safety(
                     }
                 }
             }
+        } else {
+            // The next low-disk episode scans before it touches unique footage.
+            rr_cursor.scan_ended_tick = false;
         }
     }
 }
@@ -596,7 +599,8 @@ async fn run_pressure_oneshot(store: &Arc<Store>) {
 ///   2. Orphaned alert snapshots — the event was already
 ///      cascade-deleted, so the `<event_id>.jpg` is dead weight.
 ///   3. Redundant motion copies — globally oldest first.
-///   4. Grace-eligible unique footage — corrupt first, then round-robin.
+///   4. Files no row references, such as a removed camera's.
+///   5. Grace-eligible unique footage — corrupt first, then round-robin.
 ///
 /// Returns `Ok(true)` for reclamation or bounded candidate-search progress,
 /// so the caller can continue after its periodic free-space probe. `Ok(false)`
@@ -794,10 +798,17 @@ pub(crate) struct EvictionCursor {
     camera: usize,
     pending_after: i64,
     quarantine_after: Option<(i64, nexus_store::ClipId)>,
+    /// Earliest next orphan scan; `None` scans on the next step that needs one.
+    orphan_scan_after: Option<tokio::time::Instant>,
+    /// The last orphan scan ended its tick, so the next step must not scan again.
+    scan_ended_tick: bool,
     hard_after: std::collections::BTreeMap<CameraId, (chrono::DateTime<Utc>, nexus_store::ClipId)>,
 }
 
 const PRESSURE_CANDIDATE_BATCH: i64 = 128;
+/// Wait between orphan scans, as each walks the whole clip tree. Short, because
+/// a camera removed meanwhile leaves files that should go before unique footage.
+const ORPHAN_SCAN_WAIT: Duration = Duration::from_secs(60);
 
 /// Global oldest-first redundant copies, then last-resort hard round-robin.
 pub(crate) async fn evict_one(
@@ -898,6 +909,42 @@ pub(crate) async fn evict_one(
     rr_cursor.pending_after = 0;
     if store.has_pending_clip_deletions(&scope.handles).await? {
         return Ok(false);
+    }
+    // Waiting from here, not from the scan, lets reclaim run whatever the tick interval:
+    // a lasting fault or a trickle of new orphans must not let the disk fill.
+    if std::mem::take(&mut rr_cursor.scan_ended_tick) {
+        rr_cursor.orphan_scan_after = Some(tokio::time::Instant::now() + ORPHAN_SCAN_WAIT);
+    }
+    // Removing a camera deletes its rows but not its files, so no query above sees them.
+    if rr_cursor
+        .orphan_scan_after
+        .is_none_or(|at| at <= tokio::time::Instant::now())
+    {
+        // Read first: a purge that ends during the scan has just freed more files.
+        let purging: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM deleted_cameras)")
+            .fetch_one(store.pool())
+            .await?;
+        let min_age = crate::retention::ORPHAN_MIN_AGE;
+        let swept = crate::retention::sweep_orphans_once(store, clips_dir, min_age).await;
+        // Ending the tick makes the next one measure free space before unique footage.
+        rr_cursor.scan_ended_tick = match swept {
+            Ok(swept) if swept.orphans > 0 => {
+                info!(
+                    reclaimed = swept.orphans,
+                    "pressure: reclaimed unreferenced files"
+                );
+                true
+            }
+            Ok(_) => purging,
+            Err(e) => {
+                warn!(error = %e, "pressure: orphan scan failed; will retry");
+                true
+            }
+        };
+        if rr_cursor.scan_ended_tick {
+            return Ok(false);
+        }
+        rr_cursor.orphan_scan_after = Some(tokio::time::Instant::now() + ORPHAN_SCAN_WAIT);
     }
     let cutoff = Utc::now() - chrono::Duration::minutes(FINISHED_CLIP_GRACE_MINUTES);
     let quarantined = store
@@ -2345,6 +2392,231 @@ mod tests {
         assert!(store.get_clip(1).await.unwrap().is_some());
     }
 
+    /// Remove camera 1 after giving it a motion clip and an alert clip, and
+    /// return their files. Its rows stay until [`purge_removed_camera`].
+    async fn removed_camera_files(store: &Store, clips_dir: &Path) -> [PathBuf; 2] {
+        let mut camera = store.list_cameras().await.unwrap().remove(0);
+        camera.id = 1;
+        store.upsert_camera(&camera).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO motion_clips(camera_id,started_at,ended_at,hot_handle,hot_path)
+               VALUES (1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'local','1/motion.mp4');
+             INSERT INTO alert_clips(camera_id,started_at,path,state)
+               VALUES (1,CURRENT_TIMESTAMP,'alert/1/alert.mp4','ready');",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let files = ["1/motion.mp4", "alert/1/alert.mp4"].map(|rel| clips_dir.join(rel));
+        for file in &files {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"x").unwrap();
+            age_snapshot(file);
+        }
+        store.delete_camera(1).await.unwrap();
+        files
+    }
+
+    async fn purge_removed_camera(store: &Store, files: &[PathBuf; 2]) {
+        while store.cleanup_camera_batch().await.unwrap() {}
+        assert!(files.iter().all(|f| f.exists()), "the purge leaves files");
+    }
+
+    /// Leaves an aged stray file whenever it reports a low disk.
+    struct StrayProbe(MockProbe, PathBuf);
+
+    #[async_trait]
+    impl FreeSpaceProbe for StrayProbe {
+        async fn free_pct(&self) -> Result<f32, ProbeError> {
+            let pct = self.0.free_pct().await?;
+            if pct < 15.0 {
+                std::fs::write(&self.1, b"x").unwrap();
+                age_snapshot(&self.1);
+            }
+            Ok(pct)
+        }
+    }
+
+    /// Driven through the loop: only the next tick's probe sees the freed space,
+    /// and a second low-disk episode must scan first as well.
+    #[tokio::test]
+    async fn freed_orphans_are_measured_before_unique_footage_is_touched() {
+        let (store, _dir, clips_dir) = build_store_with_mixed_clips(2, 0, 3).await;
+        let files = removed_camera_files(&store, &clips_dir).await;
+        purge_removed_camera(&store, &files).await;
+        let stray = clips_dir.join("2/stray.mp4");
+        let cfg = StorageSafetyConfig {
+            clips_dir: clips_dir.clone(),
+            snapshots_dir: None,
+            low_watermark_pct: 15,
+            panic_watermark_pct: 5,
+            sample_interval: Duration::from_millis(20),
+        };
+        let run = run_storage_safety(
+            cfg,
+            Arc::new(StrayProbe(
+                MockProbe::new(vec![10.0, 80.0, 10.0, 80.0]),
+                stray.clone(),
+            )),
+            Arc::new(StubClipRecorder::new(store.clone(), clips_dir.clone())),
+            store.clone(),
+            Arc::new(BroadcastBus::new(64)),
+            WatermarkSignal::new(),
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(1), run).await;
+        assert!(!stray.exists(), "the second episode did not scan");
+        assert!(files.iter().all(|f| !f.exists()));
+        let clips: i64 = store
+            .per_camera_clip_stats()
+            .await
+            .unwrap()
+            .iter()
+            .map(|s| s.clip_count)
+            .sum();
+        assert_eq!(
+            clips, 3,
+            "unique footage was destroyed after the scan had freed the disk"
+        );
+    }
+
+    #[tokio::test]
+    async fn orphan_tier_waits_for_an_unfinished_camera_purge() {
+        let (store, _dir, clips_dir) = build_store_with_mixed_clips(2, 0, 1).await;
+        let files = removed_camera_files(&store, &clips_dir).await;
+        let bus: Arc<dyn Bus> = Arc::new(nexus_bus::BroadcastBus::new(64));
+        // The alert file is free at once; the motion file waits for its row.
+        for _ in 0..2 {
+            assert!(
+                !evict_one(&store, &clips_dir, &bus, &mut EvictionCursor::default())
+                    .await
+                    .unwrap()
+            );
+        }
+        assert_eq!(files.each_ref().map(|f| f.exists()), [true, false]);
+        while store.cleanup_camera_batch().await.unwrap() {}
+        evict_one(&store, &clips_dir, &bus, &mut EvictionCursor::default())
+            .await
+            .unwrap();
+        assert!(files.iter().all(|f| !f.exists()));
+        assert!(store.get_clip(1).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn orphan_tier_spares_young_files_and_waits_for_uploaded_copies() {
+        let (store, _dir, clips_dir) = build_store_with_mixed_clips(2, 1, 0).await;
+        let files = removed_camera_files(&store, &clips_dir).await;
+        purge_removed_camera(&store, &files).await;
+        let young = clips_dir.join("2/young.mp4");
+        std::fs::write(&young, b"x").unwrap();
+        let bus: Arc<dyn Bus> = Arc::new(nexus_bus::BroadcastBus::new(64));
+        let mut cursor = EvictionCursor::default();
+        assert!(evict_one(&store, &clips_dir, &bus, &mut cursor)
+            .await
+            .unwrap());
+        assert!(!clips_dir.join("2/clip_0000.mp4").exists());
+        assert!(
+            files.iter().all(|f| f.exists()),
+            "redundant uploaded copies go first"
+        );
+        assert!(!evict_one(&store, &clips_dir, &bus, &mut cursor)
+            .await
+            .unwrap());
+        assert!(files.iter().all(|f| !f.exists()));
+        assert!(young.exists(), "a file may still be registering its row");
+    }
+
+    #[tokio::test]
+    async fn empty_orphan_scan_is_not_repeated_within_the_cooldown() {
+        let (store, _dir, clips_dir) = build_store_with_mixed_clips(2, 0, 3).await;
+        let bus: Arc<dyn Bus> = Arc::new(nexus_bus::BroadcastBus::new(64));
+        let mut cursor = EvictionCursor::default();
+        evict_one(&store, &clips_dir, &bus, &mut cursor)
+            .await
+            .unwrap();
+        // A camera removed right after an empty scan must not wait long for the next.
+        let wait = cursor.orphan_scan_after.unwrap() - tokio::time::Instant::now();
+        assert!(wait <= Duration::from_secs(60), "waits {wait:?}");
+        let stray = clips_dir.join("2/stray.mp4");
+        std::fs::write(&stray, b"x").unwrap();
+        age_snapshot(&stray);
+        evict_one(&store, &clips_dir, &bus, &mut cursor)
+            .await
+            .unwrap();
+        assert!(
+            stray.exists(),
+            "walked the clip tree for every evicted clip"
+        );
+        assert!(!clips_dir.join("2/clip_0001.mp4").exists());
+        cursor.orphan_scan_after = Some(tokio::time::Instant::now());
+        evict_one(&store, &clips_dir, &bus, &mut cursor)
+            .await
+            .unwrap();
+        assert!(!stray.exists(), "the scan resumes after the cooldown");
+        assert!(clips_dir.join("2/clip_0002.mp4").exists());
+    }
+
+    /// A scan that keeps failing must not stop reclaim: a full disk stops recording.
+    #[tokio::test]
+    async fn failed_orphan_scan_skips_one_step_then_evicts() {
+        let (store, _dir, clips_dir) = build_store_with_mixed_clips(2, 0, 1).await;
+        sqlx::query("ALTER TABLE alert_clips RENAME COLUMN path TO broken")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let bus: Arc<dyn Bus> = Arc::new(nexus_bus::BroadcastBus::new(64));
+        let mut cursor = EvictionCursor::default();
+        assert!(!evict_one(&store, &clips_dir, &bus, &mut cursor)
+            .await
+            .unwrap());
+        assert!(store.get_clip(1).await.unwrap().is_some());
+        // A tick interval longer than the retry wait has always outlasted it.
+        cursor.orphan_scan_after = Some(tokio::time::Instant::now());
+        assert!(evict_one(&store, &clips_dir, &bus, &mut cursor)
+            .await
+            .unwrap());
+        assert!(store.get_clip(1).await.unwrap().is_none());
+    }
+
+    /// Files pass the minimum age one by one; each must not end another tick.
+    #[tokio::test]
+    async fn trickling_orphans_do_not_hold_off_reclaim() {
+        let (store, _dir, clips_dir) = build_store_with_mixed_clips(2, 0, 1).await;
+        let bus: Arc<dyn Bus> = Arc::new(nexus_bus::BroadcastBus::new(64));
+        let mut cursor = EvictionCursor::default();
+        let stray = clips_dir.join("2/stray.mp4");
+        for evicts in [false, true] {
+            std::fs::write(&stray, b"x").unwrap();
+            age_snapshot(&stray);
+            assert_eq!(
+                evict_one(&store, &clips_dir, &bus, &mut cursor)
+                    .await
+                    .unwrap(),
+                evicts
+            );
+            assert_eq!(stray.exists(), evicts);
+        }
+        assert!(store.get_clip(1).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn removed_camera_files_are_reclaimed_before_unique_footage() {
+        let (store, _dir, clips_dir) = build_store_with_mixed_clips(2, 0, 1).await;
+        let files = removed_camera_files(&store, &clips_dir).await;
+        purge_removed_camera(&store, &files).await;
+        let bus: Arc<dyn Bus> = Arc::new(nexus_bus::BroadcastBus::new(64));
+        assert!(
+            !evict_one(&store, &clips_dir, &bus, &mut EvictionCursor::default())
+                .await
+                .unwrap()
+        );
+        assert!(
+            clips_dir.join("2/clip_0000.mp4").exists()
+                && store.get_clip(1).await.unwrap().is_some(),
+            "unique footage was destroyed while unreferenced files remained"
+        );
+        assert!(files.iter().all(|f| !f.exists()));
+    }
+
     /// SPEC-202 — a hard evict of a held clip is a pressure delete of a
     /// held clip, not a loss; a hard evict of a selected one is neither.
     #[tokio::test]
@@ -2667,13 +2939,13 @@ mod tests {
         );
     }
 
-    /// Backdate a snapshot past [`SNAPSHOT_PUBLISH_GRACE`].
+    /// Backdate a file past [`SNAPSHOT_PUBLISH_GRACE`] and the orphan grace.
     fn age_snapshot(path: &Path) {
         std::fs::File::options()
             .write(true)
             .open(path)
             .unwrap()
-            .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(2 * 3600))
             .unwrap();
     }
 

@@ -738,7 +738,7 @@ async fn sweep_pending_deletions<F: std::future::Future<Output = ()>>(
     Ok(())
 }
 
-async fn sweep_orphans_once(
+pub(crate) async fn sweep_orphans_once(
     store: &Arc<Store>,
     clips_dir: &Path,
     orphan_min_age: Duration,
@@ -889,7 +889,7 @@ async fn sweep_orphans_once(
 /// builder's own ceiling is minutes, not hours) and well below the 24 h
 /// sweep interval, so a genuine orphan is still reclaimed on the next
 /// pass rather than lingering.
-const ORPHAN_MIN_AGE: Duration = Duration::from_secs(60 * 60);
+pub(crate) const ORPHAN_MIN_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// `true` when `path`'s mtime is newer than `cutoff`. An unreadable
 /// mtime returns `true` — fail safe, because the cost of sparing a real
