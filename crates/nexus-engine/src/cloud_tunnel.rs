@@ -6485,7 +6485,7 @@ mod enrollment_wait_tests {
         // SPEC-254 — the one install serves the plate crops too.
         plate_crops.hold("s-1".into(), 1, b"x".to_vec(), 0);
         plate_crops.stored("s-1", 1);
-        tokio::spawn(plate_crops.run());
+        tokio::spawn(plate_crops.run(crate::plate_crops::tests::takes_crops()));
         cloud.until_sent("PUT", 1).await;
         assert_eq!(crop_id(&cloud.sent("POST")[0]), "s-1");
     }

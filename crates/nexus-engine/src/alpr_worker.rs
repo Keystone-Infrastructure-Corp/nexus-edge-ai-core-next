@@ -2089,12 +2089,12 @@ pub(crate) mod tests {
             let (crops, field) = FieldCrops::new(keys.clone());
             crops.install(cloud.issuer());
             let plates = PlateCrops::new(crops.clone());
-            tokio::spawn(plates.clone().run());
             let tunnel = Arc::<FakeCloud>::default();
             let outbox = Arc::new(nexus_cloud_client::TunnelOutbox::new());
             outbox.set_handle(Some(tunnel.clone()));
             let tags = [caps::PLATE_SIGHTING_BATCH, caps::ALERT_PLATE_SIGHTING_ID];
             outbox.update_caps(Some(&tags.map(String::from)));
+            tokio::spawn(plates.clone().run(outbox.clone()));
             let uplink = Arc::new(PlateUplink::default());
             let sending = uplink.clone();
             tokio::spawn(sending.run(store.clone(), outbox, keys.clone(), plates.clone()));

@@ -1174,7 +1174,7 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
     tokio::spawn(field_crops.clone().run(crop_queue));
     // SPEC-254 — sends the plate crops of live cameras, over the same issuer.
     let plate_crops = plate_crops::PlateCrops::new(field_crops.clone());
-    tokio::spawn(plate_crops.clone().run());
+    tokio::spawn(plate_crops.clone().run(cloud_outbox.clone()));
     // SPEC-254 — written by the worker, read by the cloud alert sink.
     let plate_links = Arc::<plate_links::PlateLinks>::default();
     let (alpr_feed, alpr_handle) = alpr_worker::AlprWorker::spawn_live(

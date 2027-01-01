@@ -192,8 +192,7 @@ impl PlateUplink {
             debug!(rows = sent.len(), "plate uplink: no ack; will send again");
             return SEND_INTERVAL;
         };
-        let takes_crops = outbox.supports(cloud_capabilities::ALERT_PLATE_SIGHTING_ID);
-        settle_crops(crops, &finals, &ack, takes_crops);
+        settle_crops(crops, &finals, &ack);
         self.settle(store, sent, ack).await
     }
 
@@ -253,21 +252,12 @@ impl PlateUplink {
 
 /// Lets the crops of the `finals` sent go to the cloud, or drops them, by the
 /// ack. One the ack does not name waits for the next: its row is sent again.
-fn settle_crops(
-    crops: &PlateCrops,
-    finals: &[(String, u64)],
-    ack: &PlateSightingBatchAckPayload,
-    takes_crops: bool,
-) {
+fn settle_crops(crops: &PlateCrops, finals: &[(String, u64)], ack: &PlateSightingBatchAckPayload) {
     let rejected = ack.rejected.as_deref().unwrap_or_default();
     for (id, revision) in finals {
-        let stored = ack.stored.contains(id);
-        if ack.refused.is_some()
-            || rejected.iter().any(|r| r.sighting_id == *id)
-            || (stored && !takes_crops)
-        {
+        if ack.refused.is_some() || rejected.iter().any(|r| r.sighting_id == *id) {
             crops.discard(id, *revision);
-        } else if stored {
+        } else if ack.stored.contains(id) {
             crops.stored(id, *revision);
         }
     }
@@ -830,8 +820,6 @@ pub(crate) mod tests {
 
     // ── SPEC-254: what an ack does to a held plate crop ──
 
-    const CROP_TAG: &str = "alert_plate_sighting_id";
-
     fn refused() -> PlateSightingBatchAckPayload {
         PlateSightingBatchAckPayload {
             refused: Some("test_refusal".into()),
@@ -850,19 +838,15 @@ pub(crate) mod tests {
     }
 
     impl Rig {
-        /// Holds the crop of a final of `id`, connects to a cloud that also takes plate
-        /// crops when `takes_crops`, and answers the first batch with `ack`.
+        /// Holds the crop of a final of `id`, connects, and answers the first
+        /// batch with `ack`.
         async fn settle_with_a_crop(
             &self,
             (id, revision): (&str, u64),
-            takes_crops: bool,
             ack: PlateSightingBatchAckPayload,
         ) {
             self.crops.hold(id.into(), revision, Vec::new(), 0);
-            self.connect();
-            let tags = [TAG, CROP_TAG].map(String::from);
-            self.outbox
-                .update_caps(Some(&tags[..1 + usize::from(takes_crops)]));
+            self.go_online();
             let first = self.batch(1).await;
             assert_eq!(held(&self.crops), [(id.to_string(), false)]);
             assert!(self.uplink.ack(&first.id, ack));
@@ -875,16 +859,14 @@ pub(crate) mod tests {
         let all = || stored(vec!["s".into()]);
         let waits = Some(false);
         let uploads = Some(true);
-        for (name, is_final, takes_crops, ack, want) in [
-            ("stored", true, true, all(), uploads),
-            ("stored, no tag", true, false, all(), None),
-            ("rejected", true, true, rejected("s"), None),
-            ("refused", true, true, refused(), None),
-            ("not named", true, true, stored(Vec::new()), waits),
-            ("interim stored", false, true, all(), waits),
-            ("interim stored, no tag", false, false, all(), waits),
-            ("interim rejected", false, true, rejected("s"), waits),
-            ("interim refused", false, true, refused(), waits),
+        for (name, is_final, ack, want) in [
+            ("stored", true, all(), uploads),
+            ("rejected", true, rejected("s"), None),
+            ("refused", true, refused(), None),
+            ("not named", true, stored(Vec::new()), waits),
+            ("interim stored", false, all(), waits),
+            ("interim rejected", false, rejected("s"), waits),
+            ("interim refused", false, refused(), waits),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let rig = Rig::offline(dir.path(), 0).await;
@@ -893,7 +875,7 @@ pub(crate) mod tests {
                 ..item("s", 1)
             };
             rig.store.plate_spool_upsert(&row).await.unwrap();
-            rig.settle_with_a_crop(("s", 1), takes_crops, ack).await;
+            rig.settle_with_a_crop(("s", 1), ack).await;
             let want: Vec<_> = want.map(|up| ("s".to_string(), up)).into_iter().collect();
             assert_eq!(held(&rig.crops), want, "{name}");
         }
@@ -905,7 +887,7 @@ pub(crate) mod tests {
         for ack in [stored(vec!["s000".into()]), rejected("s000"), refused()] {
             let dir = tempfile::tempdir().unwrap();
             let rig = Rig::offline(dir.path(), 1).await;
-            rig.settle_with_a_crop(("s000", 3), true, ack).await;
+            rig.settle_with_a_crop(("s000", 3), ack).await;
             assert_eq!(held(&rig.crops), [("s000".to_string(), false)]);
         }
     }
@@ -915,7 +897,7 @@ pub(crate) mod tests {
         for ack in [stored(vec!["s032".into()]), rejected("s032"), refused()] {
             let dir = tempfile::tempdir().unwrap();
             let rig = Rig::offline(dir.path(), 33).await;
-            rig.settle_with_a_crop(("s032", 1), true, ack).await;
+            rig.settle_with_a_crop(("s032", 1), ack).await;
             assert_eq!(held(&rig.crops), [("s032".to_string(), false)]);
         }
     }
@@ -932,7 +914,7 @@ pub(crate) mod tests {
             let dir = tempfile::tempdir().unwrap();
             let rig = Rig::offline(dir.path(), 1).await;
             sql(&rig.store, BREAK_DELETES).await;
-            rig.settle_with_a_crop(("s000", 1), true, ack).await;
+            rig.settle_with_a_crop(("s000", 1), ack).await;
             assert_eq!(held(&rig.crops), want);
             assert_eq!(rig.left().await.len(), 1);
         }

@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use nexus_cloud_client::{cloud_capabilities, TunnelOutbox};
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 use tokio::time::Instant;
@@ -120,9 +121,9 @@ impl PlateCrops {
 
     /// Sends the crops of stored sightings, one at a time, and drops those held
     /// too long, for as long as the engine runs.
-    pub async fn run(self: Arc<Self>) {
+    pub async fn run(self: Arc<Self>, outbox: Arc<TunnelOutbox>) {
         // Side by side: an upload that hangs keeps no other crop in memory.
-        tokio::join!(self.expire(), self.send_stored());
+        tokio::join!(self.expire(), self.send_stored(&outbox));
     }
 
     async fn expire(&self) {
@@ -149,7 +150,7 @@ impl PlateCrops {
         oldest.unwrap_or(now) + HELD_FOR
     }
 
-    async fn send_stored(&self) {
+    async fn send_stored(&self, outbox: &TunnelOutbox) {
         let Ok(blobs) = blob_client() else {
             warn!("alpr: no HTTP client for plate crops; none are sent");
             return;
@@ -159,7 +160,7 @@ impl PlateCrops {
                 self.wake.notified().await;
                 continue;
             };
-            let sent = self.send(&blobs, &crop);
+            let sent = self.send(outbox, &blobs, &crop);
             if tokio::time::timeout_at(crop.since + HELD_FOR, sent).await != Ok(true) {
                 let total = self.count_dropped(1);
                 debug!(total, "alpr: a plate crop was not uploaded and is dropped");
@@ -175,11 +176,15 @@ impl PlateCrops {
     }
 
     /// One try. Its errors quote URLs and bodies, so they end here.
-    async fn send(&self, blobs: &reqwest::Client, crop: &Held) -> bool {
+    async fn send(&self, outbox: &TunnelOutbox, blobs: &reqwest::Client, crop: &Held) -> bool {
         let current = || self.field.enrolment() == Some(crop.enrolment);
         let Some(issuer) = self.field.issuer().filter(|_| current()) else {
             return false;
         };
+        // Asked here and not at the ack: the tunnel may have reconnected since.
+        if !outbox.supports(cloud_capabilities::ALERT_PLATE_SIGHTING_ID) {
+            return false;
+        }
         let Ok(sas) = issuer.issue_plate_put(&crop.id).await else {
             return false;
         };
@@ -217,9 +222,18 @@ pub(crate) mod tests {
         PlateCrops::new(FieldCrops::new(keys.clone()).0)
     }
 
+    /// The outbox of a tunnel whose cloud said that it takes plate crops.
+    pub(crate) fn takes_crops() -> Arc<TunnelOutbox> {
+        let outbox = Arc::new(TunnelOutbox::new());
+        outbox.update_caps(Some(&["alert_plate_sighting_id".to_string()]));
+        outbox
+    }
+
     /// The plate crops of an enrolled box.
     struct Rig {
         crops: Arc<PlateCrops>,
+        /// Of a cloud that takes plate crops, until a test says otherwise.
+        outbox: Arc<TunnelOutbox>,
         keys: Arc<PlateKeyStore>,
         _dir: tempfile::TempDir,
     }
@@ -233,6 +247,7 @@ pub(crate) mod tests {
             field.install(cloud.issuer());
             Self {
                 crops: PlateCrops::new(field),
+                outbox: takes_crops(),
                 keys,
                 _dir: dir,
             }
@@ -245,7 +260,7 @@ pub(crate) mod tests {
         }
 
         fn run(&self) {
-            tokio::spawn(self.crops.clone().run());
+            tokio::spawn(self.crops.clone().run(self.outbox.clone()));
         }
 
         /// Hands over the crop of `id` under the enrolment now.
@@ -315,6 +330,23 @@ pub(crate) mod tests {
         cloud.until_sent("PUT", 1).await;
         assert_eq!(ids(&cloud.sent("POST")), ["b"]);
         assert_eq!((held(&rig.crops), dropped(&rig.crops)), (vec![], 1));
+    }
+
+    /// The tunnel may have reconnected to another cloud since the ack, while
+    /// the crop waited behind another.
+    #[tokio::test]
+    async fn no_url_is_asked_for_while_the_cloud_does_not_say_it_takes_crops() {
+        let cloud = Cloud::start(grant).await;
+        let rig = Rig::new(&cloud);
+        rig.hold_stored("a");
+        rig.outbox.update_caps(None);
+        rig.run();
+        until("the first to be dropped", || dropped(&rig.crops) == 1).await;
+        let tags = ["alert_plate_sighting_id".to_string()];
+        rig.outbox.update_caps(Some(&tags));
+        rig.hold_stored("b");
+        cloud.until_sent("PUT", 1).await;
+        assert_eq!(ids(&cloud.sent("POST")), ["b"]);
     }
 
     #[tokio::test]
@@ -515,13 +547,13 @@ pub(crate) mod tests {
         });
         tokio::spawn(axum_server::from_tcp_rustls(listener, config).serve(app.into_make_service()));
         let blobs = format!("https://localhost:{port}");
-        let careless = reqwest::Client::builder()
-            .danger_accept_invalid_certs(true)
+        let trusting = reqwest::Client::builder()
+            .add_root_certificate(reqwest::Certificate::from_pem(cert.as_bytes()).unwrap())
             .build()
             .unwrap();
-        put_jpeg_to_sas(&careless, &format!("{blobs}/x.jpg"), b"x")
+        put_jpeg_to_sas(&trusting, &format!("{blobs}/x.jpg"), b"x")
             .await
-            .expect("the server takes an upload from a client that skips the check");
+            .expect("the server takes an upload from a client that trusts its certificate");
         let cloud = Cloud::start(move |base, before, req| {
             let base = if before == 0 && req.method == "POST" {
                 &blobs
