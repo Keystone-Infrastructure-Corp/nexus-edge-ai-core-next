@@ -8,7 +8,8 @@
 //! [`FieldCrops`] gets them bare, once per read track, while the cloud may take
 //! them. [`PlateCrops`] gets those of a live camera as a JPEG with the sighting
 //! id, at the sighting's final, and sends them only once the cloud stored that
-//! final (SPEC-254). For a live camera the worker also writes which sighting
+//! final (SPEC-254). The vehicle's pixels, in which the plate can be read, have
+//! the second way only. For a live camera the worker also writes which sighting
 //! each vehicle track belongs to into [`PlateLinks`], ids and times only, for
 //! the cloud alert sink. It holds no outbox, bus or tunnel, and logs counts and
 //! camera ids only.
@@ -27,7 +28,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::field_crops::{self, Crop, FieldCrops};
-use crate::plate_crops::PlateCrops;
+use crate::plate_crops::{Jpeg, PlateCrops};
 use crate::plate_key::PlateKeyStore;
 use crate::plate_links::PlateLinks;
 
@@ -37,6 +38,10 @@ pub type PlateModels = (Arc<dyn PlateLocaliser>, Arc<dyn PlateRecogniser>);
 /// Frames waiting for the worker. Each pins a supervisor frame, so the queue
 /// is short: a frame that finds it full is dropped.
 const QUEUE_FRAMES: usize = 4;
+/// The longest side of a vehicle image, in pixels.
+const MAX_VEHICLE_SIDE: u32 = 640;
+/// The largest JPEG of a vehicle image.
+const MAX_VEHICLE_BYTES: usize = 100_000;
 /// A camera that sends nothing for this long has its tracks ended.
 const TRACK_IDLE: Duration = Duration::from_secs(10);
 /// How far back a track's re-id entity row is looked for: the longest window
@@ -266,8 +271,15 @@ struct Camera {
     closed: HashSet<uuid::Uuid>,
     /// The re-id entity id a sighting used, kept for its later revisions.
     entities: HashMap<uuid::Uuid, String>,
-    /// The plate of each sighting without its final yet, as last reported.
-    crops: HashMap<uuid::Uuid, Crop>,
+    /// The images of each sighting without its final yet, as last reported.
+    crops: HashMap<uuid::Uuid, Images>,
+}
+
+/// What the camera saw at one read, both cut from the read's own frame.
+struct Images {
+    plate: Crop,
+    /// Cut for a live camera only; the plate goes on without it.
+    vehicle: Option<Crop>,
 }
 
 async fn run(
@@ -398,7 +410,8 @@ fn link_tracks(spool: &Spool, shared: &Mutex<Shared>, camera_id: CameraId, camer
 /// one at the sighting's final. A sighting that a tracker split reopened has
 /// none left, so it is offered once per tracked read. A camera that is off
 /// keeps and offers nothing. A live camera's also goes to the plate crops, as
-/// a JPEG, unless the worker closed the sighting itself.
+/// a JPEG and with one of its vehicle, unless the worker closed the sighting
+/// itself.
 fn crop_events(
     crops: &FieldCrops,
     spool: Option<&Spool>,
@@ -408,22 +421,43 @@ fn crop_events(
     events: &[SightingEvent],
     frame: Option<&Frame>,
 ) {
+    let generation = camera.generation;
+    let is_live = || lock(shared).is_live(camera_id, generation);
     for event in events {
         // A report before the final comes of a read on `frame` itself.
-        let cut = frame
-            .filter(|_| !event.is_final)
-            .and_then(|frame| cut_plate(frame, event.plate_box, crops.enrolment()?));
+        let seen = frame.filter(|_| !event.is_final).and_then(|frame| {
+            let enrolment = crops.enrolment()?;
+            Some(Images {
+                plate: cut(frame, event.plate_box, enrolment)?,
+                vehicle: spool
+                    .filter(|_| is_live())
+                    .and_then(|_| cut_vehicle(frame, event.vehicle_box, enrolment)),
+            })
+        });
         // Encoded before the lock, which the supervisors take per frame.
-        let plate = spool
+        let jpegs = spool
             .filter(|_| event.is_final && !camera.closed.contains(&event.sighting_id))
-            .filter(|_| lock(shared).is_live(camera_id, camera.generation))
+            .filter(|_| is_live())
             .and_then(|spool| {
-                let crop = camera.crops.get(&event.sighting_id)?;
-                let jpeg = field_crops::encode(crop);
-                if jpeg.is_none() {
-                    debug!("alpr: a plate crop that makes no small JPEG was dropped");
-                }
-                Some((&spool.crops, jpeg?, crop.enrolment))
+                let Images { plate, vehicle } = camera.crops.get(&event.sighting_id)?;
+                let encode = |crop, max_bytes| {
+                    let jpeg = field_crops::encode(crop, max_bytes);
+                    if jpeg.is_none() {
+                        debug!("alpr: a plate or vehicle that makes no small JPEG was dropped");
+                    }
+                    jpeg
+                };
+                let vehicle = vehicle.as_ref();
+                let jpegs: Vec<Jpeg> = [
+                    encode(plate, field_crops::MAX_JPEG_BYTES).map(Jpeg::Plate),
+                    vehicle
+                        .and_then(|vehicle| encode(vehicle, MAX_VEHICLE_BYTES))
+                        .map(Jpeg::Vehicle),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                (!jpegs.is_empty()).then_some((&spool.crops, jpegs, plate.enrolment))
             });
         // Held to the end, so that nothing is offered once `forget` returned.
         let shared = lock(shared);
@@ -432,14 +466,14 @@ fn crop_events(
         }
         let kept = camera.crops.remove(&event.sighting_id);
         if event.is_final {
-            let dropped = kept.and_then(|crop| crops.offer(crop));
-            let plates_dropped = plate
+            let dropped = kept.and_then(|images| crops.offer(images.plate));
+            let images_dropped = jpegs
                 .filter(|_| shared.is_live(camera_id, camera.generation))
-                .and_then(|(plates, jpeg, enrolment)| {
+                .and_then(|(plates, jpegs, enrolment)| {
                     plates.hold(
                         event.sighting_id.to_string(),
                         event.revision,
-                        jpeg,
+                        jpegs,
                         enrolment,
                     )
                 });
@@ -448,17 +482,20 @@ fn crop_events(
             if let Some(total) = dropped {
                 warn!(total, "alpr: field crops dropped, the queue is full");
             }
-            if let Some(total) = plates_dropped {
-                warn!(total, "alpr: plate crops dropped, too many are held");
+            if let Some(total) = images_dropped {
+                warn!(
+                    total,
+                    "alpr: plate and vehicle images dropped, too many are held"
+                );
             }
-        } else if let Some(crop) = cut {
-            camera.crops.insert(event.sighting_id, crop);
+        } else if let Some(images) = seen {
+            camera.crops.insert(event.sighting_id, images);
         }
     }
 }
 
-/// The pixels of `frame` under `plate_box` (x, y, w, h), at their own size.
-fn cut_plate(frame: &Frame, [x, y, w, h]: [u32; 4], enrolment: u64) -> Option<Crop> {
+/// The pixels of `frame` under a box (x, y, w, h), at their own size.
+fn cut(frame: &Frame, [x, y, w, h]: [u32; 4], enrolment: u64) -> Option<Crop> {
     let (x2, y2) = (
         x.saturating_add(w).min(frame.width),
         y.saturating_add(h).min(frame.height),
@@ -482,6 +519,26 @@ fn cut_plate(frame: &Frame, [x, y, w, h]: [u32; 4], enrolment: u64) -> Option<Cr
     .ok()?;
     Some(Crop {
         rgb,
+        width,
+        height,
+        enrolment,
+    })
+}
+
+/// The vehicle's pixels, scaled down to [`MAX_VEHICLE_SIDE`] where they are
+/// larger, so that an open sighting holds no full-size frame.
+fn cut_vehicle(frame: &Frame, vehicle_box: [u32; 4], enrolment: u64) -> Option<Crop> {
+    let own = cut(frame, vehicle_box, enrolment)?;
+    let longest = own.width.max(own.height);
+    if longest <= MAX_VEHICLE_SIDE {
+        return Some(own);
+    }
+    let scaled = |side: u32| (side * MAX_VEHICLE_SIDE / longest).max(1);
+    let (width, height) = (scaled(own.width), scaled(own.height));
+    let own = image::RgbImage::from_raw(own.width, own.height, own.rgb)?;
+    let triangle = image::imageops::FilterType::Triangle;
+    Some(Crop {
+        rgb: image::imageops::resize(&own, width, height, triangle).into_raw(),
         width,
         height,
         enrolment,
@@ -651,7 +708,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::cloud_alert_sink::tests::{plate_sighting_id, vehicle_event, Delivery};
     use crate::field_crops::tests::{crop_id, grant, size, Cloud, SIGNATURE};
-    use crate::plate_crops::tests::{dropped, held, unused};
+    use crate::plate_crops::tests::{dropped, held, images, unused};
     use crate::plate_uplink::tests::{stored, Batch, FakeCloud};
     use crate::plate_uplink::PlateUplink;
     use nexus_cloud_client::outbox::caps;
@@ -1781,39 +1838,55 @@ pub(crate) mod tests {
         }
     }
 
-    /// The last report before the final is the one whose plate is sent.
-    #[test]
-    fn a_later_report_replaces_the_kept_crop() {
-        let dir = tempfile::tempdir().unwrap();
-        let (crops, mut queue) = field_crops(dir.path());
-        let shared = Mutex::default();
-        let mut camera = Camera {
+    /// A camera no frame was worked on.
+    fn a_camera(generation: u64) -> Camera {
+        Camera {
             alpr: AlprCamera::new(
                 Arc::new(ParkOnDemand::default()),
                 Arc::new(Recogniser::default()),
             ),
-            generation: 0,
+            generation,
             last_frame: tokio::time::Instant::now(),
             last_mono: Instant::now(),
             open: HashMap::new(),
             closed: HashSet::new(),
             entities: HashMap::new(),
             crops: HashMap::new(),
-        };
-        let report = |plate_box, is_final| SightingEvent {
-            sighting_id: uuid::Uuid::nil(),
+        }
+    }
+
+    /// One report of the sighting `id`.
+    fn report(
+        id: u128,
+        plate_box: [u32; 4],
+        vehicle_box: [u32; 4],
+        is_final: bool,
+    ) -> SightingEvent {
+        SightingEvent {
+            sighting_id: uuid::Uuid::from_u128(id),
             track_id: 1,
             text: nexus_alpr::PlateText::new(MARKER.into()),
             confidence: 1.0,
             plate_px: 0,
             plate_box,
+            vehicle_box,
             frame_w: 1536,
             frame_h: 240,
             started_at: Utc::now(),
             at: Utc::now(),
-            revision: 1,
+            revision: if is_final { 2 } else { 1 },
             is_final,
-        };
+        }
+    }
+
+    /// The last report before the final is the one whose plate is sent.
+    #[test]
+    fn a_later_report_replaces_the_kept_crop() {
+        let dir = tempfile::tempdir().unwrap();
+        let (crops, mut queue) = field_crops(dir.path());
+        let shared = Mutex::default();
+        let mut camera = a_camera(0);
+        let report = |plate_box, is_final| report(0, plate_box, [0; 4], is_final);
         // The second reaches over the frame's corner by 6 and 10.
         let events = [
             report([10, 10, 40, 20], false),
@@ -2170,23 +2243,27 @@ pub(crate) mod tests {
         assert_eq!(held(&live.plates), [(id.clone(), false)]);
         assert_eq!(live.cloud.sent("POST").len(), 0, "before the final's ack");
         assert_eq!(live.ack_next().await.rows, [(id.clone(), 2)]);
-        live.cloud.until_sent("PUT", 1).await;
+        live.cloud.until_sent("PUT", 2).await;
 
-        let (posts, puts) = (live.cloud.sent("POST"), live.cloud.sent("PUT"));
-        assert_eq!((posts.len(), puts.len()), (1, 1));
+        let (posts, mut puts) = (live.cloud.sent("POST"), live.cloud.sent("PUT"));
+        assert_eq!((posts.len(), puts.len()), (2, 2));
         assert_eq!(interim.rows, [(id.clone(), 1)]);
-        assert_eq!(&crop_id(&posts[0]), id);
+        assert_eq!([&crop_id(&posts[0]), &crop_id(&posts[1])], [id, id]);
+        // The plate's first, whichever came first.
+        puts.sort_by_key(|put| put.url.path().ends_with("-vehicle.jpg"));
         assert_eq!(&uuid::Uuid::parse_str(id).unwrap().to_string(), id);
         let alert = Delivery::new(live.links.clone(), &[caps::ALERT_PLATE_SIGHTING_ID])
             .send(&vehicle_event(1, 1, captured_at))
             .await;
         assert_eq!(plate_sighting_id(&alert).as_ref(), Some(id));
-        // The field crops get the same plate, as they do without this.
+        // The field crops get the same plate, as they do without this, and
+        // never the vehicle.
         let crop = offered(&mut live.field);
         assert_plate(&crop);
+        assert!(live.field.try_recv().is_err(), "a second image was offered");
         let want = nexus_pipeline::jpeg::encode_rgb24(&crop.rgb, 300, 60, 90).unwrap();
         assert!(puts[0].body == want && want.len() <= 30_000);
-        assert_eq!(size(&puts[0]), (300, 60));
+        assert_eq!([size(&puts[0]), size(&puts[1])], [(300, 60), (600, 200)]);
         assert_eq!((held(&live.plates), dropped(&live.plates)), (vec![], 0));
     }
 
@@ -2210,7 +2287,8 @@ pub(crate) mod tests {
             let second = live.store_final().await;
             let waiting = [(second.sighting_id, true)];
             until("the ack to be settled", || held(&live.plates) == waiting).await;
-            assert_eq!(live.cloud.sent("POST").len(), 1, "{hanging}");
+            // Those of the first sighting's two images.
+            assert_eq!(live.cloud.sent("POST").len(), 2, "{hanging}");
         }
     }
 
@@ -2241,7 +2319,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn only_a_live_cameras_plate_is_held() {
+    async fn only_a_live_cameras_images_are_held() {
         // As in `only_a_live_camera_writes_links`, and what the field crops
         // are offered.
         for (name, modes, forgotten, want, offers) in [
@@ -2261,8 +2339,15 @@ pub(crate) mod tests {
             }
             pass(&*feed, true);
             all_worked(&*feed, &handle, 91).await;
-            assert_eq!(held(&plates).len(), want, "{name}");
+            let held = held(&plates);
+            assert_eq!(held.len(), want, "{name}");
+            if let [(id, _)] = &held[..] {
+                let classes: Vec<_> = images(&plates, id).into_iter().map(|i| i.0).collect();
+                assert_eq!(classes, ["plate", "vehicle"]);
+            }
+            // The plate alone, of the one track.
             assert_eq!(field.try_recv().is_ok(), offers, "{name}");
+            assert!(field.try_recv().is_err(), "{name}");
         }
     }
 
@@ -2321,11 +2406,12 @@ pub(crate) mod tests {
         }
     }
 
-    /// The largest plate a small JPEG can hold takes the longest to encode:
-    /// meanwhile a supervisor gets the lock it takes per frame, and nothing is
-    /// handed over once the camera was forgotten or left live.
+    /// Images larger than any the pipeline gives take the longest to cut, to
+    /// scale and to encode: meanwhile a supervisor gets the lock it takes per
+    /// frame, and nothing is handed over once the camera was forgotten or left
+    /// live.
     #[test]
-    fn a_plate_is_encoded_without_the_lock_and_held_under_it() {
+    fn images_are_cut_and_encoded_without_the_lock_and_held_under_it() {
         let dir = tempfile::tempdir().unwrap();
         let runtime = child_runtime();
         let store = runtime.block_on(test_store(dir.path()));
@@ -2342,45 +2428,16 @@ pub(crate) mod tests {
             unavailable: None,
             shared: shared.clone(),
         };
-        // The longest wait for the lock as a share of the encode, in the
+        let frame = flat_frame(1000, 1000, [120; 3]);
+        // The longest wait for the lock as a share of the work, in the
         // attempt the rest of this machine disturbed least.
         let mut waited = f64::INFINITY;
         for n in 0..40u32 {
             handle.set_live(1, true);
             let id = uuid::Uuid::from_u128(n.into());
-            let event = SightingEvent {
-                sighting_id: id,
-                track_id: 1,
-                text: nexus_alpr::PlateText::new(MARKER.into()),
-                confidence: 1.0,
-                plate_px: 0,
-                plate_box: [0; 4],
-                frame_w: 1536,
-                frame_h: 240,
-                started_at: Utc::now(),
-                at: Utc::now(),
-                revision: 2,
-                is_final: true,
-            };
-            let plate = Crop {
-                rgb: vec![120; 1000 * 1000 * 3],
-                width: 1000,
-                height: 1000,
-                enrolment: 0,
-            };
-            let mut camera = Camera {
-                alpr: AlprCamera::new(
-                    Arc::new(ParkOnDemand::default()),
-                    Arc::new(Recogniser::default()),
-                ),
-                generation: lock(&shared).generation(1),
-                last_frame: tokio::time::Instant::now(),
-                last_mono: Instant::now(),
-                open: HashMap::new(),
-                closed: HashSet::new(),
-                entities: HashMap::new(),
-                crops: HashMap::from([(id, plate)]),
-            };
+            let whole = [0, 0, 1000, 1000];
+            let events = [false, true].map(|is_final| report(n.into(), whole, whole, is_final));
+            let mut camera = a_camera(lock(&shared).generation(1));
             let start = std::sync::Barrier::new(2);
             std::thread::scope(|threads| {
                 let work = threads.spawn(|| {
@@ -2392,8 +2449,8 @@ pub(crate) mod tests {
                         &shared,
                         1,
                         &mut camera,
-                        &[event],
-                        None,
+                        &events,
+                        Some(&frame),
                     );
                     from.elapsed()
                 });
@@ -2407,9 +2464,9 @@ pub(crate) mod tests {
                     }
                     let took = work.join().unwrap();
                     waited = waited.min(longest.as_secs_f64() / took.as_secs_f64());
-                    assert_eq!(held(&spool.crops).last(), Some(&(id.to_string(), false)));
+                    assert_eq!(images(&spool.crops, &id.to_string()).len(), 2);
                 } else {
-                    // At another point of the encode each time.
+                    // At another point of the work each time.
                     std::thread::sleep(Duration::from_micros(250 * u64::from(n)));
                     if n % 4 == 1 {
                         handle.forget(1);
@@ -2422,7 +2479,179 @@ pub(crate) mod tests {
                 }
             });
         }
-        assert!(waited < 0.25, "the lock was held for {waited} of an encode");
+        assert!(waited < 0.15, "the lock was held for {waited} of the work");
+    }
+
+    fn flat_frame(width: u32, height: u32, colour: [u8; 3]) -> Frame {
+        Frame {
+            width,
+            height,
+            data: Arc::new(colour.repeat((width * height) as usize)),
+            ..(*frame()).clone()
+        }
+    }
+
+    /// Hands the reports of one sighting of a live (or else a shadow) camera
+    /// to the worker, each with its own frame, then the final. What is then
+    /// held, and what the field crops were offered.
+    fn images_of(
+        reports: &[(Frame, [u32; 4], [u32; 4])],
+        live: bool,
+    ) -> (Vec<(&'static str, Vec<u8>)>, Vec<Crop>) {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = child_runtime();
+        let (crops, mut field) = field_crops(dir.path());
+        let spool = Spool {
+            store: runtime.block_on(test_store(dir.path())),
+            keys: keys(dir.path(), true),
+            recogniser_model: "rec-test".into(),
+            links: Arc::default(),
+            crops: PlateCrops::new(crops.clone()),
+        };
+        let shared = Mutex::default();
+        if live {
+            lock(&shared).live.insert(1);
+        }
+        let mut camera = a_camera(0);
+        let mut hand = |event, frame| {
+            crop_events(
+                &crops,
+                Some(&spool),
+                &shared,
+                1,
+                &mut camera,
+                &[event],
+                frame,
+            );
+        };
+        for (frame, plate, vehicle) in reports {
+            hand(report(1, *plate, *vehicle, false), Some(frame));
+        }
+        hand(report(1, [0; 4], [0; 4], true), None);
+        let id = uuid::Uuid::from_u128(1).to_string();
+        let offered = std::iter::from_fn(|| field.try_recv().ok()).collect();
+        (images(&spool.crops, &id), offered)
+    }
+
+    /// The size and the colour in the middle of a JPEG.
+    fn look(jpeg: &[u8]) -> (u32, u32, [u8; 3]) {
+        let image = image::load_from_memory(jpeg).unwrap().into_rgb8();
+        let (w, h) = image.dimensions();
+        (w, h, image.get_pixel(w / 2, h / 2).0)
+    }
+
+    const PLATE_AT: [u32; 4] = [200, 70, 300, 60];
+    const VEHICLE_AT: [u32; 4] = [100, 20, 600, 200];
+
+    #[test]
+    fn both_images_come_from_the_frame_of_the_last_reported_read() {
+        let dark = || flat_frame(1536, 240, [40; 3]);
+        let light = || flat_frame(1536, 240, [200; 3]);
+        let first = (dark(), PLATE_AT, VEHICLE_AT);
+        let (held, offered) = images_of(
+            &[
+                (dark(), PLATE_AT, VEHICLE_AT),
+                (light(), PLATE_AT, VEHICLE_AT),
+            ],
+            true,
+        );
+        let seen: Vec<_> = held.iter().map(|(class, j)| (*class, look(j))).collect();
+        assert_eq!(
+            seen,
+            [
+                ("plate", (300, 60, [200; 3])),
+                ("vehicle", (600, 200, [200; 3]))
+            ]
+        );
+        assert_eq!(offered.len(), 1);
+        // A later read whose vehicle has no pixels: the first read's vehicle
+        // does not stay beside its plate.
+        for nowhere in [[1536, 0, 10, 10], [100, 20, 0, 200]] {
+            let (held, _) = images_of(&[first.clone(), (light(), PLATE_AT, nowhere)], true);
+            let seen: Vec<_> = held.iter().map(|(class, j)| (*class, look(j))).collect();
+            assert_eq!(seen, [("plate", (300, 60, [200; 3]))]);
+        }
+    }
+
+    #[test]
+    fn a_vehicle_image_is_scaled_to_640_px_and_never_enlarged() {
+        for (size, vehicle, want) in [
+            ((1536, 864), [0, 0, 1536, 864], (640, 360)),
+            ((1536, 864), [100, 0, 300, 864], (222, 640)),
+            ((1536, 864), [0, 0, 641, 200], (640, 199)),
+            ((1536, 864), [0, 0, 640, 640], (640, 640)),
+            ((1536, 864), [0, 0, 90, 30], (90, 30)),
+            // Past the frame's corner; far too narrow for its height.
+            ((1536, 864), [1400, 800, 300, 300], (136, 64)),
+            ((1536, 864), [0, 0, 1, 864], (1, 640)),
+        ] {
+            let frame = flat_frame(size.0, size.1, [90; 3]);
+            let (held, _) = images_of(&[(frame, PLATE_AT, vehicle)], true);
+            let (class, jpeg) = held.last().unwrap();
+            let (w, h, _) = look(jpeg);
+            assert_eq!((*class, (w, h)), ("vehicle", want));
+            assert!(jpeg.len() <= 100_000);
+        }
+    }
+
+    /// The pixels a JPEG holds worst.
+    fn noise_frame(width: u32, height: u32) -> Frame {
+        let mut x = 1u32;
+        let mut frame = flat_frame(width, height, [0; 3]);
+        for value in Arc::make_mut(&mut frame.data) {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *value = x as u8;
+        }
+        frame
+    }
+
+    #[test]
+    fn a_vehicle_image_over_100_000_bytes_is_dropped_and_its_plate_kept() {
+        let plate = [0, 0, 60, 30];
+        for (vehicle, want) in [
+            // Over the limit at the better quality alone, then at both.
+            ([0, 0, 300, 200], vec!["plate", "vehicle"]),
+            ([0, 0, 640, 400], vec!["plate"]),
+        ] {
+            let frame = noise_frame(640, 400);
+            let crop = cut(&frame, vehicle, 0).unwrap();
+            let at = |quality| {
+                nexus_pipeline::jpeg::encode_rgb24(&crop.rgb, crop.width, crop.height, quality)
+                    .unwrap()
+                    .len()
+            };
+            assert!(at(90) > 100_000);
+            assert_eq!(at(60) <= 100_000, want.len() == 2);
+            let (held, offered) = images_of(&[(frame, plate, vehicle)], true);
+            let classes: Vec<_> = held.iter().map(|(class, _)| *class).collect();
+            assert_eq!(classes, want);
+            assert!(held.iter().all(|(_, jpeg)| jpeg.len() <= 100_000));
+            assert_eq!(offered.len(), 1);
+        }
+    }
+
+    /// The plate has its own, smaller limit, and the vehicle goes without it.
+    #[test]
+    fn a_plate_too_large_to_send_does_not_cost_the_vehicle_image() {
+        let frame = noise_frame(640, 400);
+        let (held, _) = images_of(&[(frame, [0, 0, 640, 400], [0, 0, 200, 100])], true);
+        let classes: Vec<_> = held.iter().map(|(class, _)| *class).collect();
+        assert_eq!(classes, ["vehicle"]);
+    }
+
+    /// A shadow camera's vehicle goes nowhere, and the field crops get the
+    /// plate and nothing else from either mode.
+    #[test]
+    fn the_field_crops_are_offered_the_plate_and_never_the_vehicle() {
+        for live in [true, false] {
+            let report = ((*frame()).clone(), PLATE_AT, VEHICLE_AT);
+            let (held, offered) = images_of(&[report.clone(), report], live);
+            assert_eq!(held.len(), if live { 2 } else { 0 });
+            assert_eq!(offered.len(), 1);
+            assert_plate(&offered[0]);
+        }
     }
 
     /// The same as [`a_field_crop_leaves_with_nothing_that_names_it`] for the
@@ -2444,7 +2673,8 @@ pub(crate) mod tests {
         let dir = std::env::current_dir().unwrap();
         let (rows, posts, puts) = runtime.block_on(async {
             let cloud = Cloud::start(|base, before, req| {
-                if req.method == "POST" && before == 1 {
+                // Both images of the second sighting.
+                if req.method == "POST" && before >= 2 {
                     let id = crop_id(req);
                     return wiremock::ResponseTemplate::new(403)
                         .set_body_string(format!("{id} sig={SIGNATURE}"));
@@ -2455,24 +2685,28 @@ pub(crate) mod tests {
             let live = Live::start(&dir, cloud).await;
             live.next_vehicle(CAMERA);
             let granted = live.store_final().await;
-            live.cloud.until_sent("PUT", 1).await;
+            live.cloud.until_sent("PUT", 2).await;
             live.next_vehicle(CAMERA);
             let refused = live.store_final().await;
-            until("the refused crop's log line", || {
-                String::from_utf8_lossy(&logs.0.lock().unwrap()).contains("was not uploaded")
+            until("the refused images' log lines", || {
+                let logs = logs.0.lock().unwrap();
+                String::from_utf8_lossy(&logs)
+                    .matches("was not uploaded")
+                    .count()
+                    == 2
             })
             .await;
             let sent = (live.cloud.sent("POST"), live.cloud.sent("PUT"));
             ([granted, refused], sent.0, sent.1)
         });
-        assert_eq!((posts.len(), puts.len()), (2, 1));
+        assert_eq!((posts.len(), puts.len()), (4, 2));
         let holds =
             |bytes: &[u8], name: &str| String::from_utf8_lossy(bytes).to_lowercase().contains(name);
 
         let mut secrets = vec![MARKER.to_lowercase()];
         let mut ids = Vec::new();
-        for (row, post) in rows.iter().zip(&posts) {
-            assert_eq!(crop_id(post), row.sighting_id);
+        for (row, posts) in rows.iter().zip(posts.chunks(2)) {
+            assert!(posts.iter().all(|post| crop_id(post) == row.sighting_id));
             ids.extend([row.sighting_id.clone(), row.sighting_id.replace('-', "")]);
             secrets.extend([
                 row.item.plate_token.to_lowercase(),
@@ -2488,8 +2722,10 @@ pub(crate) mod tests {
         }
 
         let signature = SIGNATURE.to_lowercase();
-        let jpeg = &puts[0].body;
-        let has_jpeg = |bytes: &[u8]| bytes.windows(jpeg.len()).any(|w| w == jpeg);
+        let has_jpeg = |bytes: &[u8]| {
+            puts.iter()
+                .any(|put| bytes.windows(put.body.len()).any(|w| w == put.body))
+        };
         let logs = logs.0.lock().unwrap().clone();
         assert!(!has_jpeg(&logs));
         let logs = String::from_utf8(logs).unwrap();

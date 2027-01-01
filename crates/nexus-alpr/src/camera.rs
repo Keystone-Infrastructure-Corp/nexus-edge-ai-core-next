@@ -55,6 +55,8 @@ pub struct SightingEvent {
     pub plate_px: u32,
     /// x, y, w, h in the analysis frame.
     pub plate_box: [u32; 4],
+    /// The vehicle the plate was found in, on that same frame; also x, y, w, h.
+    pub vehicle_box: [u32; 4],
     pub frame_w: u32,
     pub frame_h: u32,
     /// The wall time of the sighting's first report.
@@ -128,6 +130,7 @@ struct TrackState {
 struct PlateSeen {
     px: u32,
     bbox: [u32; 4],
+    vehicle: [u32; 4],
     frame_w: u32,
     frame_h: u32,
 }
@@ -164,6 +167,7 @@ impl Report {
             confidence: self.confidence,
             plate_px: plate.px,
             plate_box: plate.bbox,
+            vehicle_box: plate.vehicle,
             frame_w: plate.frame_w,
             frame_h: plate.frame_h,
             started_at: self.started_at,
@@ -565,9 +569,16 @@ impl Job<'_> {
         let (ox, oy) = (self.bbox.x1.max(0.0), self.bbox.y1.max(0.0));
         let b = &best.bbox;
         let px = |v: f32| v.round().max(0.0) as u32;
+        let (vx, vy) = (px(ox), px(oy));
         let plate_seen = PlateSeen {
             px: px(b.width()),
             bbox: [px(ox + b.x1), px(oy + b.y1), px(b.width()), px(b.y2 - b.y1)],
+            vehicle: [
+                vx,
+                vy,
+                px(self.bbox.x2).saturating_sub(vx),
+                px(self.bbox.y2).saturating_sub(vy),
+            ],
             frame_w: fw,
             frame_h: fh,
         };
@@ -1303,6 +1314,7 @@ mod tests {
         assert!((e.confidence - 0.99).abs() < 1e-5);
         // The plate at x 100..400, y 50..110 of the crop at (100, 20).
         assert_eq!(e.plate_box, [200, 70, 300, 60]);
+        assert_eq!(e.vehicle_box, [100, 20, 600, 200]);
         assert_eq!((e.plate_px, e.frame_w, e.frame_h), (300, 1536, 240));
         assert_eq!(e.started_at, sim.frame.captured_at);
         let shown = format!("{e:?}");
@@ -1327,6 +1339,30 @@ mod tests {
             one_sighting(&events),
             [(1, false, A), (2, false, B), (3, true, B)]
         );
+    }
+
+    /// The vehicle came closer between the two reads, past the frame's corner.
+    #[test]
+    fn a_report_has_the_vehicles_box_on_the_frame_of_its_own_read() {
+        let mut sim = Sim::new(1536, true, 300.0, vec![read(A, 0.95), read(B, 0.99)]);
+        let closer = BBox {
+            x1: -30.4,
+            y1: -10.0,
+            x2: 800.6,
+            y2: 230.0,
+        };
+        sim.step(&[vehicle(1, 5, VEHICLE)]);
+        assert_eq!(sim.calls(), 1);
+        for age in 6..20 {
+            sim.step(&[vehicle(1, age, closer)]);
+        }
+        let boxes: Vec<_> = sim
+            .cam
+            .take_events()
+            .iter()
+            .map(|e| e.vehicle_box)
+            .collect();
+        assert_eq!(boxes, [[100, 20, 600, 200], [0, 0, 801, 230]]);
     }
 
     #[test]

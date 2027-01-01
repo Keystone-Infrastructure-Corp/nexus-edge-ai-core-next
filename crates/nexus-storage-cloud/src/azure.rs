@@ -203,7 +203,7 @@ impl GatewaySasIssuer {
     /// The gateway refused or could not be asked, or its URL names another
     /// blob.
     pub async fn issue_crop_put(&self, crop_id: &str) -> Result<IssuedSas, BackendError> {
-        self.request_jpeg_put(crop_id, "crop").await
+        self.request_jpeg_put(crop_id, "crop", "").await
     }
 
     /// SPEC-254 — issue a **write** SAS for the plate crop of one sighting, a
@@ -214,14 +214,31 @@ impl GatewaySasIssuer {
     ///
     /// As [`Self::issue_crop_put`].
     pub async fn issue_plate_put(&self, sighting_id: &str) -> Result<IssuedSas, BackendError> {
-        self.request_jpeg_put(sighting_id, "plate").await
+        self.request_jpeg_put(sighting_id, "plate", "").await
     }
 
-    /// A write SAS of the class `blob`, refused unless it names `{id}.jpg`.
-    async fn request_jpeg_put(&self, id: &str, blob: &str) -> Result<IssuedSas, BackendError> {
+    /// SPEC-254 — issue a **write** SAS for the vehicle image that goes with
+    /// the plate crop of `sighting_id`, a blob of its own beside it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::issue_crop_put`].
+    pub async fn issue_vehicle_put(&self, sighting_id: &str) -> Result<IssuedSas, BackendError> {
+        self.request_jpeg_put(sighting_id, "vehicle", "-vehicle")
+            .await
+    }
+
+    /// A write SAS of the class `blob`, refused unless it names
+    /// `{id}{suffix}.jpg`.
+    async fn request_jpeg_put(
+        &self,
+        id: &str,
+        blob: &str,
+        suffix: &str,
+    ) -> Result<IssuedSas, BackendError> {
         let sas = self.request_blob(id, "put", Some(blob)).await?;
         // A very old gateway ignores the blob class and issues a clip URL.
-        let name = format!("/{id}.jpg");
+        let name = format!("/{id}{suffix}.jpg");
         if !reqwest::Url::parse(&sas.url).is_ok_and(|u| u.path().ends_with(&name)) {
             return Err(BackendError::Other(
                 "upload SAS does not name the blob asked for".into(),
@@ -1593,6 +1610,37 @@ mod tests {
                     .expect_err("another blob's URL is refused");
                 let text = format!("{err} {err:?}");
                 assert!(matches!(err, BackendError::Other(_)), "{text}");
+                for part in ["example.test", "crop-1", "sig="] {
+                    assert!(!text.contains(part), "URL in the error: {text}");
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn the_gateway_issues_a_vehicle_sas_in_the_vehicle_class() {
+            let (_mock, issuer) = crop_gateway("vehicle", "plates/crop-1-vehicle.jpg").await;
+            let sas = issuer.issue_vehicle_put("crop-1").await.expect("issue ok");
+            assert_eq!(
+                sas.url,
+                "https://example.test/plates/crop-1-vehicle.jpg?sig=SUPERSECRETSIGNATURE"
+            );
+        }
+
+        /// The same check as the field crop's; the plate crop of the same
+        /// sighting must not be written over either.
+        #[tokio::test]
+        async fn a_write_url_that_is_not_the_vehicles_blob_is_refused() {
+            for blob in ["clips/crop-1.mp4", "plates/crop-1.jpg"] {
+                let (_mock, issuer) = crop_gateway("vehicle", blob).await;
+                let err = issuer
+                    .issue_vehicle_put("crop-1")
+                    .await
+                    .expect_err("another blob's URL is refused");
+                let text = format!("{err} {err:?}");
+                assert!(
+                    matches!(&err, BackendError::Other(e) if e.contains("does not name")),
+                    "{text}"
+                );
                 for part in ["example.test", "crop-1", "sig="] {
                     assert!(!text.contains(part), "URL in the error: {text}");
                 }
