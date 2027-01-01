@@ -450,6 +450,11 @@ pub async fn run_storage_safety(
                 continue;
             }
         };
+        if controller.level() == WatermarkLevel::Ok {
+            // A new low-disk episode scans before it touches unique footage.
+            rr_cursor.orphan_scan_after = None;
+            rr_cursor.scan_ended_tick = false;
+        }
         let trans = controller.observe(free_pct);
         debug!(free_pct, level = ?controller.level(), ?trans, "watermark tick");
 
@@ -542,9 +547,6 @@ pub async fn run_storage_safety(
                     }
                 }
             }
-        } else {
-            // The next low-disk episode scans before it touches unique footage.
-            rr_cursor.scan_ended_tick = false;
         }
     }
 }
@@ -2422,14 +2424,14 @@ mod tests {
         assert!(files.iter().all(|f| f.exists()), "the purge leaves files");
     }
 
-    /// Leaves an aged stray file whenever it reports a low disk.
-    struct StrayProbe(MockProbe, PathBuf);
+    /// Leaves an aged stray file whenever it reports the given free space.
+    struct StrayProbe(MockProbe, PathBuf, f32);
 
     #[async_trait]
     impl FreeSpaceProbe for StrayProbe {
         async fn free_pct(&self) -> Result<f32, ProbeError> {
             let pct = self.0.free_pct().await?;
-            if pct < 15.0 {
+            if pct == self.2 {
                 std::fs::write(&self.1, b"x").unwrap();
                 age_snapshot(&self.1);
             }
@@ -2457,6 +2459,7 @@ mod tests {
             Arc::new(StrayProbe(
                 MockProbe::new(vec![10.0, 80.0, 10.0, 80.0]),
                 stray.clone(),
+                10.0,
             )),
             Arc::new(StubClipRecorder::new(store.clone(), clips_dir.clone())),
             store.clone(),
@@ -2476,6 +2479,46 @@ mod tests {
         assert_eq!(
             clips, 3,
             "unique footage was destroyed after the scan had freed the disk"
+        );
+    }
+
+    /// An empty scan's wait must not carry into the next low-disk episode, even
+    /// when the disk recovers in the middle of a reclaim batch.
+    #[tokio::test]
+    async fn a_new_low_disk_episode_scans_despite_a_recent_empty_scan() {
+        let (store, _dir, clips_dir) = build_store_with_mixed_clips(2, 0, 12).await;
+        let cfg = StorageSafetyConfig {
+            clips_dir: clips_dir.clone(),
+            snapshots_dir: None,
+            low_watermark_pct: 15,
+            panic_watermark_pct: 5,
+            sample_interval: Duration::from_millis(20),
+        };
+        // The second reading is the re-probe after RECLAIM_REPROBE_EVERY evictions.
+        let run = run_storage_safety(
+            cfg,
+            Arc::new(StrayProbe(
+                MockProbe::new(vec![10.0, 80.0, 10.0, 80.0]),
+                clips_dir.join("2/stray.mp4"),
+                80.0,
+            )),
+            Arc::new(StubClipRecorder::new(store.clone(), clips_dir.clone())),
+            store.clone(),
+            Arc::new(BroadcastBus::new(64)),
+            WatermarkSignal::new(),
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(1), run).await;
+        let clips: i64 = store
+            .per_camera_clip_stats()
+            .await
+            .unwrap()
+            .iter()
+            .map(|s| s.clip_count)
+            .sum();
+        assert_eq!(
+            clips,
+            12 - RECLAIM_REPROBE_EVERY as i64,
+            "the second episode evicted unique footage before scanning"
         );
     }
 
