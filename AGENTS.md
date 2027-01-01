@@ -77,8 +77,8 @@ is not in the standard sibling layout.
    for this rule and may be stored with `entity_local_id` in the plate spool. A plate
    token may also be stored in the plate list file and in `plate_suppressions`; neither is
    ever part of the diagnostics bundle, and a token is never written to `events`, a
-   tracked object's attributes or the bus. Plate text itself is never written to disk, a
-   log or the diagnostics bundle.
+   tracked object's attributes, the bus or a log. Plate text itself is never written to
+   disk, a log or the diagnostics bundle.
 8. **One `nexus-engine` process; privileged work is sudoers-gated (R8).** The engine runs
    as the unprivileged `nexus` user under `nexus-engine.service`: no Docker, no sidecar
    updater, no shared socket. OTA privileged work goes only through the root-owned
