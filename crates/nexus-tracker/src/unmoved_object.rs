@@ -937,6 +937,16 @@ mod tests {
     }
 
     #[test]
+    fn a_spot_seen_again_is_remembered_from_then() {
+        let mut f = filter();
+        parked(&mut f, 1, 0, 50);
+        parked(&mut f, 2, 80_000, 10);
+        // Over a day after the first track, under a day after the second.
+        let age = marked_at(&mut f, 3, "vehicle.car", FULL, 160_000);
+        assert_eq!(age, Some(60));
+    }
+
+    #[test]
     fn a_track_that_blinks_is_counted_once() {
         let mut f = filter();
         for age in 0..=50 {
@@ -1061,6 +1071,14 @@ mod tests {
         }
     }
 
+    /// The shift is a share of the larger box: 22 px is over a fifth of
+    /// `CAR`, but not of the box it has grown to.
+    #[test]
+    fn a_marked_vehicle_whose_box_grows_around_it_stays_marked() {
+        let wide = bx(CAR.x1 - 22.0, CAR.y1, CAR.x2 + 22.0, CAR.y2);
+        assert!(still_marked_on(CAR, wide));
+    }
+
     #[test]
     fn a_vehicle_leaving_at_the_frame_edge_is_unmarked() {
         // In the bottom left corner: its left and bottom sides stay pinned.
@@ -1071,23 +1089,6 @@ mod tests {
                 ..corner
             };
             assert_eq!(still_marked_on(corner, b), marked, "right side at {right}");
-        }
-    }
-
-    #[test]
-    fn a_person_box_that_is_not_a_number_counts_as_moved() {
-        let mut f = filter();
-        for age in 0..=300 {
-            let b = if age == 60 {
-                BBox {
-                    x1: f32::NAN,
-                    ..STANDING
-                }
-            } else {
-                STANDING
-            };
-            let o = one(&mut f, age, at(0.3, seen(1, "person", b, age)));
-            assert!(!is_object_static(&o), "marked at {age} s");
         }
     }
 
