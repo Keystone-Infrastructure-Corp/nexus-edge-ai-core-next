@@ -1,16 +1,21 @@
-//! SPEC-263 never-moved filter.
+//! SPEC-263, SPEC-273 never-moved filter.
 //!
 //! Marks a track static ([`STATIC_ATTRIBUTE_KEY`], with
-//! [`STATIC_REASON_ATTRIBUTE_KEY`] = [`NEVER_MOVED_REASON`]) once its
-//! detection box has overlapped its first detection box for the whole
-//! allowance. A track whose box ever drops under `min_iou` of its first box
-//! has moved, and is never marked again. Runs on every camera, after the
+//! [`STATIC_REASON_ATTRIBUTE_KEY`] = [`NEVER_MOVED_REASON`]) once it has
+//! stayed on its first detection box for the whole allowance. A track that
+//! ever leaves that box has moved, and is never marked again. A person has
+//! left it when the overlap drops under `min_iou`; anything else when its box
+//! shifts, not when it only changes size. Runs on every camera, after the
 //! parking-lot [`crate::StaticObjectFilter`], and only ever writes `true`, so
 //! it cannot undo that filter's verdict.
 //!
-//! The first box of a marked track that ends is remembered in memory, so a
-//! fixture whose track breaks and is born again on nearly the same box is
-//! marked at birth instead of being given a fresh allowance.
+//! A `person` whose detections average `person_keep_confidence` or more is
+//! not marked while they do, and leaves nothing in the memory.
+//!
+//! A track that ends without having moved leaves its first box and its time
+//! there in memory. A track of the same label born on nearly the same box
+//! starts with that time, so a fixture whose track keeps breaking still uses
+//! up one allowance, and is marked at birth from then on.
 
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
@@ -28,6 +33,14 @@ pub const NEVER_MOVED_REASON: &str = "never_moved";
 
 /// Remembered boxes per camera; the least recently seen is dropped first.
 const MEMORY_CAP: usize = 32;
+
+/// Shift of both opposite edges, as a share of the box, that moves anything
+/// but a person.
+const MOVED_SHIFT: f32 = 0.2;
+
+/// Overlap with the first box at or under which anything but a person has
+/// moved. Catches one leaving with a side pinned to the frame edge.
+const MOVED_IOU: f32 = 0.5;
 
 /// Tracks marked on this frame, and those marked for the first time.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -159,9 +172,7 @@ impl UnmovedObjectFilter {
                         s.confidence_sum += f64::from(o.confidence);
                         s.detections += 1;
                         s.still_ms = o.age_ms.saturating_sub(s.first_age_ms);
-                        // An overlap that is not a number cannot show the box stayed.
-                        let iou = s.first_box.iou(&b);
-                        if !s.moved && (iou.is_nan() || iou < min_iou) {
+                        if !s.moved && has_moved(&s.label, &s.first_box, &b, min_iou) {
                             s.moved = true;
                             if s.marked {
                                 self.memory
@@ -245,6 +256,36 @@ impl UnmovedObjectFilter {
             .retain(|_, s| frames - s.last_frame <= DEFAULT_STALE_TRACK_FRAMES);
         verdicts
     }
+}
+
+/// Whether the box `now` shows the track has left its first box. A person's
+/// overlap is enough; anything else has to shift, because its box also
+/// changes size while it stands still (a shadow, a reflection).
+fn has_moved(label: &str, first: &BBox, now: &BBox, min_iou: f32) -> bool {
+    let iou = first.iou(now);
+    // A box or an overlap that is not a number cannot show the box stayed.
+    // The overlap of a box with one such side can still be a number.
+    let sides = [first, now].map(|b| b.x1 + b.y1 + b.x2 + b.y2);
+    if iou.is_nan() || sides.iter().any(|s| s.is_nan()) {
+        return true;
+    }
+    if label == "person" {
+        return iou < min_iou;
+    }
+    // Both opposite edges shifted by at least MOVED_SHIFT of the larger box.
+    let shifted =
+        |low: f32, high: f32, size: f32| low.abs().min(high.abs()) >= MOVED_SHIFT * size.max(1.0);
+    iou <= MOVED_IOU
+        || shifted(
+            now.x1 - first.x1,
+            now.x2 - first.x2,
+            first.width().max(now.width()),
+        )
+        || shifted(
+            now.y1 - first.y1,
+            now.y2 - first.y2,
+            first.height().max(now.height()),
+        )
 }
 
 /// Adds the track's time to its first box, less what an earlier gap in the
@@ -965,5 +1006,106 @@ mod tests {
             );
         }
         assert_eq!(marked_at(&mut f, 2, "vehicle.car", FULL, 100), Some(70));
+    }
+
+    /// A parked car and the same box with its right two fifths gone: the
+    /// left side is fixed and the overlap is 0.6.
+    const CAR: BBox = BBox {
+        x1: 100.0,
+        y1: 100.0,
+        x2: 200.0,
+        y2: 160.0,
+    };
+    const SHORT_CAR: BBox = BBox { x2: 160.0, ..CAR };
+
+    /// Runs `label` on a box that flips between two sizes each second, and
+    /// returns the age at which it is marked.
+    fn flipping(label: &str) -> Option<u64> {
+        let mut f = filter();
+        (0..=300).find(|&age| {
+            let b = if age % 2 == 0 { CAR } else { SHORT_CAR };
+            is_never_moved(&one(&mut f, age, at(0.3, seen(1, label, b, age))))
+        })
+    }
+
+    #[test]
+    fn a_vehicle_box_that_only_changes_size_is_still_marked() {
+        assert_eq!(flipping("vehicle.car"), Some(120));
+    }
+
+    #[test]
+    fn the_same_change_on_a_person_counts_as_movement() {
+        assert_eq!(flipping("person"), None);
+    }
+
+    /// Marks a car on `first`, shows it once on `b` and returns whether it is
+    /// still marked.
+    fn still_marked_on(first: BBox, b: BBox) -> bool {
+        let mut f = filter();
+        assert_eq!(marked_at(&mut f, 1, "vehicle.car", first, 0), Some(120));
+        is_never_moved(&one(&mut f, 121, seen(1, "vehicle.car", b, 121)))
+    }
+
+    #[test]
+    fn a_marked_vehicle_that_shifts_a_fifth_is_unmarked() {
+        // `CAR` is 100 by 60: a fifth is 20 px across and 12 px down.
+        for (dx, dy, marked) in [
+            (19.0, 0.0, true),
+            (20.0, 0.0, false),
+            (-20.0, 0.0, false),
+            (0.0, 11.0, true),
+            (0.0, 12.0, false),
+        ] {
+            let b = bx(CAR.x1 + dx, CAR.y1 + dy, CAR.x2 + dx, CAR.y2 + dy);
+            assert_eq!(still_marked_on(CAR, b), marked, "shifted by {dx}, {dy}");
+        }
+    }
+
+    #[test]
+    fn a_vehicle_leaving_at_the_frame_edge_is_unmarked() {
+        // In the bottom left corner: its left and bottom sides stay pinned.
+        let corner = bx(0.0, 188.0, 100.0, 288.0);
+        for (right, marked) in [(55.0, true), (50.0, false)] {
+            let b = BBox {
+                x2: right,
+                ..corner
+            };
+            assert_eq!(still_marked_on(corner, b), marked, "right side at {right}");
+        }
+    }
+
+    #[test]
+    fn a_person_box_that_is_not_a_number_counts_as_moved() {
+        let mut f = filter();
+        for age in 0..=300 {
+            let b = if age == 60 {
+                BBox {
+                    x1: f32::NAN,
+                    ..STANDING
+                }
+            } else {
+                STANDING
+            };
+            let o = one(&mut f, age, at(0.3, seen(1, "person", b, age)));
+            assert!(!is_object_static(&o), "marked at {age} s");
+        }
+    }
+
+    /// With one side not a number the overlap can still come out as a high
+    /// number: here the top has moved by a tenth of the box.
+    #[test]
+    fn a_box_with_one_side_not_a_number_counts_as_moved() {
+        for label in ["person", "vehicle.car"] {
+            let mut f = filter();
+            for age in 0..=300 {
+                let b = if age == 60 {
+                    bx(f32::NAN, CAR.y1 + 6.0, CAR.x2, CAR.y2)
+                } else {
+                    CAR
+                };
+                let o = one(&mut f, age, at(0.3, seen(1, label, b, age)));
+                assert!(!is_object_static(&o), "{label}: marked at {age} s");
+            }
+        }
     }
 }
