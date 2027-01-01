@@ -41,12 +41,29 @@ struct TrackState {
     first_box: BBox,
     first_age_ms: u64,
     last_age_ms: u64,
+    /// Sum and count of the confidences of its detections so far.
+    confidence_sum: f64,
+    detections: u32,
+    /// Born on a remembered box.
+    inherited: bool,
     moved: bool,
+    /// Has been marked, even if a risen average has since released it.
     marked: bool,
     /// Classified-frame count and capture stamp of the last frame that
     /// emitted this track.
     last_frame: u64,
     last_mono: Instant,
+}
+
+impl TrackState {
+    fn avg_confidence(&self) -> f64 {
+        self.confidence_sum / f64::from(self.detections)
+    }
+
+    /// A person the detector is sure enough about is never ignored.
+    fn kept(&self, cfg: &UnmovedObjectConfig) -> bool {
+        self.label == "person" && self.avg_confidence() >= f64::from(cfg.person_keep_confidence)
+    }
 }
 
 struct Remembered {
@@ -96,6 +113,8 @@ impl UnmovedObjectFilter {
             .iter()
             .filter(|(id, s)| {
                 s.marked
+                    && !s.moved
+                    && !s.kept(&self.cfg)
                     && s.last_frame + 1 == frames
                     && !objects.iter().any(|o| o.track_id == **id)
             })
@@ -113,12 +132,11 @@ impl UnmovedObjectFilter {
                 .is_some_and(|s| o.age_ms < s.last_age_ms)
             {
                 if let Some(old) = self.tracks.remove(&o.track_id) {
-                    if old.marked {
+                    if old.marked && !old.moved && !old.kept(&self.cfg) {
                         self.remember(old.label, old.first_box, old.last_mono);
                     }
                 }
             }
-            let mut inherited = false;
             let state = match self.tracks.entry(o.track_id) {
                 Entry::Occupied(e) => {
                     let s = e.into_mut();
@@ -127,12 +145,13 @@ impl UnmovedObjectFilter {
                     s.last_age_ms = o.age_ms;
                     // A skipped frame (predicted box only) changes nothing.
                     if let Some(b) = o.detection_bbox {
+                        s.confidence_sum += f64::from(o.confidence);
+                        s.detections += 1;
                         // An overlap that is not a number cannot show the box stayed.
                         let iou = s.first_box.iou(&b);
                         if !s.moved && (iou.is_nan() || iou < min_iou) {
                             s.moved = true;
                             if s.marked {
-                                s.marked = false;
                                 let (label, first) = (&s.label, s.first_box);
                                 self.memory.retain(|m| {
                                     !(m.label == *label && m.bbox.iou(&first) >= min_iou)
@@ -147,7 +166,7 @@ impl UnmovedObjectFilter {
                         continue;
                     };
                     let label = o.label.to_lowercase();
-                    inherited = self.memory.iter().any(|m| {
+                    let inherited = self.memory.iter().any(|m| {
                         m.label == label
                             && m.bbox.iou(&b) >= min_iou
                             && now.saturating_duration_since(m.last_seen) <= ttl
@@ -157,22 +176,24 @@ impl UnmovedObjectFilter {
                         first_box: b,
                         first_age_ms: o.age_ms,
                         last_age_ms: o.age_ms,
+                        confidence_sum: f64::from(o.confidence),
+                        detections: 1,
+                        inherited,
                         moved: false,
-                        marked: inherited,
+                        marked: false,
                         last_frame: self.frames,
                         last_mono: now,
                     })
                 }
             };
-            let mut newly = inherited;
-            if !state.moved
-                && !state.marked
-                && o.detection_bbox.is_some()
-                && (o.age_ms.saturating_sub(state.first_age_ms)) as f64 >= after_ms
-            {
-                state.marked = true;
-                newly = true;
+            if state.moved || state.kept(&self.cfg) {
+                continue;
             }
+            let newly = !state.marked
+                && o.detection_bbox.is_some()
+                && (state.inherited
+                    || o.age_ms.saturating_sub(state.first_age_ms) as f64 >= after_ms);
+            state.marked |= newly;
             if !state.marked {
                 continue;
             }
@@ -187,7 +208,8 @@ impl UnmovedObjectFilter {
                     y1 = b.y1.round(),
                     x2 = b.x2.round(),
                     y2 = b.y2.round(),
-                    inherited,
+                    inherited = state.inherited,
+                    avg_confidence = (state.avg_confidence() * 1000.0).round() / 1000.0,
                     "track marked static: never moved"
                 );
             }
@@ -572,7 +594,10 @@ mod tests {
 
     #[test]
     fn the_memory_keeps_the_32_most_recently_seen_boxes() {
-        let mut f = filter();
+        let mut f = UnmovedObjectFilter::new(UnmovedObjectConfig {
+            person_keep_confidence: 1.0,
+            ..UnmovedObjectConfig::default()
+        });
         let cell = |k: u64| {
             let (col, row) = ((k % 17) as f32, (k / 17) as f32);
             bx(col * 30.0, row * 30.0, col * 30.0 + 20.0, row * 30.0 + 20.0)
@@ -660,5 +685,109 @@ mod tests {
         let o = fixture(&mut f, 1, 0, 600).unwrap();
         assert!(!is_object_static(&o));
         assert!(o.attributes.is_empty());
+    }
+
+    /// The same object at another confidence.
+    fn at(confidence: f32, o: TrackedObject) -> TrackedObject {
+        TrackedObject { confidence, ..o }
+    }
+
+    const STANDING: BBox = BBox {
+        x1: 200.0,
+        y1: 80.0,
+        x2: 250.0,
+        y2: 200.0,
+    };
+
+    /// Runs `person` track `id` on one box at `confidence`, one frame a
+    /// second from `start`, for `secs` seconds of its age, then ends it.
+    fn stood(f: &mut UnmovedObjectFilter, id: TrackId, confidence: f32, start: u64, secs: u64) {
+        for age in 0..=secs {
+            let o = seen(id, "person", STANDING, age);
+            one(f, start + age, at(confidence, o));
+        }
+        run(f, start + secs + 1, vec![]);
+    }
+
+    #[test]
+    fn a_confident_person_who_never_moves_is_never_marked() {
+        for confidence in [0.5, 0.6] {
+            let mut f = filter();
+            for age in 0..=600 {
+                let mut objs = vec![at(confidence, seen(1, "person", STANDING, age))];
+                let v = f.classify(&frame(age), &mut objs);
+                assert!(!is_object_static(&objs[0]), "{confidence}: marked at {age} s");
+                assert_eq!(v, UnmovedVerdicts::default());
+            }
+        }
+    }
+
+    #[test]
+    fn a_zero_keep_confidence_protects_every_person() {
+        let mut f = UnmovedObjectFilter::new(UnmovedObjectConfig {
+            person_keep_confidence: 0.0,
+            ..UnmovedObjectConfig::default()
+        });
+        for age in 0..=600 {
+            let o = one(&mut f, age, at(0.1, seen(1, "person", STANDING, age)));
+            assert!(!is_object_static(&o), "marked at {age} s");
+        }
+    }
+
+    #[test]
+    fn a_confident_person_on_a_remembered_box_is_not_marked_at_birth() {
+        let mut f = filter();
+        stood(&mut f, 1, 0.3, 0, 130);
+        for age in 0..=600 {
+            let o = one(&mut f, 140 + age, seen(2, "person", STANDING, age));
+            assert!(!is_object_static(&o), "marked at {age} s");
+        }
+        run(&mut f, 741, vec![]);
+        // The false object that left the box is still known there.
+        let o = one(&mut f, 750, at(0.3, seen(3, "person", STANDING, 0)));
+        assert!(is_never_moved(&o), "the remembered box was lost");
+    }
+
+    /// The average is over every detection: 121 at 0.25 need 121 at 0.75.
+    #[test]
+    fn a_faint_person_is_marked_and_released_when_the_average_rises() {
+        let mut f = filter();
+        let mut newly = 0;
+        for age in 0..=242 {
+            let c = if (121..=241).contains(&age) { 0.75 } else { 0.25 };
+            let mut objs = vec![at(c, seen(1, "person", STANDING, age))];
+            newly += f.classify(&frame(age), &mut objs).newly_marked;
+            // Under 0.5 again at 242 s: marked again, but not counted twice.
+            let marked = (120..=240).contains(&age) || age == 242;
+            assert_eq!(is_never_moved(&objs[0]), marked, "at {age} s");
+        }
+        assert_eq!(newly, 1);
+    }
+
+    #[test]
+    fn a_predicted_frame_does_not_change_the_average() {
+        // Predicted frames repeat a confidence the detector did not report.
+        for (detected, on_predicted, marked) in [(0.4, 1.0, true), (0.6, 0.1, false)] {
+            let mut f = filter();
+            for age in 0..=120 {
+                let o = if age % 2 == 0 {
+                    at(detected, seen(1, "person", STANDING, age))
+                } else {
+                    at(on_predicted, predicted(1, "person", STANDING, age))
+                };
+                let o = one(&mut f, age, o);
+                assert_eq!(is_object_static(&o), marked && age == 120, "at {age} s");
+            }
+        }
+    }
+
+    #[test]
+    fn a_confident_person_leaves_no_memory() {
+        let mut f = filter();
+        stood(&mut f, 1, 0.6, 0, 300);
+        for age in 0..=120 {
+            let o = one(&mut f, 310 + age, at(0.3, seen(2, "person", STANDING, age)));
+            assert_eq!(is_object_static(&o), age == 120, "at {age} s");
+        }
     }
 }
