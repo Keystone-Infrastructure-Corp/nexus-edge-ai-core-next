@@ -359,7 +359,9 @@ async fn run(
                 let ended = camera.alpr.end_tracks(camera.last_mono).len();
                 let events = camera.alpr.take_events();
                 if let Some(crops) = &crops {
-                    crop_events(crops, spool.as_ref(), &shared, *id, camera, &events, None);
+                    tokio::task::block_in_place(|| {
+                        crop_events(crops, spool.as_ref(), &shared, *id, camera, &events, None);
+                    });
                 }
                 spool_events(spool.as_ref(), &shared, *id, camera, events).await;
                 if ended > 0 {
@@ -676,6 +678,10 @@ async fn close_open(spool: &Spool, camera_id: CameraId, camera: &mut Camera) {
         item.is_final = true;
         write(spool, camera_id, removals, &item).await;
         camera.entities.remove(&id);
+        // Nobody gets it any more, and the track can go on for minutes.
+        if let Some(images) = camera.crops.get_mut(&id) {
+            images.vehicle = None;
+        }
         camera.closed.insert(id);
     }
 }
@@ -2413,16 +2419,8 @@ pub(crate) mod tests {
     #[test]
     fn images_are_cut_and_encoded_without_the_lock_and_held_under_it() {
         let dir = tempfile::tempdir().unwrap();
-        let runtime = child_runtime();
-        let store = runtime.block_on(test_store(dir.path()));
         let (crops, _queue) = field_crops(dir.path());
-        let spool = Spool {
-            store,
-            keys: keys(dir.path(), true),
-            recogniser_model: "rec-test".into(),
-            links: Arc::default(),
-            crops: PlateCrops::new(crops.clone()),
-        };
+        let spool = crop_spool(dir.path(), &crops);
         let shared = Arc::<Mutex<Shared>>::default();
         let handle = AlprHandle {
             unavailable: None,
@@ -2491,6 +2489,18 @@ pub(crate) mod tests {
         }
     }
 
+    /// A spool whose plate crops wait beside `crops`, for a test that has no
+    /// runtime.
+    fn crop_spool(dir: &std::path::Path, crops: &Arc<FieldCrops>) -> Spool {
+        Spool {
+            store: child_runtime().block_on(test_store(dir)),
+            keys: keys(dir, true),
+            recogniser_model: "rec-test".into(),
+            links: Arc::default(),
+            crops: PlateCrops::new(crops.clone()),
+        }
+    }
+
     /// Hands the reports of one sighting of a live (or else a shadow) camera
     /// to the worker, each with its own frame, then the final. What is then
     /// held, and what the field crops were offered.
@@ -2499,15 +2509,8 @@ pub(crate) mod tests {
         live: bool,
     ) -> (Vec<(&'static str, Vec<u8>)>, Vec<Crop>) {
         let dir = tempfile::tempdir().unwrap();
-        let runtime = child_runtime();
         let (crops, mut field) = field_crops(dir.path());
-        let spool = Spool {
-            store: runtime.block_on(test_store(dir.path())),
-            keys: keys(dir.path(), true),
-            recogniser_model: "rec-test".into(),
-            links: Arc::default(),
-            crops: PlateCrops::new(crops.clone()),
-        };
+        let spool = crop_spool(dir.path(), &crops);
         let shared = Mutex::default();
         if live {
             lock(&shared).live.insert(1);
@@ -2639,6 +2642,56 @@ pub(crate) mod tests {
         let (held, _) = images_of(&[(frame, [0, 0, 640, 400], [0, 0, 200, 100])], true);
         let classes: Vec<_> = held.iter().map(|(class, _)| *class).collect();
         assert_eq!(classes, ["vehicle"]);
+    }
+
+    /// The vehicle read while the camera was shadow was never cut, so the
+    /// final has none to hand over although the camera is live by then.
+    #[test]
+    fn a_vehicle_read_in_shadow_is_not_sent_when_the_camera_is_set_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let (crops, _field) = field_crops(dir.path());
+        let spool = crop_spool(dir.path(), &crops);
+        let shared = Mutex::default();
+        let mut camera = a_camera(0);
+        let frame = frame();
+        for (live, is_final) in [(false, false), (true, true)] {
+            if live {
+                lock(&shared).live.insert(1);
+            }
+            let event = report(1, PLATE_AT, VEHICLE_AT, is_final);
+            crop_events(
+                &crops,
+                Some(&spool),
+                &shared,
+                1,
+                &mut camera,
+                &[event],
+                Some(&frame),
+            );
+        }
+        let held = images(&spool.crops, &uuid::Uuid::from_u128(1).to_string());
+        let classes: Vec<_> = held.iter().map(|(class, _)| *class).collect();
+        assert_eq!(classes, ["plate"]);
+    }
+
+    /// Its track can go on for minutes; the plate is still the field crops'.
+    #[test]
+    fn a_sighting_closed_when_its_camera_left_live_keeps_no_vehicle() {
+        let dir = tempfile::tempdir().unwrap();
+        let (crops, _field) = field_crops(dir.path());
+        let spool = crop_spool(dir.path(), &crops);
+        let mut camera = a_camera(0);
+        let id = uuid::Uuid::from_u128(1);
+        let whole = |enrolment| cut(&frame(), VEHICLE_AT, enrolment);
+        let images = Images {
+            plate: whole(0).unwrap(),
+            vehicle: whole(0),
+        };
+        camera.crops.insert(id, images);
+        let item = crate::plate_uplink::tests::item(&id.to_string(), 1);
+        camera.open.insert(id, (0, item));
+        child_runtime().block_on(close_open(&spool, 1, &mut camera));
+        assert!(camera.crops[&id].vehicle.is_none());
     }
 
     /// A shadow camera's vehicle goes nowhere, and the field crops get the
