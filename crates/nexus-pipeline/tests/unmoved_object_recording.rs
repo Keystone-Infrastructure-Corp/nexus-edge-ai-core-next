@@ -1,4 +1,4 @@
-//! SPEC-263 never-moved filter through the real supervisor, on a camera
+//! SPEC-263, SPEC-273 never-moved filter through the real supervisor, on a camera
 //! with parking-lot mode off: a scripted source and detector, the real
 //! tracker, the rules and the recording controller. Each test asserts what
 //! an operator gets: recordings, alerts, motion rows and the camera stats.
@@ -157,8 +157,9 @@ impl ClipRecorder for Recorder {
     }
 }
 
-/// Reports each frame's cars; the frame index is `frame_id - 1`.
+/// Reports each frame's cars as `label`; the frame index is `frame_id - 1`.
 struct Cars {
+    label: &'static str,
     shots: Vec<Vec<Car>>,
 }
 
@@ -176,7 +177,7 @@ impl Detector for Cars {
             .map(|c| {
                 let (cx, cy, bw, bh) = (c.x * w, c.y * h, c.w * w, c.h * h);
                 Detection {
-                    label: "vehicle.car".into(),
+                    label: self.label.into(),
                     confidence: 0.6,
                     bbox: BBox {
                         x1: cx - bw / 2.0,
@@ -232,6 +233,16 @@ fn offset_ms(at: DateTime<Utc>) -> u64 {
 /// then a repeat of the last frame whose metadata shows every frame has been
 /// handled, then stop the camera.
 async fn run(
+    cars: impl Fn(usize, u64) -> Vec<Car>,
+    tracker_cfg: TrackerConfig,
+    dir: &Path,
+) -> Outcome {
+    run_as("vehicle.car", cars, tracker_cfg, dir).await
+}
+
+/// The same, with the detector calling every box `label`.
+async fn run_as(
+    label: &'static str,
     cars: impl Fn(usize, u64) -> Vec<Car>,
     tracker_cfg: TrackerConfig,
     dir: &Path,
@@ -316,7 +327,7 @@ async fn run(
     let tiling = cam.behavior.effective_tiling(512, "yolo");
     let handle = spawn_camera(
         cam,
-        Arc::new(Cars { shots }),
+        Arc::new(Cars { label, shots }),
         None,
         Arc::from(build_tracker(&tracker_cfg)),
         tracker_cfg.annotator.clone(),
@@ -499,6 +510,75 @@ async fn the_setting_off_restores_todays_behaviour() {
     let o = run(|k, _| vec![fixture(k)], tracker_cfg, dir.path()).await;
 
     assert_eq!(o.clips[0].0, 0);
+    assert_eq!(
+        o.clips.last().unwrap().1,
+        None,
+        "recording is still open at the end: {:?}",
+        o.clips
+    );
+    assert_eq!(o.stats.unmoved_marked_total, 0);
+}
+
+/// SPEC-273: a fixture the detector reports for 30 s in every 90 s never has
+/// a track two minutes long. Each of its tracks opens a clip until their time
+/// on the spot adds up to the allowance, four seconds into the fifth; the two
+/// after that open none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_flickering_fixture_stops_opening_clips() {
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let o = run(
+        |k, ms| {
+            let on = ms % 90_000 < 30_000;
+            on.then(|| fixture(k)).into_iter().collect()
+        },
+        TrackerConfig::default(),
+        dir.path(),
+    )
+    .await;
+
+    let opened: Vec<u64> = o.clips.iter().map(|&(open, _)| open).collect();
+    assert_eq!(
+        opened,
+        vec![0, 90_000, 180_000, 270_000, 360_000],
+        "{:?}",
+        o.clips
+    );
+    let closed = o.clips[4].1.expect("the last clip closes");
+    assert!(
+        (364_000..=364_000 + POST_ROLL_MS + 2_000).contains(&closed),
+        "the last clip closed at {closed} ms"
+    );
+    // The fifth track in its course, the sixth and seventh at birth.
+    assert_eq!(o.stats.unmoved_marked_total, 3);
+}
+
+/// SPEC-273: a person at 0.6 confidence who stands still for ten minutes is
+/// recorded for all of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_still_confident_person_keeps_recording() {
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let standing = Car {
+        x: 0.5,
+        y: 0.5,
+        w: 0.1,
+        h: 0.4,
+    };
+    let o = run_as(
+        "person",
+        |_, _| vec![standing],
+        TrackerConfig::default(),
+        dir.path(),
+    )
+    .await;
+
+    assert_eq!(o.clips[0].0, 0, "{:?}", o.clips);
+    assert!(
+        o.clips
+            .windows(2)
+            .all(|w| w[0].1.is_some_and(|closed| w[1].0 <= closed + 1_000)),
+        "a gap between clips: {:?}",
+        o.clips
+    );
     assert_eq!(
         o.clips.last().unwrap().1,
         None,
