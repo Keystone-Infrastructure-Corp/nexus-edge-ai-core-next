@@ -115,12 +115,14 @@ impl DinoV2Extractor {
     }
 }
 
-/// Whether a model's declared shapes are `[_, 3, h, w]` in and `dim` values
-/// out. `-1`, a dynamic dimension, fits anything.
+/// Whether a model's declared shapes are what [`run_dinov2`] feeds and reads:
+/// `[1, 3, h, w]` in, `[1, dim]` or `[1, N, dim]` out. `-1`, a dynamic
+/// dimension, fits anything.
 fn shapes_fit(input: &[i64], output: &[i64], w: u32, h: u32, dim: usize) -> bool {
     let fits = |declared: i64, want: i64| declared < 0 || declared == want;
-    matches!(input, [_, c, ih, iw] if fits(*c, 3) && fits(*ih, h.into()) && fits(*iw, w.into()))
-        && output.last().is_some_and(|d| fits(*d, dim as i64))
+    matches!(input, [b, c, ih, iw]
+        if fits(*b, 1) && fits(*c, 3) && fits(*ih, h.into()) && fits(*iw, w.into()))
+        && matches!(output, [b, d] | [b, _, d] if fits(*b, 1) && fits(*d, dim as i64))
 }
 
 #[async_trait]
@@ -609,6 +611,10 @@ mod tests {
         assert!(!fit(&[1, 3, 256, 128], &[1, 384]));
         assert!(!fit(&[1, 3, 256, 128], &[]));
         assert!(!fit(&[3, 256, 128], &[1, 512]));
+        assert!(!fit(&[2, 3, 256, 128], &[2, 512]), "fixed batch of two");
+        assert!(!fit(&[-1, 3, 256, 128], &[2, 512]), "two results");
+        assert!(!fit(&[1, 3, 256, 128], &[512]), "no batch axis");
+        assert!(!fit(&[1, 3, 256, 128], &[1, 1, 1, 512]), "rank four");
     }
 
     #[test]
