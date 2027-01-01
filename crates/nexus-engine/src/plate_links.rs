@@ -17,6 +17,9 @@ const MAX_LINKS: usize = 4096;
 /// How far past a track's last worked detection an alert still is that
 /// track's: for the frames the worker has not worked yet, or dropped.
 const SLACK: TimeDelta = TimeDelta::seconds(10);
+/// How far off a track's birth may be: its age is in whole milliseconds, of
+/// another clock than the alert's time.
+const BIRTH_SLACK: TimeDelta = TimeDelta::milliseconds(100);
 
 /// The sighting of each vehicle track, by camera and track.
 // shortcut: links are memory only, lost on restart; persist beside the outbox row if field runs show missing panels
@@ -49,7 +52,8 @@ impl PlateLinks {
     ) -> Option<Uuid> {
         let links = self.links.lock();
         let s = links.get(&(camera_id, track_id))?;
-        (s.since <= captured_at && captured_at <= s.seen_at + SLACK).then_some(s.sighting_id)
+        let span = s.since - BIRTH_SLACK..=s.seen_at + SLACK;
+        span.contains(&captured_at).then_some(s.sighting_id)
     }
 }
 
@@ -77,7 +81,8 @@ pub(crate) mod tests {
         let one = link(1, 5_000, 8_000);
         links.put(7, one);
         for (ms, want) in [
-            (4_999, None),
+            (4_899, None),
+            (4_900, Some(one.sighting_id)),
             (5_000, Some(one.sighting_id)),
             (18_000, Some(one.sighting_id)),
             (18_001, None),

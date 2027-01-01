@@ -174,10 +174,10 @@ impl PlateUplink {
             .iter()
             .map(|r| (r.sighting_id.clone(), r.revision))
             .collect();
-        let finals: Vec<String> = rows
+        let finals: Vec<(String, u64)> = rows
             .iter()
             .filter(|r| r.is_final)
-            .map(|r| r.sighting_id.clone())
+            .map(|r| (r.sighting_id.clone(), r.revision))
             .collect();
         let envelope =
             build_plate_sighting_batch_envelope(rows.into_iter().map(|r| r.item).collect());
@@ -255,20 +255,20 @@ impl PlateUplink {
 /// ack. One the ack does not name waits for the next: its row is sent again.
 fn settle_crops(
     crops: &PlateCrops,
-    finals: &[String],
+    finals: &[(String, u64)],
     ack: &PlateSightingBatchAckPayload,
     takes_crops: bool,
 ) {
     let rejected = ack.rejected.as_deref().unwrap_or_default();
-    for id in finals {
+    for (id, revision) in finals {
         let stored = ack.stored.contains(id);
         if ack.refused.is_some()
             || rejected.iter().any(|r| r.sighting_id == *id)
             || (stored && !takes_crops)
         {
-            crops.discard(id);
+            crops.discard(id, *revision);
         } else if stored {
-            crops.stored(id);
+            crops.stored(id, *revision);
         }
     }
 }
@@ -850,15 +850,15 @@ pub(crate) mod tests {
     }
 
     impl Rig {
-        /// Holds a crop for `id`, connects to a cloud that also takes plate
+        /// Holds the crop of a final of `id`, connects to a cloud that also takes plate
         /// crops when `takes_crops`, and answers the first batch with `ack`.
         async fn settle_with_a_crop(
             &self,
-            id: &str,
+            (id, revision): (&str, u64),
             takes_crops: bool,
             ack: PlateSightingBatchAckPayload,
         ) {
-            self.crops.hold(id.into(), Vec::new(), 0);
+            self.crops.hold(id.into(), revision, Vec::new(), 0);
             self.connect();
             let tags = [TAG, CROP_TAG].map(String::from);
             self.outbox
@@ -893,9 +893,20 @@ pub(crate) mod tests {
                 ..item("s", 1)
             };
             rig.store.plate_spool_upsert(&row).await.unwrap();
-            rig.settle_with_a_crop("s", takes_crops, ack).await;
+            rig.settle_with_a_crop(("s", 1), takes_crops, ack).await;
             let want: Vec<_> = want.map(|up| ("s".to_string(), up)).into_iter().collect();
             assert_eq!(held(&rig.crops), want, "{name}");
+        }
+    }
+
+    /// The sighting was reopened and ended again while its ack was on the way.
+    #[tokio::test(start_paused = true)]
+    async fn the_ack_of_an_earlier_final_settles_no_later_crop() {
+        for ack in [stored(vec!["s000".into()]), rejected("s000"), refused()] {
+            let dir = tempfile::tempdir().unwrap();
+            let rig = Rig::offline(dir.path(), 1).await;
+            rig.settle_with_a_crop(("s000", 3), true, ack).await;
+            assert_eq!(held(&rig.crops), [("s000".to_string(), false)]);
         }
     }
 
@@ -904,7 +915,7 @@ pub(crate) mod tests {
         for ack in [stored(vec!["s032".into()]), rejected("s032"), refused()] {
             let dir = tempfile::tempdir().unwrap();
             let rig = Rig::offline(dir.path(), 33).await;
-            rig.settle_with_a_crop("s032", true, ack).await;
+            rig.settle_with_a_crop(("s032", 1), true, ack).await;
             assert_eq!(held(&rig.crops), [("s032".to_string(), false)]);
         }
     }
@@ -921,7 +932,7 @@ pub(crate) mod tests {
             let dir = tempfile::tempdir().unwrap();
             let rig = Rig::offline(dir.path(), 1).await;
             sql(&rig.store, BREAK_DELETES).await;
-            rig.settle_with_a_crop("s000", true, ack).await;
+            rig.settle_with_a_crop(("s000", 1), true, ack).await;
             assert_eq!(held(&rig.crops), want);
             assert_eq!(rig.left().await.len(), 1);
         }

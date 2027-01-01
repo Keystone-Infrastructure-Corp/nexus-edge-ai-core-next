@@ -436,7 +436,12 @@ fn crop_events(
             let plates_dropped = plate
                 .filter(|_| shared.is_live(camera_id, camera.generation))
                 .and_then(|(plates, jpeg, enrolment)| {
-                    plates.hold(event.sighting_id.to_string(), jpeg, enrolment)
+                    plates.hold(
+                        event.sighting_id.to_string(),
+                        event.revision,
+                        jpeg,
+                        enrolment,
+                    )
                 });
             // Logged without the lock, which the supervisors take per frame.
             drop(shared);
@@ -2003,6 +2008,30 @@ pub(crate) mod tests {
             let link = links.sighting_id(1, 1, captured_at);
             assert_eq!(link.is_some(), want, "{name}");
         }
+    }
+
+    /// An alert on the track's first frame, which the worker dropped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_alert_on_a_frame_the_worker_dropped_finds_its_tracks_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path()).await;
+        let links = Arc::<PlateLinks>::default();
+        let keys = keys(dir.path(), true);
+        let (feed, handle) = linked_worker(store, keys, MARKER, links.clone());
+        handle.set_live(1, true);
+        let worked = frame();
+        let mut track = (*vehicle(3)).clone();
+        track[0].age_ms = 300;
+        feed.submit(1, worked.clone(), Arc::new(track));
+        let alert_at = worked.captured_at - chrono::TimeDelta::milliseconds(300);
+        until("the link", || {
+            links.sighting_id(1, 1, worked.captured_at).is_some()
+        })
+        .await;
+        assert_eq!(
+            links.sighting_id(1, 1, alert_at),
+            links.sighting_id(1, 1, worked.captured_at)
+        );
     }
 
     /// Off and live again while the worker is on a frame: its tracks are the

@@ -29,12 +29,22 @@ const HELD_FOR: Duration = Duration::from_secs(15 * 60);
 /// No `Debug`: nothing may print it.
 struct Held {
     id: String,
+    /// Of the final it was cut for.
+    revision: u64,
     jpeg: Vec<u8>,
     since: Instant,
     /// The [`FieldCrops::enrolment`] it was cut under.
     enrolment: u64,
     /// The cloud stored its sighting: it waits for its upload.
     stored: bool,
+}
+
+impl Held {
+    /// Whether the cloud's answer for the sighting's final of `revision` is
+    /// about this crop. One for an earlier final can come after a later crop.
+    fn is_of(&self, sighting_id: &str, revision: u64) -> bool {
+        self.id == sighting_id && self.revision <= revision
+    }
 }
 
 /// Shared by the plate worker, which hands crops over, the plate uplink, which
@@ -62,12 +72,19 @@ impl PlateCrops {
     /// Holds the JPEG of a sighting's plate, over the one held for the same
     /// sighting; never waits. A full holder drops its oldest: then the count of
     /// all crops dropped, for the caller to log.
-    pub fn hold(&self, sighting_id: String, jpeg: Vec<u8>, enrolment: u64) -> Option<u64> {
+    pub fn hold(
+        &self,
+        sighting_id: String,
+        revision: u64,
+        jpeg: Vec<u8>,
+        enrolment: u64,
+    ) -> Option<u64> {
         let mut held = self.held.lock();
         held.retain(|h| h.id != sighting_id);
         let oldest = (held.len() >= MAX_HELD).then(|| held.pop_front());
         held.push_back(Held {
             id: sighting_id,
+            revision,
             jpeg,
             since: Instant::now(),
             enrolment,
@@ -77,19 +94,19 @@ impl PlateCrops {
     }
 
     /// The cloud stored the sighting's final: its crop, if held, is sent.
-    pub fn stored(&self, sighting_id: &str) {
+    pub fn stored(&self, sighting_id: &str, revision: u64) {
         let mut held = self.held.lock();
-        if let Some(crop) = held.iter_mut().find(|h| h.id == sighting_id) {
+        if let Some(crop) = held.iter_mut().find(|h| h.is_of(sighting_id, revision)) {
             crop.stored = true;
             self.wake.notify_one();
         }
     }
 
     /// The cloud takes no crop of the sighting: the one held is dropped.
-    pub fn discard(&self, sighting_id: &str) {
+    pub fn discard(&self, sighting_id: &str, revision: u64) {
         let found = {
             let mut held = self.held.lock();
-            let at = held.iter().position(|h| h.id == sighting_id);
+            let at = held.iter().position(|h| h.is_of(sighting_id, revision));
             at.and_then(|at| held.remove(at)).is_some()
         };
         if found {
@@ -234,13 +251,13 @@ pub(crate) mod tests {
         /// Hands over the crop of `id` under the enrolment now.
         fn hold(&self, id: &str) -> Option<u64> {
             let enrolment = self.crops.field.enrolment().expect("an enrolment");
-            self.crops.hold(id.into(), jpeg(id), enrolment)
+            self.crops.hold(id.into(), 2, jpeg(id), enrolment)
         }
 
         /// The same for a sighting the cloud then stored.
         fn hold_stored(&self, id: &str) {
             self.hold(id);
-            self.crops.stored(id);
+            self.crops.stored(id, 2);
         }
     }
 
@@ -260,14 +277,14 @@ pub(crate) mod tests {
         for id in ["a", "b", "c"] {
             rig.hold(id);
         }
-        rig.crops.stored("c");
-        rig.crops.stored("b");
+        rig.crops.stored("c", 2);
+        rig.crops.stored("b", 2);
         rig.run();
         cloud.until_sent("PUT", 2).await;
         assert_eq!(held(&rig.crops), [("a".to_string(), false)]);
         // Said again, by the ack of a row that was sent again.
-        rig.crops.stored("c");
-        rig.crops.stored("a");
+        rig.crops.stored("c", 2);
+        rig.crops.stored("a", 2);
         cloud.until_sent("PUT", 3).await;
         let (posts, puts) = (cloud.sent("POST"), cloud.sent("PUT"));
         assert_eq!((posts.len(), puts.len()), (3, 3));
@@ -289,12 +306,12 @@ pub(crate) mod tests {
         let rig = Rig::running(&cloud);
         rig.hold("a");
         rig.hold("b");
-        rig.crops.discard("a");
-        rig.crops.stored("a");
+        rig.crops.discard("a", 2);
+        rig.crops.stored("a", 2);
         // Not held: nothing happens.
-        rig.crops.discard("x");
-        rig.crops.stored("x");
-        rig.crops.stored("b");
+        rig.crops.discard("x", 2);
+        rig.crops.stored("x", 2);
+        rig.crops.stored("b", 2);
         cloud.until_sent("PUT", 1).await;
         assert_eq!(ids(&cloud.sent("POST")), ["b"]);
         assert_eq!((held(&rig.crops), dropped(&rig.crops)), (vec![], 1));
@@ -344,15 +361,32 @@ pub(crate) mod tests {
         let rig = Rig::new(&cloud);
         rig.hold_stored("a");
         rig.hold("b");
-        rig.crops.hold("a".into(), b"later".to_vec(), 0);
+        rig.crops.hold("a".into(), 4, b"later".to_vec(), 0);
         assert_eq!(
             held(&rig.crops),
             [("b".to_string(), false), ("a".to_string(), false)]
         );
-        rig.crops.stored("a");
+        // The ack of the earlier final came late: stored or not, it is not its.
+        rig.crops.stored("a", 2);
+        rig.crops.discard("a", 2);
+        assert_eq!(held(&rig.crops)[1..], [("a".to_string(), false)]);
+        rig.crops.stored("a", 4);
         rig.run();
         cloud.until_sent("PUT", 1).await;
         assert!(cloud.sent("PUT")[0].body == b"later");
+    }
+
+    /// A reopened sighting that got no further read has no crop for its next
+    /// final, whose row went in the place of the one the crop was cut for.
+    #[tokio::test]
+    async fn the_ack_of_a_later_final_settles_an_earlier_finals_crop() {
+        let cloud = Cloud::start(grant).await;
+        let rig = Rig::new(&cloud);
+        rig.hold("a");
+        rig.hold("b");
+        rig.crops.stored("a", 4);
+        rig.crops.discard("b", 4);
+        assert_eq!(held(&rig.crops), [("a".to_string(), true)]);
     }
 
     /// Nothing is acked, sent or held again: the time alone empties it.
@@ -423,10 +457,10 @@ pub(crate) mod tests {
         rig.hold("a");
         rig.hold("b");
         rig.keys.remove().unwrap();
-        rig.crops.stored("a");
+        rig.crops.stored("a", 2);
         until("the first to be dropped", || dropped(&rig.crops) == 1).await;
         rig.keys.begin_enrolment(chrono::Utc::now());
-        rig.crops.stored("b");
+        rig.crops.stored("b", 2);
         rig.hold_stored("c");
         cloud.until_sent("PUT", 1).await;
         assert_eq!(ids(&cloud.sent("POST")), ["c"]);

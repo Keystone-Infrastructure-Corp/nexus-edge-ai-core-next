@@ -6483,8 +6483,8 @@ mod enrollment_wait_tests {
         assert_eq!(row.kind, crate::cold_replicator::CLOUD_KIND);
         assert_eq!(field_crops.enrolment(), Some(0));
         // SPEC-254 — the one install serves the plate crops too.
-        plate_crops.hold("s-1".into(), b"x".to_vec(), 0);
-        plate_crops.stored("s-1");
+        plate_crops.hold("s-1".into(), 1, b"x".to_vec(), 0);
+        plate_crops.stored("s-1", 1);
         tokio::spawn(plate_crops.run());
         cloud.until_sent("PUT", 1).await;
         assert_eq!(crop_id(&cloud.sent("POST")[0]), "s-1");

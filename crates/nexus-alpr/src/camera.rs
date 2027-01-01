@@ -74,7 +74,8 @@ pub struct TrackSighting {
     /// The id the track's events carry, once it has any. A first text that
     /// reopens an ended sighting changes it to that sighting's.
     pub sighting_id: uuid::Uuid,
-    /// The wall time of the frame on which this track id was taken on.
+    /// The wall time of the frame this track id was first seen on, worked or
+    /// not; a few milliseconds off, as the track's age is.
     pub since: DateTime<Utc>,
     /// The wall time of the track's last detection.
     pub seen_at: DateTime<Utc>,
@@ -87,7 +88,7 @@ struct TrackState {
     /// UUIDv7, made when the vehicle is first taken on. It says nothing of a
     /// read: `report` does.
     sighting_id: uuid::Uuid,
-    /// The wall time of the frame its current track id was taken on.
+    /// See [`TrackSighting::since`].
     since: DateTime<Utc>,
     /// Seen with a detection at [`STABLE_AGE_FRAMES`] or more; only a stable
     /// track is written to the ring.
@@ -266,8 +267,9 @@ impl AlprCamera {
                 let mut state = self
                     .take_over(bbox, &coasting)
                     .unwrap_or_else(|| self.fresh(bbox, frame.captured_at));
-                // A state taken over belongs to another track id until here.
-                state.since = frame.captured_at;
+                // This track id's birth: frames before this one may have been
+                // dropped, and a state taken over had another id's.
+                state.since = frame.captured_at - chrono::TimeDelta::milliseconds(t.age_ms as i64);
                 self.live.insert(t.track_id, state);
             }
             let (frame_no, localiser, recogniser) =
@@ -1478,6 +1480,16 @@ mod tests {
         let three = sim.sighting();
         assert_eq!((three.track_id, three.sighting_id), (3, one.sighting_id));
         assert_eq!((three.since, three.seen_at), (born, born));
+    }
+
+    /// The worker drops frames, so the first it works is not the track's first.
+    #[test]
+    fn a_sighting_spans_back_to_its_tracks_birth_before_take_on() {
+        let mut sim = Sim::new(1536, true, 300.0, vec![read(A, 0.3)]);
+        let taken_on = sim.step_1s(&[vehicle(1, 7, VEHICLE)]);
+        let born = taken_on - chrono::TimeDelta::milliseconds(700);
+        sim.step_1s(&[vehicle(1, 17, VEHICLE)]);
+        assert_eq!(sim.sighting().since, born);
     }
 
     #[test]
