@@ -630,8 +630,17 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
     // SPEC-243 — same for the chosen model. The file list comes first: it
     // must see `nexus.toml`'s own `model_id` and `model_path`.
     let reid_models = admin_runtime::reid_model_files(&cfg.reid);
-    let toml_reid =
-        admin_runtime::resolve_persisted_reid_model(&store, &mut cfg.reid, &reid_models).await;
+    let (toml_reid, mut reid_model_error) = match admin_runtime::resolve_persisted_reid_model(
+        &store,
+        &mut cfg.reid,
+        &reid_models,
+    )
+    .await
+    {
+        Ok(toml) => (toml, None),
+        Err(why) => (None, Some(why)),
+    };
+    let mut reid_running_model_id = cfg.reid.model_id.clone();
 
     // First-boot admin: deferred to the UI's first-run-setup
     // form. When `auth.mode` permits local users AND the
@@ -1076,14 +1085,12 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
         Arc<dyn nexus_pipeline::SightingHook>,
         nexus_pipeline::supervisor::SightingSchedulerConfig,
     ) = if cfg.reid.enabled {
-        let extractor = admin_runtime::open_reid_extractor(
-            &store,
-            &mut cfg.reid,
-            // Without `ort` every model is a mock, so nothing was refused.
-            toml_reid.filter(|_| cfg!(feature = "ort")),
-            |reid| build_reid_extractor(reid, &cfg.inference),
-        )
-        .await;
+        let (extractor, refused) =
+            admin_runtime::open_reid_extractor(&mut cfg.reid, toml_reid, |reid| {
+                build_reid_extractor(reid, &cfg.inference)
+            });
+        reid_model_error = refused.or(reid_model_error);
+        reid_running_model_id = extractor.model_id().to_owned();
         let hook = cloud_sighting::CloudEntitySightingHook::spawn(
             extractor,
             cloud_outbox.clone(),
@@ -1120,6 +1127,9 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
             nexus_pipeline::supervisor::SightingSchedulerConfig::default(),
         )
     };
+    if let Some(why) = &reid_model_error {
+        tracing::warn!(why, running = %reid_running_model_id, "the re-ID model that was set is not running");
+    }
 
     // M7 per-rule sink routing — the registry is the single live
     // source of "which sinks are configured". It is populated further
@@ -2062,6 +2072,8 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
         // every successful extract. Drive `/v1/admin/reid/status`.
         reid_config: Arc::new(cfg.reid.clone()),
         reid_models: Arc::new(reid_models),
+        reid_running_model_id: reid_running_model_id.into(),
+        reid_model_error: reid_model_error.map(Into::into),
         lan_proxy_enabled: cfg.lan_proxy.enabled,
         remote_access,
         reid_stats: reid_stats.clone(),
@@ -2693,7 +2705,7 @@ fn plate_models(pack: Option<&std::path::Path>) -> Option<(alpr_worker::PlateMod
 ///
 /// The mock's id is `mock_<model_id>`. `cloud_sighting::run_worker` skips
 /// the cloud publish for such an id, and
-/// [`admin_runtime::open_reid_extractor`] reads it as "refused".
+/// [`admin_runtime::open_reid_extractor`] reads it as "did not open".
 fn build_reid_extractor(
     cfg: &nexus_config::ReidConfig,
     #[cfg_attr(not(feature = "ort"), allow(unused_variables))]

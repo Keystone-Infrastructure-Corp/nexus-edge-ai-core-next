@@ -13,6 +13,8 @@ core you copy it to.
         --torchreid <dir with osnet.py and osnet_ain.py> \\
         --weights <dir with the osnet_ain_x1_0_msmt17* checkpoint>
 
+osnet_ain.py is executed: take it from a source you trust, and read it first.
+
 Output:
     models/osnet_ain_x1_0_256x128.onnx         (git-ignored, FP32)
     models/osnet_ain_x1_0_256x128.onnx.sha256
@@ -65,17 +67,20 @@ def main() -> int:
     with torch.no_grad():
         want = model(x).numpy()
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    torch.onnx.export(model, x, str(args.out), input_names=["images"], output_names=["embedding"],
+    part = args.out.with_name(args.out.name + ".part")  # renamed only once it passes the checks
+    torch.onnx.export(model, x, str(part), input_names=["images"], output_names=["embedding"],
                       opset_version=17, dynamo=False)
-    onnx.checker.check_model(onnx.load(str(args.out)))
+    onnx.checker.check_model(onnx.load(str(part)))
 
-    session = ort.InferenceSession(str(args.out), providers=["CPUExecutionProvider"])
+    session = ort.InferenceSession(str(part), providers=["CPUExecutionProvider"])
     shape = tuple(session.get_inputs()[0].shape)
     got = session.run(None, {"images": x.numpy()})[0]
     if shape != INPUT_SHAPE or got.shape != OUTPUT_SHAPE or not np.allclose(got, want, atol=1e-3):
+        part.unlink()
         raise SystemExit(f"export check failed: input {shape}, output {got.shape}, "
                          f"largest difference {np.abs(got - want).max() if got.shape == want.shape else 'n/a'}")
 
+    part.replace(args.out)
     sha = hashlib.sha256(args.out.read_bytes()).hexdigest()
     args.out.with_name(args.out.name + ".sha256").write_text(f"{sha}  {args.out.name}\n")
     print(f"wrote {args.out} ({args.out.stat().st_size / 1e6:.1f} MB), sha256 {sha}")

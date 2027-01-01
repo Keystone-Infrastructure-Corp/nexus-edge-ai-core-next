@@ -19,9 +19,7 @@
 #![allow(unsafe_code)]
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{sync_channel, RecvTimeoutError};
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use ndarray::Array4;
@@ -53,11 +51,11 @@ pub struct DinoV2Extractor {
 }
 
 impl DinoV2Extractor {
-    /// Open an ORT session and run one blank image through it, so a model
-    /// that does not match `input_w`, `input_h` and `expected_dim` is
-    /// refused here with [`ExtractorError::ModelLoad`]. That run is given
-    /// [`session_tuning::ACCELERATED_BUILD_TIMEOUT`], like the session
-    /// build, so a hung accelerator cannot stop the engine's boot.
+    /// Open an ORT session. A model whose declared shapes do not match
+    /// `input_w`, `input_h` and `expected_dim` is refused here with
+    /// [`ExtractorError::ModelLoad`]. Nothing is run: a first inference on a
+    /// stuck accelerator would hold up the engine's boot. A dimension the
+    /// model leaves dynamic is checked on the first real crop instead.
     ///
     /// * `model_path` — path to the ONNX, normally
     ///   `models/dinov2_s_224.onnx` resolved from the engine config.
@@ -83,20 +81,17 @@ impl DinoV2Extractor {
         ep_priority: &[String],
         tuning: SessionTuning,
     ) -> Result<Self, ExtractorError> {
-        let mut built = session_tuning::build_session(model_path, ep_priority, &tuning)
+        let built = session_tuning::build_session(model_path, ep_priority, &tuning)
             .map_err(ExtractorError::ModelLoad)?;
-        let blank = Array4::<f32>::zeros((1, 3, input_h as usize, input_w as usize));
-        let (built, ran) = run_within(session_tuning::ACCELERATED_BUILD_TIMEOUT, move || {
-            let ran = run_dinov2(&mut built.session, &blank, expected_dim);
-            (built, ran)
-        })
-        .map_err(|why| ExtractorError::ModelLoad(format!("{}: {why}", model_path.display())))?;
-        ran.map_err(|e| {
-            ExtractorError::ModelLoad(format!(
-                "{} does not take {input_w}x{input_h} input and return {expected_dim} values: {e}",
+        let shapes = built.session.declared_shapes();
+        if !shapes.as_ref().is_some_and(|(input, output)| {
+            shapes_fit(input, output, input_w, input_h, expected_dim)
+        }) {
+            return Err(ExtractorError::ModelLoad(format!(
+                "{} does not take {input_w}x{input_h} input and return {expected_dim} values; it declares {shapes:?}",
                 model_path.display()
-            ))
-        })?;
+            )));
+        }
         let model_id = model_id.into();
         info!(
             model = %model_path.display(),
@@ -120,27 +115,12 @@ impl DinoV2Extractor {
     }
 }
 
-/// Run `f` on its own thread and give up after `timeout`. The thread is
-/// abandoned, not cancelled: a provider stuck in an FFI call cannot be
-/// interrupted.
-fn run_within<T: Send + 'static>(
-    timeout: Duration,
-    f: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, String> {
-    let (tx, rx) = sync_channel(1);
-    std::thread::Builder::new()
-        .name("reid-first-run".to_owned())
-        .spawn(move || {
-            let _ = tx.send(f());
-        })
-        .map_err(|e| format!("could not start the first inference: {e}"))?;
-    rx.recv_timeout(timeout).map_err(|e| match e {
-        RecvTimeoutError::Timeout => format!(
-            "the first inference did not finish within {}s",
-            timeout.as_secs()
-        ),
-        RecvTimeoutError::Disconnected => "the first inference panicked".to_owned(),
-    })
+/// Whether a model's declared shapes are `[_, 3, h, w]` in and `dim` values
+/// out. `-1`, a dynamic dimension, fits anything.
+fn shapes_fit(input: &[i64], output: &[i64], w: u32, h: u32, dim: usize) -> bool {
+    let fits = |declared: i64, want: i64| declared < 0 || declared == want;
+    matches!(input, [_, c, ih, iw] if fits(*c, 3) && fits(*ih, h.into()) && fits(*iw, w.into()))
+        && output.last().is_some_and(|d| fits(*d, dim as i64))
 }
 
 #[async_trait]
@@ -616,21 +596,19 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    /// An accelerator that never returns from its first run must not hold up
-    /// the engine's boot.
     #[test]
-    fn a_first_run_that_hangs_is_abandoned_at_the_deadline() {
-        let started = std::time::Instant::now();
-        let got = run_within(std::time::Duration::from_millis(100), || {
-            std::thread::sleep(std::time::Duration::from_secs(20));
-        });
-        assert!(got.is_err(), "the hung run was waited for");
-        assert!(started.elapsed() < std::time::Duration::from_secs(10));
-
-        assert_eq!(
-            run_within(std::time::Duration::from_secs(30), || 7u8),
-            Ok(7)
+    fn declared_shapes_must_match_and_dynamic_dimensions_pass() {
+        let fit = |i: &[i64], o: &[i64]| shapes_fit(i, o, 128, 256, 512);
+        assert!(fit(&[1, 3, 256, 128], &[1, 512]));
+        assert!(fit(&[-1, 3, -1, -1], &[-1, -1]), "all dynamic");
+        assert!(fit(&[1, 3, 256, 128], &[1, 129, 512]), "token sequence");
+        assert!(
+            !fit(&[1, 3, 128, 256], &[1, 512]),
+            "width and height swapped"
         );
+        assert!(!fit(&[1, 3, 256, 128], &[1, 384]));
+        assert!(!fit(&[1, 3, 256, 128], &[]));
+        assert!(!fit(&[3, 256, 128], &[1, 512]));
     }
 
     #[test]

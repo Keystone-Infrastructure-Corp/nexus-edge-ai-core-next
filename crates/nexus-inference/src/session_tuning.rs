@@ -79,6 +79,7 @@ use std::time::Duration;
 
 use crate::execution_providers;
 use ort::session::{builder::GraphOptimizationLevel, Session, SessionInputs, SessionOutputs};
+use ort::value::Outlet;
 use parking_lot::{Mutex, MutexGuard};
 use tracing::{debug, error, warn};
 
@@ -301,8 +302,8 @@ fn lock_shared_webgpu_context(shared: bool) -> Option<MutexGuard<'static, ()>> {
 }
 
 /// An ORT [`Session`] that serialises itself against every other
-/// session on ORT's shared WebGPU context. It exposes `run` only and
-/// releases the session under the same lock, so no caller can reach
+/// session on ORT's shared WebGPU context. It exposes `run`
+/// and the declared shapes only, and releases the session under the same lock, so no caller can reach
 /// the underlying session without it. Don't keep an owned output past
 /// the `OrtSession`: it keeps the ORT session alive, and the final
 /// release would then happen outside the lock.
@@ -330,6 +331,15 @@ impl OrtSession {
             .as_mut()
             .expect("an OrtSession holds its session until it is dropped")
             .run(input_values)
+    }
+
+    /// The dimensions the model declares for its first input and first
+    /// output, `-1` where one is dynamic. `None` when either is missing or is
+    /// not a tensor. Reads metadata only: nothing runs on the provider.
+    pub fn declared_shapes(&self) -> Option<(Vec<i64>, Vec<i64>)> {
+        let session = self.session.as_ref()?;
+        let dims = |o: &[Outlet]| Some(o.first()?.dtype().tensor_shape()?.to_vec());
+        Some((dims(session.inputs())?, dims(session.outputs())?))
     }
 }
 

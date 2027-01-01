@@ -1743,9 +1743,9 @@ pub struct PutReidConfigOut {
     pub current_enabled: bool,
     /// The persisted state that takes effect at next restart.
     pub pending_enabled: bool,
-    /// The model running now.
+    /// As `model_id` in `GET /v1/admin/reid/status`.
     pub current_model_id: String,
-    /// The model the next restart will use.
+    /// The model the next restart will try.
     pub pending_model_id: String,
     pub restart_required: bool,
 }
@@ -1759,6 +1759,16 @@ pub async fn put_reid_config(
 ) -> Result<Json<PutReidConfigOut>, ApiError> {
     let current_enabled = s.reid_config.enabled;
     let new_enabled = req.enabled;
+    // Read before the write, so a failure here changes nothing.
+    let stored_model_id = read_stored_reid_model_id(&s.store)
+        .await
+        .map_err(|e| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("could not read the stored re-ID model: {e}"),
+            )
+        })?
+        .unwrap_or_else(|| s.reid_config.model_id.clone());
     let mut before = serde_json::json!({ "enabled": current_enabled });
     let mut after = serde_json::json!({ "enabled": new_enabled });
 
@@ -1783,7 +1793,7 @@ pub async fn put_reid_config(
                 ),
             ));
         }
-        before["model_id"] = serde_json::json!(s.reid_config.model_id);
+        before["model_id"] = serde_json::json!(stored_model_id);
         after["model_id"] = serde_json::json!(id);
     }
 
@@ -1833,16 +1843,11 @@ pub async fn put_reid_config(
         "admin set re-ID config; restart required to apply",
     );
 
-    let current_model_id = s.reid_config.model_id.clone();
-    let pending_model_id = read_stored_reid_model_id(&s.store)
-        .await
-        .unwrap_or_else(|| current_model_id.clone());
-
     Ok(Json(PutReidConfigOut {
         current_enabled,
         pending_enabled: new_enabled,
-        current_model_id,
-        pending_model_id,
+        current_model_id: s.reid_running_model_id.to_string(),
+        pending_model_id: req.model_id.unwrap_or(stored_model_id),
         restart_required: true,
     }))
 }
@@ -1917,43 +1922,30 @@ pub fn reid_model_files(toml: &ReidConfig) -> Vec<(ReidModel, PathBuf)> {
         .collect()
 }
 
-/// The operator's stored model choice. An unreadable row counts as none.
-pub(crate) async fn read_stored_reid_model_id(store: &Store) -> Option<String> {
-    match store.read_runtime_setting(KEY_REID_MODEL_ID).await {
-        Ok(row) => row.flatten(),
-        Err(e) => {
-            tracing::warn!(error = %e, "could not read reid_model_id from engine_runtime_settings; using nexus.toml");
-            None
-        }
-    }
-}
-
-/// Forget a stored model this core cannot run, so the status stops
-/// reporting it and the next boot does not try it again.
-async fn clear_stored_reid_model(store: &Store, stored: &str, why: &str) {
-    tracing::warn!(
-        stored,
-        why,
-        "the chosen re-ID model cannot run; clearing the choice and using nexus.toml",
-    );
-    if let Err(e) = store.write_runtime_setting(KEY_REID_MODEL_ID, None).await {
-        tracing::warn!(error = %e, "could not clear reid_model_id");
-    }
+/// The operator's stored model choice.
+pub(crate) async fn read_stored_reid_model_id(
+    store: &Store,
+) -> Result<Option<String>, nexus_store::StoreError> {
+    Ok(store
+        .read_runtime_setting(KEY_REID_MODEL_ID)
+        .await?
+        .flatten())
 }
 
 /// Apply the stored model over `nexus.toml`: `reid` then carries that
-/// model's id, dim and path. A choice that is unknown or whose file is gone
-/// is cleared instead. For a known model the dim always comes from the model
-/// table.
+/// model's id, dim and path. For a known model the dim always comes from
+/// the model table. Called from `main.rs` before `cfg.reid` is used or
+/// cloned.
 ///
 /// Returns the `nexus.toml` config when the stored model replaced it, for
-/// [`open_reid_extractor`] to fall back to. Called from `main.rs` before
-/// `cfg.reid` is used or cloned.
+/// [`open_reid_extractor`] to fall back to. `Err` says why a stored model
+/// cannot be used: `reid` keeps the `nexus.toml` model, and the choice stays
+/// stored so the next restart tries it again.
 pub async fn resolve_persisted_reid_model(
     store: &Store,
     reid: &mut ReidConfig,
     models: &[(ReidModel, PathBuf)],
-) -> Option<ReidConfig> {
+) -> Result<Option<ReidConfig>, String> {
     if let Some(model) = nexus_config::reid_model(&reid.model_id) {
         if reid.dim != model.dim {
             tracing::warn!(
@@ -1965,17 +1957,19 @@ pub async fn resolve_persisted_reid_model(
             reid.dim = model.dim;
         }
     }
-    let stored = read_stored_reid_model_id(store).await?;
+    let stored = match read_stored_reid_model_id(store).await {
+        Ok(Some(stored)) => stored,
+        Ok(None) => return Ok(None),
+        Err(e) => return Err(format!("The chosen re-ID model could not be read: {e}")),
+    };
     let Some((model, path)) = models.iter().find(|(m, _)| m.id == stored) else {
-        clear_stored_reid_model(store, &stored, "this engine does not know it").await;
-        return None;
+        return Err(format!("This engine does not know the model {stored}."));
     };
     if !path.is_file() {
-        clear_stored_reid_model(store, &stored, "its file is not on this core").await;
-        return None;
+        return Err(format!("The file for {stored} is not on this core."));
     }
     if model.id == reid.model_id {
-        return None;
+        return Ok(None);
     }
     tracing::warn!(
         stored,
@@ -1986,27 +1980,32 @@ pub async fn resolve_persisted_reid_model(
     reid.model_id = stored;
     reid.dim = model.dim;
     reid.model_path = Some(path.clone());
-    Some(toml)
+    Ok(Some(toml))
 }
 
 /// Open the extractor for `reid` with `build`, which answers with a mock
-/// when it refuses the model. When `reid` is a stored choice (`toml` is the
-/// config it replaced) and is refused, clear the choice and open `toml`
-/// instead, leaving `reid` describing the model that runs.
-pub async fn open_reid_extractor(
-    store: &Store,
+/// when it cannot open the model. When that happens to a stored choice
+/// (`toml` is the config it replaced), open `toml` instead and leave `reid`
+/// describing it. The second value says why `reid`'s model did not open.
+pub fn open_reid_extractor(
     reid: &mut ReidConfig,
     toml: Option<ReidConfig>,
     build: impl Fn(&ReidConfig) -> Arc<dyn Extractor>,
-) -> Arc<dyn Extractor> {
+) -> (Arc<dyn Extractor>, Option<String>) {
     let extractor = build(reid);
+    if extractor.model_id() == reid.model_id {
+        return (extractor, None);
+    }
+    let why = format!(
+        "{} could not be opened. The engine log has the reason.",
+        reid.model_id
+    );
     match toml {
-        Some(toml) if extractor.model_id() != reid.model_id => {
-            clear_stored_reid_model(store, &reid.model_id, "it was refused when opened").await;
+        Some(toml) => {
             *reid = toml;
-            build(reid)
+            (build(reid), Some(why))
         }
-        _ => extractor,
+        None => (extractor, Some(why)),
     }
 }
 
@@ -2316,7 +2315,7 @@ mod tests {
         let mut reid = toml.clone();
         let replaced = resolve_persisted_reid_model(&store, &mut reid, &models).await;
         assert_eq!((reid.model_id.as_str(), reid.dim), (DINO, 384));
-        assert_eq!(replaced, None, "nothing stored, nothing replaced");
+        assert_eq!(replaced, Ok(None), "nothing stored, nothing replaced");
 
         store
             .write_runtime_setting(KEY_REID_MODEL_ID, Some(OSNET))
@@ -2325,6 +2324,7 @@ mod tests {
         let mut reid = toml.clone();
         let replaced = resolve_persisted_reid_model(&store, &mut reid, &models)
             .await
+            .unwrap()
             .expect("the nexus.toml model is handed back for the fallback");
         assert_eq!((reid.model_id.as_str(), reid.dim), (OSNET, 512));
         assert_eq!(reid.model_path, Some(osnet_file));
@@ -2333,15 +2333,18 @@ mod tests {
         assert_eq!(stored_model(&store).await.as_deref(), Some(OSNET));
     }
 
-    /// A stored model this core cannot run must not stop re-ID or leave a
-    /// restart pending forever: the engine runs the `nexus.toml` model and
-    /// forgets the choice.
+    /// A stored model this core cannot run must not stop re-ID: the engine
+    /// runs the `nexus.toml` model and says why. The choice is kept, since
+    /// the file may only be late.
     #[tokio::test]
-    async fn unusable_stored_reid_model_is_cleared_and_nexus_toml_runs() {
+    async fn unusable_stored_reid_model_is_kept_and_nexus_toml_runs() {
         let dir = tempfile::tempdir().unwrap();
         let store = reid_test_store(dir.path()).await;
         let models = nexus_config::REID_MODELS.map(|m| (m, dir.path().join(m.file)));
-        for (stored, why) in [("osnet-x1.0-v1", "unknown"), (OSNET, "file gone")] {
+        for (stored, why) in [
+            ("osnet-x1.0-v1", "does not know"),
+            (OSNET, "not on this core"),
+        ] {
             store
                 .write_runtime_setting(KEY_REID_MODEL_ID, Some(stored))
                 .await
@@ -2349,17 +2352,16 @@ mod tests {
             let mut reid = ReidConfig::default();
             let replaced = resolve_persisted_reid_model(&store, &mut reid, &models).await;
             assert_eq!(reid, ReidConfig::default(), "{why}");
-            assert_eq!(replaced, None, "{why}");
-            assert_eq!(stored_model(&store).await, None, "{why}");
+            let said = replaced.unwrap_err();
+            assert!(said.contains(why) && said.contains(stored), "{said}");
+            assert_eq!(stored_model(&store).await.as_deref(), Some(stored), "{why}");
         }
     }
 
     /// A stored model refused when opened falls back the same way, and the
     /// running config then describes the model that did open.
-    #[tokio::test]
-    async fn stored_reid_model_refused_on_open_falls_back_to_nexus_toml() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = reid_test_store(dir.path()).await;
+    #[test]
+    fn reid_model_refused_on_open_falls_back_and_says_why() {
         let chosen = ReidConfig {
             model_id: OSNET.into(),
             dim: 512,
@@ -2367,42 +2369,38 @@ mod tests {
             ..Default::default()
         };
         // As `build_reid_extractor`: a refused model comes back as its mock.
-        let opens_only = |good: &'static str| {
-            move |c: &ReidConfig| -> Arc<dyn Extractor> {
+        // Returns the id that runs, the config it leaves, and why.
+        let open = |good: &'static str, toml: Option<ReidConfig>| {
+            let mut reid = chosen.clone();
+            let (x, why) = open_reid_extractor(&mut reid, toml, |c| {
                 let prefix = if c.model_id == good { "" } else { "mock_" };
                 Arc::new(nexus_reid::MockExtractor::with_config(
                     format!("{prefix}{}", c.model_id),
                     c.dim,
                 ))
-            }
+            });
+            (x.model_id().to_owned(), reid, why)
         };
+        let toml = ReidConfig::default;
 
-        store
-            .write_runtime_setting(KEY_REID_MODEL_ID, Some(OSNET))
-            .await
-            .unwrap();
-        let mut reid = chosen.clone();
-        let x = open_reid_extractor(
-            &store,
-            &mut reid,
-            Some(ReidConfig::default()),
-            opens_only(OSNET),
-        )
-        .await;
-        assert_eq!((x.model_id(), x.dim()), (OSNET, 512));
-        assert_eq!(reid, chosen);
-        assert_eq!(stored_model(&store).await.as_deref(), Some(OSNET));
+        assert_eq!(
+            open(OSNET, Some(toml())),
+            (OSNET.to_owned(), chosen.clone(), None)
+        );
 
-        let x = open_reid_extractor(
-            &store,
-            &mut reid,
-            Some(ReidConfig::default()),
-            opens_only(DINO),
-        )
-        .await;
-        assert_eq!((x.model_id(), x.dim()), (DINO, 384));
-        assert_eq!(reid, ReidConfig::default());
-        assert_eq!(stored_model(&store).await, None);
+        let (id, reid, why) = open(DINO, Some(toml()));
+        assert_eq!((id.as_str(), reid), (DINO, toml()));
+        assert!(why.unwrap().contains(OSNET));
+
+        // Neither opens: the mock is named, never the model it stands in for.
+        let (id, reid, why) = open("none", Some(toml()));
+        assert_eq!((id.as_str(), reid), ("mock_dinov2-s-v1", toml()));
+        assert!(why.unwrap().contains(OSNET));
+
+        // Nothing to fall back to.
+        let (id, _, why) = open("none", None);
+        assert_eq!(id, "mock_osnet-ain-x1.0-v1");
+        assert!(why.is_some());
     }
 
     #[test]

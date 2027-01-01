@@ -313,6 +313,11 @@ pub struct ApiState {
     /// [`crate::admin_runtime::reid_model_files`]. The list is fixed at boot;
     /// whether a file is present is checked on each request.
     pub reid_models: Arc<Vec<(nexus_config::ReidModel, PathBuf)>>,
+    /// The id of the extractor that opened at boot, `mock_…` when no model
+    /// could. With re-ID off nothing is opened and this is the model set.
+    pub reid_running_model_id: Arc<str>,
+    /// Why the model that should run at boot did not.
+    pub reid_model_error: Option<Arc<str>>,
     /// Phase 7.6.6 — whether the generic LAN device proxy
     /// (`POST /v1/admin/proxy`) is enabled. Sourced from
     /// `[lan_proxy] enabled` at boot; defaults `false` (the feature
@@ -434,8 +439,8 @@ pub fn router(state: ApiState) -> Router {
         // Wedge Phase 5.6 follow-up — re-ID master switch and model
         // writer. Restart-required (the worker's ORT session is built
         // once at boot); persists to `engine_runtime_settings`
-        // (`reid_enabled`, `reid_model_id`) and returns `{ restart_required: true }`. The cloud console
-        // reaches this via the generic `/admin/*` passthrough proxy,
+        // (`reid_enabled`, `reid_model_id`) and returns
+        // `{ restart_required: true }`. The cloud console reaches this via the generic `/admin/*` passthrough proxy,
         // so a human-initiated enable carries a verified actor_token.
         .route(
             "/v1/admin/reid/config",
@@ -6131,8 +6136,10 @@ async fn post_admin_sink_test(
 #[derive(Debug, serde::Serialize)]
 struct ReidStatusResp {
     enabled: bool,
+    /// The model running now, `mock_…` when none could be opened (nothing
+    /// is then sent to the cloud). With re-ID off, the model that is set.
     model_id: String,
-    /// Embedding dimension of the running model. The worker only publishes
+    /// Embedding dimension of that model. The worker only publishes
     /// snapshots whose extracted embedding length matches this
     /// value exactly — a mismatch drops the snapshot with a WARN
     /// and skips the `emit_count` bump.
@@ -6148,9 +6155,12 @@ struct ReidStatusResp {
     pending_enabled: Option<bool>,
     /// Every model the engine knows, in table order.
     models: Vec<ReidModelRow>,
-    /// The model the next restart will use, when the operator chose
-    /// one that is not running yet.
+    /// The model the next restart will try, when the operator chose one
+    /// that is not running.
     pending_model_id: Option<String>,
+    /// Why the model that should be running is not, in words for the
+    /// operator. Describes the last boot.
+    model_error: Option<String>,
     /// True when the switch or the model is pending, so the UI can
     /// render a "pending restart" banner without re-deriving it.
     restart_required: bool,
@@ -6178,7 +6188,9 @@ struct ReidCameraStatusRow {
     last_embedding_hex8: String,
 }
 
-async fn get_admin_reid_status(State(s): State<ApiState>) -> Json<ReidStatusResp> {
+async fn get_admin_reid_status(
+    State(s): State<ApiState>,
+) -> Result<Json<ReidStatusResp>, ApiError> {
     let cfg = s.reid_config.as_ref();
     let cameras = s
         .reid_stats
@@ -6196,17 +6208,24 @@ async fn get_admin_reid_status(State(s): State<ApiState>) -> Json<ReidStatusResp
     // toggled re-ID via `PUT /v1/admin/reid/config` and an engine
     // restart is needed to apply it. Mirrors the watermark/inference
     // `pending` computation in `admin_runtime`.
+    // A failed read is an error, not "nothing pending".
+    let unread = |e| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("could not read the stored re-ID settings: {e}"),
+        )
+    };
     let pending_enabled = s
         .store
         .read_runtime_setting(crate::admin_runtime::KEY_REID_ENABLED)
         .await
-        .ok()
-        .flatten()
+        .map_err(unread)?
         .flatten()
         .and_then(|raw| raw.trim().parse::<bool>().ok())
         .filter(|p| *p != cfg.enabled);
     let pending_model_id = crate::admin_runtime::read_stored_reid_model_id(&s.store)
         .await
+        .map_err(unread)?
         .filter(|id| *id != cfg.model_id);
     let models = s
         .reid_models
@@ -6217,9 +6236,9 @@ async fn get_admin_reid_status(State(s): State<ApiState>) -> Json<ReidStatusResp
             available: path.is_file(),
         })
         .collect();
-    Json(ReidStatusResp {
+    Ok(Json(ReidStatusResp {
         enabled: cfg.enabled,
-        model_id: cfg.model_id.clone(),
+        model_id: s.reid_running_model_id.to_string(),
         dim: cfg.dim,
         emit_interval_s: cfg.emit_interval_s,
         min_track_age_frames: cfg.min_track_age_frames,
@@ -6228,7 +6247,8 @@ async fn get_admin_reid_status(State(s): State<ApiState>) -> Json<ReidStatusResp
         pending_enabled,
         models,
         pending_model_id,
-    })
+        model_error: s.reid_model_error.as_deref().map(str::to_owned),
+    }))
 }
 
 /// Backend-handle validator shared between `put_storage_backend`'s
@@ -6926,6 +6946,8 @@ pub(crate) mod tests {
             reid_models: Arc::new(crate::admin_runtime::reid_model_files(
                 &nexus_config::ReidConfig::default(),
             )),
+            reid_running_model_id: nexus_config::REID_MODELS[0].id.into(),
+            reid_model_error: None,
             // Phase 7.6.6 — enabled in the test router so the LAN-proxy
             // route tests exercise the real handler; the default-off
             // behaviour is pinned by the nexus-config default test.
@@ -9926,6 +9948,7 @@ pub(crate) mod tests {
             ])
         );
         assert_eq!(s["pending_model_id"], json!(null));
+        assert_eq!(s["model_error"], json!(null));
         assert_eq!(s["restart_required"], json!(false));
 
         // Both refusals say what is wrong and write nothing.
@@ -9972,6 +9995,17 @@ pub(crate) mod tests {
         assert_eq!(s["pending_model_id"], json!(OSNET));
         assert_eq!(s["restart_required"], json!(true));
 
+        // Taking the choice back is on record as a change, not as DINO to DINO.
+        for id in [DINO, OSNET] {
+            std::fs::write(dir.path().join("dinov2_s_224.onnx"), b"x").unwrap();
+            let (code, _) = put(json!({ "enabled": false, "model_id": id })).await;
+            assert_eq!(code, StatusCode::OK);
+        }
+        assert!(audits().await.contains(&(
+            json!({ "enabled": false, "model_id": OSNET }),
+            json!({ "enabled": false, "model_id": DINO }),
+        )));
+
         // No `model_id`: the stored model stays, and the audit omits it.
         let (code, body) = put(json!({ "enabled": true })).await;
         assert_eq!(code, StatusCode::OK);
@@ -9984,6 +10018,42 @@ pub(crate) mod tests {
         assert!(audits()
             .await
             .contains(&(json!({ "enabled": false }), json!({ "enabled": true }))));
+    }
+
+    /// When the chosen model did not open at boot the status names what runs
+    /// in its place, why, and that a restart will try the choice again.
+    #[tokio::test]
+    async fn reid_status_names_what_runs_when_the_choice_did_not_open() {
+        const ADMIN_SECRET: &[u8] = b"reid-model-error-secret-abc";
+        let (mut state, store, _dir, _reg, _bus) = build_test_state(Some(ADMIN_SECRET)).await;
+        state.reid_running_model_id = "mock_dinov2-s-v1".into();
+        state.reid_model_error = Some("osnet-ain-x1.0-v1 could not be opened.".into());
+        store
+            .write_runtime_setting(
+                crate::admin_runtime::KEY_REID_MODEL_ID,
+                Some("osnet-ain-x1.0-v1"),
+            )
+            .await
+            .unwrap();
+        let mut req = Request::builder()
+            .uri("/api/v1/admin/reid/status")
+            .header(
+                "authorization",
+                format!("Bearer {}", sign_admin_jwt(ADMIN_SECRET)),
+            )
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(loopback_peer()));
+        let res = super::router(state).oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["model_id"], "mock_dinov2-s-v1");
+        assert_eq!(v["model_error"], "osnet-ain-x1.0-v1 could not be opened.");
+        assert_eq!(v["pending_model_id"], "osnet-ain-x1.0-v1");
+        assert_eq!(v["restart_required"], true);
     }
 
     /// The critical at-rest test: PUT a cloud backend with a

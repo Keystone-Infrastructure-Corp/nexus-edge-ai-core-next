@@ -259,7 +259,7 @@ impl CloudEntitySightingHook {
     /// dimension to disable that floor. The floor applies to the
     /// source bbox dims (pre-resize), not to the fixed-size crop
     /// — a 30×60 bbox is dropped even though the resulting crop
-    /// is always 224×224.
+    /// is always the model's input size.
     #[must_use]
     pub fn spawn(
         extractor: Arc<dyn Extractor>,
@@ -583,7 +583,7 @@ async fn extract_projection(
     // observe the same drop policy). The floor is checked against
     // the ORIGINAL bbox in supervisor-frame pixels, not the
     // fixed-size crop — a 30×60 source bbox must still be dropped
-    // even though the cropped buffer is always 224×224.
+    // even though the cropped buffer is always the model's input size.
     if min_crop_w_px > 0 || min_crop_h_px > 0 {
         let w = snapshot.bbox.width().max(0.0).round() as u32;
         let h = snapshot.bbox.height().max(0.0).round() as u32;
