@@ -452,7 +452,8 @@ pub fn build_diag_ready_envelope(
 /// # Wire-shape invariants
 ///
 /// * `embedding_model` MUST match the cloud's allowlist
-///   (`dinov2-s-v1`, `osnet-ain-x1.0-v1`). Anything else is
+///   (`dinov2-s-v1`; `osnet-ain-x1.0-v1` once the cloud adds it).
+///   Anything else is
 ///   rejected by the gateway with `embedding_model_unknown`; mock
 ///   model ids (e.g. `mock_dinov2_s_224` produced by
 ///   [`nexus_reid::MockExtractor::default`]) should NOT be published

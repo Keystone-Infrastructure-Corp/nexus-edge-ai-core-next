@@ -403,11 +403,12 @@ capacity = 1024
 # Disabled by default. When enabled the per-camera supervisor emits
 # an `entity_sighting` envelope per stable track (first sighting +
 # every `emit_interval_s` thereafter) carrying an appearance
-# embedding. Cloud-side allowlist accepts ONLY `dinov2-s-v1` or
-# `osnet-ain-x1.0-v1`; with any other `model_id`, no model file, or no
-# `ort` cargo feature the engine runs a `MockExtractor` and SKIPS the
-# cloud publish entirely (logged at debug). Both are body-appearance
-# models: no face-recognition model can be selected.
+# embedding. `model_id` is `dinov2-s-v1` or `osnet-ain-x1.0-v1`; with
+# any other id, no model file, or no `ort` cargo feature the engine runs
+# a `MockExtractor` and SKIPS the cloud publish entirely (logged at
+# debug). Both are body-appearance models: no face-recognition model can
+# be selected. A cloud that does not accept a model's id yet rejects its
+# sightings, so check before choosing `osnet-ain-x1.0-v1`.
 #
 # A switch or model chosen in the console or local admin API is stored
 # on the core and wins over `enabled` and `model_id` here.

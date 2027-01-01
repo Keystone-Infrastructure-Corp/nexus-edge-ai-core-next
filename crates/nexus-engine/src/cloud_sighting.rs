@@ -24,8 +24,8 @@
 //! ### Cloud-allowlist gate
 //!
 //! The cloud's edge-gateway rejects any `embedding_model` not in
-//! `('dinov2-s-v1', 'osnet-ain-x1.0-v1')`, the ids in
-//! [`nexus_config::REID_MODELS`].
+//! its allowlist: `dinov2-s-v1` today, `osnet-ain-x1.0-v1` once the
+//! cloud adds it.
 //! When the configured extractor's `model_id` starts with `"mock_"`
 //! we treat this as a dev-mode round-trip test and skip the cloud
 //! publish entirely (just log at debug). That lets a developer run
