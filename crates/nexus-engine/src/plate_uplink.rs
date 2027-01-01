@@ -4,7 +4,7 @@
 //! previous org's rows and prunes it, connected or not, before it sends.
 //!
 //! It sends only while the cloud advertises `plate_sighting_batch` and the
-//! tunnel is up. What the cloud answers for a final also settles the plate crop
+//! tunnel is up. What the cloud answers for a final also settles the images
 //! held for that sighting (SPEC-254), which [`PlateCrops`] uploads in a task of
 //! its own. Logs carry counts and the wire's fixed reason words, never a
 //! token or a sealed value.

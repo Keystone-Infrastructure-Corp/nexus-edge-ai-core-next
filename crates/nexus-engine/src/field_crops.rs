@@ -24,13 +24,13 @@ use crate::plate_key::PlateKeyStore;
 
 /// Crops waiting for the sender; one that finds the queue full is dropped.
 const QUEUE_CROPS: usize = 16;
-/// The largest JPEG sent.
-const MAX_JPEG_BYTES: usize = 30_000;
+/// The largest JPEG of a plate.
+pub const MAX_JPEG_BYTES: usize = 30_000;
 /// How long the gateway is not asked again after it gave no URL.
 const REFUSED_FOR: Duration = Duration::from_secs(60 * 60);
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The pixels of one plate, packed RGB24. No `Debug`: nothing may print them.
+/// The pixels of one plate or vehicle, packed RGB24. No `Debug`: nothing may print them.
 pub struct Crop {
     pub rgb: Vec<u8>,
     pub width: u32,
@@ -112,7 +112,7 @@ impl FieldCrops {
             {
                 continue;
             }
-            let Some(jpeg) = encode(&crop) else {
+            let Some(jpeg) = encode(&crop, MAX_JPEG_BYTES) else {
                 debug!("alpr: a field crop that makes no small JPEG was dropped");
                 continue;
             };
@@ -149,12 +149,12 @@ pub fn blob_client() -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder().timeout(UPLOAD_TIMEOUT).build()
 }
 
-/// The crop as a JPEG of at most [`MAX_JPEG_BYTES`].
-pub fn encode(crop: &Crop) -> Option<Vec<u8>> {
+/// The crop as a JPEG of at most `max_bytes`.
+pub fn encode(crop: &Crop, max_bytes: usize) -> Option<Vec<u8>> {
     [90, 60]
         .into_iter()
         .filter_map(|quality| encode_rgb24(&crop.rgb, crop.width, crop.height, quality).ok())
-        .find(|jpeg| jpeg.len() <= MAX_JPEG_BYTES)
+        .find(|jpeg| jpeg.len() <= max_bytes)
 }
 
 #[cfg(test)]
@@ -221,9 +221,16 @@ pub(crate) mod tests {
         }
     }
 
-    /// Answers a URL request with the URL of a `.{ext}` blob at `base`.
+    /// Answers a URL request with the URL of a `.{ext}` blob at `base`; a
+    /// vehicle image's has its own name.
     fn sign(base: &str, req: &Request, ext: &str) -> ResponseTemplate {
-        let url = format!("{base}/crops/{}.{ext}", crop_id(req));
+        let body: serde_json::Value = req.body_json().unwrap();
+        let class = if body["blob"] == "vehicle" {
+            "-vehicle"
+        } else {
+            ""
+        };
+        let url = format!("{base}/crops/{}{class}.{ext}", crop_id(req));
         ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "url": format!("{url}?sv=fake&sig={SIGNATURE}"),
             "blob_url_unsigned": url,

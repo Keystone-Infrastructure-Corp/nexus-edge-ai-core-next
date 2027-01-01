@@ -1,12 +1,17 @@
-//! SPEC-254: plate crops. One small JPEG of a live camera's plate leaves the
-//! box under the id of its sighting, for a blob the cloud names, once the cloud
-//! said that it stored that sighting's final and that it takes plate crops.
+//! SPEC-254: plate crops. One small JPEG of a live camera's plate, and one of
+//! the vehicle on the same frame, leave the box under the id of their sighting,
+//! each for a blob the cloud names, once the cloud said that it stored that
+//! sighting's final and that it takes plate crops.
 //!
-//! The plate worker hands a crop over at the final, and the plate uplink says
-//! what the cloud answered for the sighting. The sighting id and the pixels are
-//! all that leaves: no text, token, camera or time goes with them. Crops live
-//! in memory only, at most [`MAX_HELD`] and none past [`HELD_FOR`]. Each gets
-//! one try: in an outage it is gone. Logs carry fixed texts and totals only.
+//! The plate worker hands a crop over at the final, its vehicle image with it,
+//! and the plate uplink says what the cloud answered for the sighting. The
+//! sighting id and the pixels are all that leaves: no text, token, camera or
+//! time goes with them. Crops live in memory only, at most [`MAX_HELD`] and none
+//! past [`HELD_FOR`]. Each image gets one try, whatever becomes of the other: in
+//! an outage it is gone. Once an upload of a sighting began, no image of a
+//! later final of it is sent, so that the two in the cloud are always of one
+//! moment. A cloud that does not know vehicle images refuses their
+//! upload URL. Logs carry fixed texts and totals only.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,13 +31,23 @@ use crate::field_crops::{blob_client, FieldCrops};
 const MAX_HELD: usize = 64;
 /// How long a crop is held, its upload included.
 const HELD_FOR: Duration = Duration::from_secs(15 * 60);
+/// Sightings remembered as sent: far more than a box reads in the minutes in
+/// which one can be reopened.
+const MAX_SENT: usize = 4096;
+
+/// One image of a sighting, cut from the frame its plate was read on. No
+/// `Debug`: nothing may print it.
+pub enum Jpeg {
+    Plate(Vec<u8>),
+    Vehicle(Vec<u8>),
+}
 
 /// No `Debug`: nothing may print it.
 struct Held {
     id: String,
-    /// Of the final it was cut for.
+    /// Of the final it was handed over at.
     revision: u64,
-    jpeg: Vec<u8>,
+    jpegs: Vec<Jpeg>,
     since: Instant,
     /// The [`FieldCrops::enrolment`] it was cut under.
     enrolment: u64,
@@ -55,8 +70,11 @@ pub struct PlateCrops {
     field: Arc<FieldCrops>,
     /// Oldest first.
     held: Mutex<VecDeque<Held>>,
+    /// The sightings of which an upload began, oldest first.
+    sent: Mutex<VecDeque<String>>,
     /// A held crop's sighting was stored.
     wake: Notify,
+    /// Images, of either kind.
     dropped: AtomicU64,
 }
 
@@ -65,33 +83,34 @@ impl PlateCrops {
         Arc::new(Self {
             field,
             held: Mutex::default(),
+            sent: Mutex::default(),
             wake: Notify::new(),
             dropped: AtomicU64::new(0),
         })
     }
 
-    /// Holds the JPEG of a sighting's plate, over the one held for the same
-    /// sighting; never waits. A full holder drops its oldest: then the count of
-    /// all crops dropped, for the caller to log.
+    /// Holds the images of a sighting, over those held for the same sighting;
+    /// never waits. A full holder drops its oldest: then the count of all
+    /// images dropped, for the caller to log.
     pub fn hold(
         &self,
         sighting_id: String,
         revision: u64,
-        jpeg: Vec<u8>,
+        jpegs: Vec<Jpeg>,
         enrolment: u64,
     ) -> Option<u64> {
         let mut held = self.held.lock();
         held.retain(|h| h.id != sighting_id);
-        let oldest = (held.len() >= MAX_HELD).then(|| held.pop_front());
+        let oldest = (held.len() >= MAX_HELD).then(|| held.pop_front()).flatten();
         held.push_back(Held {
             id: sighting_id,
             revision,
-            jpeg,
+            jpegs,
             since: Instant::now(),
             enrolment,
             stored: false,
         });
-        oldest.map(|_| self.count_dropped(1))
+        oldest.map(|h| self.count_dropped(h.jpegs.len()))
     }
 
     /// The cloud stored the sighting's final: its crop, if held, is sent.
@@ -108,10 +127,10 @@ impl PlateCrops {
         let found = {
             let mut held = self.held.lock();
             let at = held.iter().position(|h| h.is_of(sighting_id, revision));
-            at.and_then(|at| held.remove(at)).is_some()
+            at.and_then(|at| held.remove(at))
         };
-        if found {
-            let total = self.count_dropped(1);
+        if let Some(crop) = found {
+            let total = self.count_dropped(crop.jpegs.len());
             debug!(
                 total,
                 "alpr: a plate crop the cloud does not take was dropped"
@@ -140,8 +159,8 @@ impl PlateCrops {
         let (expired, oldest) = {
             let mut held = self.held.lock();
             let expired = held.partition_point(|h| now - h.since >= HELD_FOR);
-            held.drain(..expired);
-            (expired as u64, held.front().map(|h| h.since))
+            let expired: usize = held.drain(..expired).map(|h| h.jpegs.len()).sum();
+            (expired, held.front().map(|h| h.since))
         };
         if expired > 0 {
             let total = self.count_dropped(expired);
@@ -160,11 +179,26 @@ impl PlateCrops {
                 self.wake.notified().await;
                 continue;
             };
-            let sent = self.send(outbox, &blobs, &crop);
-            if tokio::time::timeout_at(crop.since + HELD_FOR, sent).await != Ok(true) {
-                let total = self.count_dropped(1);
-                debug!(total, "alpr: a plate crop was not uploaded and is dropped");
+            if self.sent.lock().contains(&crop.id) {
+                let total = self.count_dropped(crop.jpegs.len());
+                debug!(
+                    total,
+                    "alpr: later images of a sighting already sent were dropped"
+                );
+                continue;
             }
+            // Side by side: one that hangs does not use up the other's time.
+            futures::future::join_all(crop.jpegs.iter().map(|jpeg| async {
+                let sent = self.send(outbox, &blobs, &crop, jpeg);
+                if tokio::time::timeout_at(crop.since + HELD_FOR, sent).await != Ok(true) {
+                    let total = self.count_dropped(1);
+                    debug!(
+                        total,
+                        "alpr: a plate or vehicle image was not uploaded and is dropped"
+                    );
+                }
+            }))
+            .await;
         }
     }
 
@@ -176,7 +210,13 @@ impl PlateCrops {
     }
 
     /// One try. Its errors quote URLs and bodies, so they end here.
-    async fn send(&self, outbox: &TunnelOutbox, blobs: &reqwest::Client, crop: &Held) -> bool {
+    async fn send(
+        &self,
+        outbox: &TunnelOutbox,
+        blobs: &reqwest::Client,
+        crop: &Held,
+        jpeg: &Jpeg,
+    ) -> bool {
         let current = || self.field.enrolment() == Some(crop.enrolment);
         let Some(issuer) = self.field.issuer().filter(|_| current()) else {
             return false;
@@ -185,15 +225,34 @@ impl PlateCrops {
         if !outbox.supports(cloud_capabilities::ALERT_PLATE_SIGHTING_ID) {
             return false;
         }
-        let Ok(sas) = issuer.issue_plate_put(&crop.id).await else {
+        let (sas, jpeg) = match jpeg {
+            Jpeg::Plate(jpeg) => (issuer.issue_plate_put(&crop.id).await, jpeg),
+            Jpeg::Vehicle(jpeg) => (issuer.issue_vehicle_put(&crop.id).await, jpeg),
+        };
+        let Ok(sas) = sas else {
             return false;
         };
-        current() && put_jpeg_to_sas(blobs, &sas.url, &crop.jpeg).await.is_ok()
+        if !current() {
+            return false;
+        }
+        self.remember_sent(&crop.id);
+        put_jpeg_to_sas(blobs, &sas.url, jpeg).await.is_ok()
     }
 
-    /// The count of all crops dropped, these `n` included.
-    fn count_dropped(&self, n: u64) -> u64 {
-        self.dropped.fetch_add(n, Ordering::Relaxed) + n
+    /// Called before the upload, which can land although it seems to fail.
+    fn remember_sent(&self, id: &str) {
+        let mut sent = self.sent.lock();
+        if !sent.iter().any(|s| s == id) {
+            if sent.len() >= MAX_SENT {
+                sent.pop_front();
+            }
+            sent.push_back(id.to_string());
+        }
+    }
+
+    /// The count of all images dropped, these `n` included.
+    fn count_dropped(&self, n: usize) -> u64 {
+        self.dropped.fetch_add(n as u64, Ordering::Relaxed) + n as u64
     }
 }
 
@@ -211,6 +270,18 @@ pub(crate) mod tests {
     pub(crate) fn held(crops: &PlateCrops) -> Vec<(String, bool)> {
         let held = crops.held.lock();
         held.iter().map(|h| (h.id.clone(), h.stored)).collect()
+    }
+
+    /// The class and bytes of each image held for `id`.
+    pub(crate) fn images(crops: &PlateCrops, id: &str) -> Vec<(&'static str, Vec<u8>)> {
+        let held = crops.held.lock();
+        let of = held.iter().filter(|h| h.id == id);
+        of.flat_map(|h| &h.jpegs)
+            .map(|jpeg| match jpeg {
+                Jpeg::Plate(jpeg) => ("plate", jpeg.clone()),
+                Jpeg::Vehicle(jpeg) => ("vehicle", jpeg.clone()),
+            })
+            .collect()
     }
 
     pub(crate) fn dropped(crops: &PlateCrops) -> u64 {
@@ -266,7 +337,15 @@ pub(crate) mod tests {
         /// Hands over the crop of `id` under the enrolment now.
         fn hold(&self, id: &str) -> Option<u64> {
             let enrolment = self.crops.field.enrolment().expect("an enrolment");
-            self.crops.hold(id.into(), 2, jpeg(id), enrolment)
+            let plate = vec![Jpeg::Plate(jpeg(id))];
+            self.crops.hold(id.into(), 2, plate, enrolment)
+        }
+
+        /// The same with a vehicle image beside it.
+        fn hold_both(&self, id: &str) -> Option<u64> {
+            let enrolment = self.crops.field.enrolment().expect("an enrolment");
+            let both = vec![Jpeg::Plate(jpeg(id)), Jpeg::Vehicle(vehicle_jpeg(id))];
+            self.crops.hold(id.into(), 2, both, enrolment)
         }
 
         /// The same for a sighting the cloud then stored.
@@ -279,6 +358,18 @@ pub(crate) mod tests {
     /// What is held as the JPEG of `id`; its bytes are not looked at.
     fn jpeg(id: &str) -> Vec<u8> {
         format!("the jpeg of {id}").into_bytes()
+    }
+
+    fn vehicle_jpeg(id: &str) -> Vec<u8> {
+        format!("the vehicle jpeg of {id}").into_bytes()
+    }
+
+    /// The path and body of each upload, in the order of the paths.
+    fn uploads(cloud: &Cloud) -> Vec<(String, Vec<u8>)> {
+        let puts = cloud.sent("PUT").into_iter();
+        let mut puts: Vec<_> = puts.map(|p| (p.url.path().to_string(), p.body)).collect();
+        puts.sort();
+        puts
     }
 
     fn ids(reqs: &[Request]) -> Vec<String> {
@@ -313,6 +404,153 @@ pub(crate) mod tests {
             assert!(put.body == jpeg(id));
         }
         assert_eq!((held(&rig.crops), dropped(&rig.crops)), (vec![], 0));
+    }
+
+    #[tokio::test]
+    async fn both_images_of_a_sighting_are_uploaded_once_each_in_their_own_class() {
+        let cloud = Cloud::start(grant).await;
+        let rig = Rig::running(&cloud);
+        rig.hold_both("a");
+        rig.crops.stored("a", 2);
+        cloud.until_sent("PUT", 2).await;
+        // Said again: both are gone, and the next one's follow alone.
+        rig.crops.stored("a", 2);
+        rig.hold_stored("b");
+        cloud.until_sent("PUT", 3).await;
+        let mut asked: Vec<serde_json::Value> = cloud
+            .sent("POST")
+            .iter()
+            .map(|post| post.body_json().unwrap())
+            .collect();
+        asked.sort_by_key(ToString::to_string);
+        let want = [("plate", "a"), ("plate", "b"), ("vehicle", "a")];
+        let want =
+            want.map(|(c, id)| serde_json::json!({"edge_clip_id": id, "kind": "put", "blob": c}));
+        assert_eq!(asked, want);
+        assert_eq!(
+            uploads(&cloud),
+            [
+                ("/crops/a-vehicle.jpg".to_string(), vehicle_jpeg("a")),
+                ("/crops/a.jpg".to_string(), jpeg("a")),
+                ("/crops/b.jpg".to_string(), jpeg("b")),
+            ]
+        );
+        assert_eq!((held(&rig.crops), dropped(&rig.crops)), (vec![], 0));
+    }
+
+    /// A refusal is also what a cloud without the vehicle class answers.
+    #[tokio::test]
+    async fn one_image_that_fails_or_hangs_does_not_stop_the_other() {
+        const PLATE: &str = "/crops/a.jpg";
+        const VEHICLE: &str = "/crops/a-vehicle.jpg";
+        for (failing, other) in [(PLATE, VEHICLE), (VEHICLE, PLATE)] {
+            for (method, hangs) in [
+                ("POST", false),
+                ("PUT", false),
+                ("POST", true),
+                ("PUT", true),
+            ] {
+                let cloud = Cloud::start(move |base, before, req| {
+                    let answer = grant(base, before, req);
+                    let path = if req.method == "POST" {
+                        let body: serde_json::Value = req.body_json().unwrap();
+                        let vehicle = body["blob"] == "vehicle";
+                        let suffix = if vehicle { "-vehicle" } else { "" };
+                        format!("/crops/{}{suffix}.jpg", crop_id(req))
+                    } else {
+                        req.url.path().to_string()
+                    };
+                    if req.method != method || path != failing {
+                        answer
+                    } else if hangs {
+                        answer.set_delay(Duration::from_secs(3600))
+                    } else {
+                        ResponseTemplate::new(403)
+                    }
+                })
+                .await;
+                let name = format!("{failing} {method} hangs {hangs}");
+                let uploaded = |path: &str| uploads(&cloud).iter().any(|(p, _)| p == path);
+                let rig = Rig::running(&cloud);
+                rig.hold_both("a");
+                rig.crops.stored("a", 2);
+                until(&name, || uploaded(other)).await;
+                if hangs {
+                    continue;
+                }
+                until(&name, || dropped(&rig.crops) == 1).await;
+                rig.hold_stored("b");
+                until(&name, || uploaded("/crops/b.jpg")).await;
+                // No second try of either.
+                assert_eq!(cloud.sent("POST").len(), 3, "{name}");
+                assert_eq!(dropped(&rig.crops), 1, "{name}");
+            }
+        }
+    }
+
+    /// Images of a later final would go over the earlier ones, and one that is
+    /// missing or fails would leave two moments side by side in the cloud.
+    #[tokio::test]
+    async fn a_reopened_sighting_whose_images_went_out_sends_no_others() {
+        let cloud = Cloud::start(grant).await;
+        let rig = Rig::running(&cloud);
+        rig.hold_both("a");
+        rig.crops.stored("a", 2);
+        cloud.until_sent("PUT", 2).await;
+        let later = vec![Jpeg::Plate(b"later".to_vec())];
+        rig.crops.hold("a".into(), 4, later, 0);
+        rig.crops.stored("a", 4);
+        rig.hold_stored("b");
+        cloud.until_sent("PUT", 3).await;
+        let paths: Vec<_> = uploads(&cloud).into_iter().map(|(path, _)| path).collect();
+        assert_eq!(
+            paths,
+            ["/crops/a-vehicle.jpg", "/crops/a.jpg", "/crops/b.jpg"]
+        );
+        assert_eq!(cloud.sent("POST").len(), 3);
+        assert_eq!(dropped(&rig.crops), 1);
+    }
+
+    #[tokio::test]
+    async fn a_reopened_sighting_whose_images_got_no_url_sends_its_later_ones() {
+        let cloud = Cloud::start(|base, before, req| {
+            if req.method == "POST" && before < 2 {
+                return ResponseTemplate::new(503);
+            }
+            grant(base, before, req)
+        })
+        .await;
+        let rig = Rig::running(&cloud);
+        rig.hold_both("a");
+        rig.crops.stored("a", 2);
+        until("both to be dropped", || dropped(&rig.crops) == 2).await;
+        rig.hold_both("a");
+        rig.crops.stored("a", 2);
+        cloud.until_sent("PUT", 2).await;
+        assert_eq!(uploads(&cloud).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn both_images_of_a_sighting_take_one_of_the_64_places_and_go_together() {
+        let cloud = Cloud::start(grant).await;
+        let rig = Rig::new(&cloud);
+        for n in 0..64 {
+            assert_eq!(rig.hold_both(&n.to_string()), None);
+        }
+        assert_eq!(held(&rig.crops).len(), 64);
+        // Two images are dropped with the oldest, and with each after it.
+        assert_eq!(rig.hold("64"), Some(2));
+        rig.crops.discard("1", 2);
+        assert_eq!(dropped(&rig.crops), 4);
+        rig.crops.discard("64", 2);
+        assert_eq!(dropped(&rig.crops), 5);
+        tokio::time::pause();
+        tokio::time::advance(HELD_FOR).await;
+        rig.crops.drop_expired();
+        assert_eq!(
+            (held(&rig.crops), dropped(&rig.crops)),
+            (vec![], 5 + 62 * 2)
+        );
     }
 
     #[tokio::test]
@@ -393,7 +631,8 @@ pub(crate) mod tests {
         let rig = Rig::new(&cloud);
         rig.hold_stored("a");
         rig.hold("b");
-        rig.crops.hold("a".into(), 4, b"later".to_vec(), 0);
+        let later = vec![Jpeg::Plate(b"later".to_vec())];
+        rig.crops.hold("a".into(), 4, later, 0);
         assert_eq!(
             held(&rig.crops),
             [("b".to_string(), false), ("a".to_string(), false)]
