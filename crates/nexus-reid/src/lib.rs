@@ -11,8 +11,8 @@
 //! [`docs/product/WEDGE_PLAN.md`](../../../nexus-cloud-console/docs/product/WEDGE_PLAN.md):
 //!
 //! 1. **Appearance embeddings only.** DINOv2-S (default) or
-//!    OSNet-x1.0 (opt-in). Output dim = 384 for DINOv2-S, 512 for
-//!    OSNet. The extractor MUST NOT load a face-recognition encoder
+//!    OSNet-AIN x1.0 (opt-in). Output dim = 384 for DINOv2-S, 512 for
+//!    OSNet-AIN. The extractor MUST NOT load a face-recognition encoder
 //!    — the [`xtask check-models`](../../xtask/README.md) gate
 //!    rejects any model whose id or artifact path matches a face-rec
 //!    brand substring (AdaFace, ArcFace, InsightFace, …) at build time.
@@ -38,10 +38,9 @@
 //!   without the `ort` feature.
 //! * [`crop_and_resize`] + [`apply_imagenet_normalize`] +
 //!   [`l2_normalise_mut`] — pre/postprocessing primitives. Public so
-//!   the future ORT extractor (and the integration tests that ship
-//!   alongside the model in Phase 5.6 4c) can reuse them.
-//! * [`ort_dinov2::DinoV2Extractor`] — ORT-backed implementation,
-//!   compiled only with the `ort` feature.
+//!   the ORT extractor and the integration tests can reuse them.
+//! * [`ort_dinov2::DinoV2Extractor`] — ORT-backed implementation for
+//!   both models, compiled only with the `ort` feature.
 
 #![deny(unsafe_code)]
 
@@ -62,13 +61,13 @@ pub mod ort_dinov2;
 /// Fixed-dimension L2-normalised appearance embedding.
 ///
 /// `dim` is determined by the extractor backend — DINOv2-S returns
-/// 384, OSNet-x1.0 returns 512. Callers MUST treat the dimension as
+/// 384, OSNet-AIN x1.0 returns 512. Callers MUST treat the dimension as
 /// opaque and key cross-camera comparisons on the producer
 /// [`Embedding::model_id`] so a manifest swap can't accidentally
 /// compare embeddings from incompatible models.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Embedding {
-    /// Producer's `models-manifest.json` `id` (e.g. `"dinov2_s_224"`).
+    /// Producer's wire model id (e.g. `"dinov2-s-v1"`).
     pub model_id: String,
     /// Embedding dimension (`vec.len()`). Stored explicitly so wire
     /// envelopes carry it without a sentinel.
@@ -129,7 +128,8 @@ pub enum ExtractorError {
     },
 
     /// ONNX session-init failure (file missing, schema mismatch,
-    /// unsupported op). Only constructed by `ort_dinov2`.
+    /// unsupported op, or not the input size and dimension asked for).
+    /// Only constructed by `ort_dinov2`.
     #[error("ONNX model load failed: {0}")]
     ModelLoad(String),
 
@@ -170,9 +170,8 @@ pub trait Extractor: Send + Sync {
     ///
     /// The default impl loops over [`Extractor::extract`] so
     /// existing extractors stay correct without code changes;
-    /// [`ort_dinov2::DinoV2Extractor`] overrides this to stack the
-    /// inputs into a single `[B, 3, 224, 224]` ORT call, amortising
-    /// the per-call session overhead across `B` inferences.
+    /// [`ort_dinov2::DinoV2Extractor`] overrides this to embed
+    /// the whole batch under one session lock.
     ///
     /// Errors are per-item, not whole-batch: a pre-process failure
     /// on item 3 must not poison items 0..2 or 4..N. If the entire
@@ -197,10 +196,8 @@ pub trait Extractor: Send + Sync {
     /// their `crop_and_resize` output to these dims so the extractor
     /// fast path can skip its own resize pass.
     ///
-    /// Default is `(224, 224)` — DINOv2-S input shape — so any
-    /// extractor whose preprocessing pipeline expects 224×224 RGB
-    /// (i.e. essentially every ViT-family backbone) inherits this
-    /// for free.
+    /// Default is `(224, 224)`, the DINOv2-S input shape. An extractor
+    /// with another input size must override it.
     fn expected_crop_dims(&self) -> (u32, u32) {
         (224, 224)
     }
@@ -208,7 +205,7 @@ pub trait Extractor: Send + Sync {
     /// M_PERF_CROWD D2 — embed a pre-cropped + pre-resized RGB24
     /// buffer. Lets the supervisor crop once on the per-frame hot
     /// path, drop its frame ref immediately, and hand the cheap
-    /// 150 KB (224×224×3) buffer down a bounded queue to the
+    /// 150 KB (224×224×3 for DINOv2-S) buffer down a bounded queue to the
     /// worker. Cuts the per-snapshot frame retention from
     /// `O(queue × 1.5 MB)` to `O(queue × 150 KB)`.
     ///
@@ -265,9 +262,8 @@ pub trait Extractor: Send + Sync {
     /// whole-batch error semantics as [`extract_batch`].
     ///
     /// Default impl loops over `extract_crop` so existing extractors
-    /// stay correct; ORT-backed extractors override this to stack
-    /// the per-item buffers into a single `(B, 3, H, W)` tensor and
-    /// issue one batched session run.
+    /// stay correct; ORT-backed extractors override this to embed the
+    /// whole batch under one session lock.
     async fn extract_crop_batch(
         &self,
         items: &[(Arc<Vec<u8>>, u32, u32)],
@@ -525,7 +521,7 @@ pub fn crop_and_resize(
 
 /// ImageNet mean/std normalisation factors, RGB order.
 ///
-/// Used by DINOv2 + every other ViT pretrained on ImageNet-21k. The
+/// Used by both DINOv2-S and OSNet-AIN. The
 /// constants are the canonical [0.485, 0.456, 0.406] / [0.229, 0.224,
 /// 0.225] but unrolled as `(1.0 / (255.0 * std), -mean / std)` so the
 /// inner loop is one fma per channel.

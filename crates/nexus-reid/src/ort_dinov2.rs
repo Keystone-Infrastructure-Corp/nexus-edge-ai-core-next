@@ -1,4 +1,6 @@
-//! ORT-backed DINOv2-S appearance embedding extractor.
+//! ORT-backed appearance embedding extractor: DINOv2-S, or any model with
+//! the same contract (one ImageNet-normalised NCHW input, one embedding
+//! per image), such as OSNet-AIN x1.0.
 //!
 //! Compiled only with `--features ort`. The session is opened once
 //! at construction time and reused across calls behind a
@@ -7,14 +9,10 @@
 //! `session.run()` so we wrap the call in
 //! [`tokio::task::block_in_place`] to keep the runtime healthy.
 //!
-//! **No model file ships with this crate.** The ONNX comes from
-//! `models/dinov2_s_224.onnx` of the engine's model pack — landing
-//! that file (along with the matching `models-manifest.json` entry,
-//! the `pack_version` bump, and the `.github/workflows/release.yml`
-//! asset list patch) is Phase 5.6 slice 4c. Until then, calling
-//! [`DinoV2Extractor::open`] against a non-existent file simply
-//! returns [`ExtractorError::ModelLoad`] without panicking, which
-//! is exactly what the unit tests in this module exercise.
+//! **No model file ships with this crate.** The ONNX comes from the
+//! engine's model pack or an operator path. [`DinoV2Extractor::open`]
+//! returns [`ExtractorError::ModelLoad`] when the file is missing or when
+//! the model does not have the input size and dimension it was told.
 
 // Same opt-in as `nexus_inference::yoloe` — `ort::inputs!` expands
 // to unsafe blocks. Nothing in this module touches `unsafe` directly.
@@ -36,12 +34,13 @@ use crate::{
     Embedding, Extractor, ExtractorError,
 };
 
-/// DINOv2-S backbone CLS-token extractor.
+/// Appearance-embedding extractor. Named for its first model, DINOv2-S;
+/// the input size and dimension come from [`DinoV2Extractor::open`].
 ///
-/// Input shape: `[1, 3, 224, 224]` float32 (ImageNet mean/std
-/// normalised). Output shape: `[1, 384]` float32 (CLS token). The
-/// output is L2-normalised in postprocessing so callers can use plain
-/// dot product as cosine similarity.
+/// Input shape: `[1, 3, input_h, input_w]` float32 (ImageNet mean/std
+/// normalised). Output shape: `[1, dim]` float32, `[1, 384]` (CLS token)
+/// for DINOv2-S. The output is L2-normalised in postprocessing so callers
+/// can use plain dot product as cosine similarity.
 pub struct DinoV2Extractor {
     session: Mutex<OrtSession>,
     model_id: String,
@@ -52,13 +51,17 @@ pub struct DinoV2Extractor {
 }
 
 impl DinoV2Extractor {
-    /// Open a DINOv2-S ORT session.
+    /// Open an ORT session and run one blank image through it, so a model
+    /// that does not match `input_w`, `input_h` and `expected_dim` is
+    /// refused here with [`ExtractorError::ModelLoad`].
     ///
     /// * `model_path` — path to the ONNX, normally
     ///   `models/dinov2_s_224.onnx` resolved from the engine config.
-    /// * `model_id` — model id from `models-manifest.json` (carried
-    ///   into every [`Embedding::model_id`]). Typically
-    ///   `"dinov2_s_224"`.
+    /// * `model_id` — wire id of the model (carried into every
+    ///   [`Embedding::model_id`]), e.g. `"dinov2-s-v1"`.
+    /// * `input_w`, `input_h` — input size in pixels, 224x224 for
+    ///   DINOv2-S.
+    /// * `expected_dim` — embedding length, 384 for DINOv2-S.
     /// * `ep_priority` — execution-provider priority list, same
     ///   semantics as the nexus-inference detectors. Pass `&[]` for
     ///   CPU-only.
@@ -70,28 +73,41 @@ impl DinoV2Extractor {
     pub fn open(
         model_path: &Path,
         model_id: impl Into<String>,
+        input_w: u32,
+        input_h: u32,
+        expected_dim: usize,
         ep_priority: &[String],
         tuning: SessionTuning,
     ) -> Result<Self, ExtractorError> {
-        let built = session_tuning::build_session(model_path, ep_priority, &tuning)
+        let mut built = session_tuning::build_session(model_path, ep_priority, &tuning)
             .map_err(ExtractorError::ModelLoad)?;
+        // shortcut: this run has no timeout, unlike the session build; bound
+        // it if a provider is ever seen to hang on its first inference.
+        let blank = Array4::<f32>::zeros((1, 3, input_h as usize, input_w as usize));
+        run_dinov2(&mut built.session, &blank, expected_dim).map_err(|e| {
+            ExtractorError::ModelLoad(format!(
+                "{} does not take {input_w}x{input_h} input and return {expected_dim} values: {e}",
+                model_path.display()
+            ))
+        })?;
         let model_id = model_id.into();
         info!(
             model = %model_path.display(),
             model_id = %model_id,
-            input_w = 224,
-            input_h = 224,
+            input_w,
+            input_h,
+            dim = expected_dim,
             ep_requested = ?ep_priority,
             ep_registered = ?built.ep_names,
             intra_threads = built.intra_threads,
-            "dinov2 ORT extractor ready"
+            "reid ORT extractor ready"
         );
         Ok(Self {
             session: Mutex::new(built.session),
             model_id,
-            input_w: 224,
-            input_h: 224,
-            expected_dim: 384,
+            input_w,
+            input_h,
+            expected_dim,
             _model_path: model_path.to_path_buf(),
         })
     }
@@ -133,7 +149,7 @@ impl Extractor for DinoV2Extractor {
             run_dinov2(&mut sess, &nchw, expected_dim)
         })?;
 
-        debug!(model_id = %model_id, dim = result.len(), "dinov2 embedding emitted");
+        debug!(model_id = %model_id, dim = result.len(), "reid embedding emitted");
         let mut vec = result;
         l2_normalise_mut(&mut vec);
         Ok(Embedding {
@@ -144,7 +160,7 @@ impl Extractor for DinoV2Extractor {
     }
 
     /// M_PERF_CROWD B4 — multi-crop extraction. Coalesces the input
-    /// crops into one `(B, 3, 224, 224)` tensor and embeds them under
+    /// crops into one `(B, 3, H, W)` tensor and embeds them under
     /// a single session-lock acquisition. The shipped DINOv2-S ONNX
     /// pins its batch axis to a static `1`, so [`run_dinov2_batch`]
     /// decomposes that tensor into `B` sequential single-image ORT
@@ -245,7 +261,7 @@ impl Extractor for DinoV2Extractor {
             model_id = %model_id,
             batch = batch,
             dim = expected_dim,
-            "dinov2 embeddings batched"
+            "reid embeddings batched"
         );
 
         // Phase 4 — stitch results back into the original input
@@ -281,8 +297,9 @@ impl Extractor for DinoV2Extractor {
         (self.input_w, self.input_h)
     }
 
-    /// M_PERF_CROWD D2 — fast path for pre-cropped 224×224 RGB
-    /// buffers. Identical to [`extract`] minus the
+    /// M_PERF_CROWD D2 — fast path for RGB buffers already cropped to
+    /// [`expected_crop_dims`](Extractor::expected_crop_dims).
+    /// Identical to [`extract`] minus the
     /// [`frame_to_rgb_borrowed_or_owned`] + [`crop_and_resize`]
     /// preprocess that the supervisor has already done inline.
     async fn extract_crop(
@@ -323,7 +340,7 @@ impl Extractor for DinoV2Extractor {
             run_dinov2(&mut sess, &nchw, expected_dim)
         })?;
 
-        debug!(model_id = %model_id, dim = result.len(), "dinov2 embedding emitted (D2 fast path)");
+        debug!(model_id = %model_id, dim = result.len(), "reid embedding emitted (D2 fast path)");
         let mut vec = result;
         l2_normalise_mut(&mut vec);
         Ok(Embedding {
@@ -428,7 +445,7 @@ impl Extractor for DinoV2Extractor {
             model_id = %model_id,
             batch = batch,
             dim = expected_dim,
-            "dinov2 embeddings batched (D2 fast path)"
+            "reid embeddings batched (D2 fast path)"
         );
 
         debug_assert_eq!(survivors.len(), batch);
@@ -480,8 +497,8 @@ fn splice_batch_error(
         .collect()
 }
 
-/// M_PERF_CROWD B4 — multi-crop DINOv2 inference. Accepts a
-/// `(B, 3, 224, 224)` tensor and returns `B` raw (not yet
+/// M_PERF_CROWD B4 — multi-crop inference. Accepts a
+/// `(B, 3, H, W)` tensor and returns `B` raw (not yet
 /// L2-normalised) embeddings in input order. Caller normalises.
 ///
 /// The shipped DINOv2-S ONNX pins its batch axis to a static `1`
@@ -505,7 +522,7 @@ pub fn run_dinov2_batch(
     let mut out: Vec<Vec<f32>> = Vec::with_capacity(batch);
     for i in 0..batch {
         // Contiguous outermost-axis slice → a standard-layout
-        // `(1, 3, 224, 224)` owned array that satisfies the model's
+        // `(1, 3, H, W)` owned array that satisfies DINOv2-S's
         // static batch=1 input contract.
         let single = nchw.slice(ndarray::s![i..i + 1, .., .., ..]).to_owned();
         out.push(run_dinov2(session, &single, expected_dim)?);
@@ -527,7 +544,8 @@ pub fn run_dinov2(
         .map_err(|e| ExtractorError::InferenceFailed(format!("session run: {e}")))?;
 
     // DINOv2-S exports a single output named "cls_token" (or
-    // "last_hidden_state" depending on export config) of shape [1, 384].
+    // "last_hidden_state" depending on export config) of shape [1, 384];
+    // OSNet-AIN exports one [1, 512] feature vector.
     let (_name, value) = outputs
         .iter()
         .next()
@@ -538,8 +556,8 @@ pub fn run_dinov2(
     let shape: Vec<usize> = view.shape().to_vec();
 
     // Acceptable output shapes:
-    //   [1, 384]                       — bare CLS token (preferred)
-    //   [1, N, 384] where N=patch_count — last_hidden_state; CLS is index 0
+    //   [1, dim]                       — bare embedding (preferred)
+    //   [1, N, dim] where N=patch_count — ViT last_hidden_state; CLS is index 0
     let v: Vec<f32> = match shape.as_slice() {
         [1, d] if *d == expected_dim => view.iter().copied().collect(),
         [1, _patches, d] if *d == expected_dim => {
@@ -571,7 +589,15 @@ mod tests {
     #[test]
     fn open_missing_model_returns_model_load_error_not_panic() {
         let bogus = PathBuf::from("/tmp/__nexus_reid_does_not_exist__.onnx");
-        let result = DinoV2Extractor::open(&bogus, "dinov2_s_224", &[], SessionTuning::default());
+        let result = DinoV2Extractor::open(
+            &bogus,
+            "dinov2_s_224",
+            224,
+            224,
+            384,
+            &[],
+            SessionTuning::default(),
+        );
         match result {
             Err(ExtractorError::ModelLoad(msg)) => {
                 assert!(

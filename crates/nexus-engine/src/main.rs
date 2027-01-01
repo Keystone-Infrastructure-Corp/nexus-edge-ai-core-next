@@ -2721,9 +2721,13 @@ fn build_reid_extractor(
                 cfg.ort_allow_spinning,
                 inference.ort_session_count() + 1,
             );
+            let model = nexus_config::REID_MODELS[0];
             match nexus_reid::ort_dinov2::DinoV2Extractor::open(
                 &path,
                 cfg.model_id.clone(),
+                model.input_w,
+                model.input_h,
+                model.dim,
                 cfg.ep_priority.as_slice(),
                 tuning,
             ) {
