@@ -694,6 +694,7 @@ pub(crate) mod tests {
             store: store.clone(),
             keys: keys.clone(),
             recogniser_model: String::new(),
+            links: Arc::default(),
         };
         let (_feed, handle) =
             crate::alpr_worker::AlprWorker::spawn_live(None, Some("cpu"), spool, None);

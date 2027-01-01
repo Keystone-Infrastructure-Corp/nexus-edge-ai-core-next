@@ -61,6 +61,7 @@ mod oauth_sessions;
 #[cfg(feature = "ort")]
 mod ov_prewarm;
 mod plate_key;
+mod plate_links;
 mod plate_uplink;
 mod proc_metrics;
 mod reconciler;
@@ -1170,6 +1171,8 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
     // SPEC-253 — sends field crops once the tunnel installs its issuer.
     let (field_crops, crop_queue) = field_crops::FieldCrops::new(plate_keys.clone());
     tokio::spawn(field_crops.clone().run(crop_queue));
+    // SPEC-254 — written by the worker, read by the cloud alert sink.
+    let plate_links = Arc::<plate_links::PlateLinks>::default();
     let (alpr_feed, alpr_handle) = alpr_worker::AlprWorker::spawn_live(
         models,
         capability_profile.as_deref(),
@@ -1177,6 +1180,7 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
             store: store.clone(),
             keys: plate_keys.clone(),
             recogniser_model: recogniser_model.unwrap_or_default(),
+            links: plate_links.clone(),
         },
         Some(field_crops.clone()),
     );
@@ -1570,7 +1574,8 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
             snapshots_dir.clone(),
             snapshot_uploader_slot.clone(),
         )
-        .with_store(store.clone()),
+        .with_store(store.clone())
+        .with_plate_links(plate_links),
     ));
     // `cascading_policy` was hydrated before the boot-time camera spawn
     // (M-Event-Audit) so the alert-clip schedule gate shares its cache;
