@@ -484,7 +484,7 @@ jobs:
       # Release (the same source the engine release workflow bakes from).
       # Only what the tests load is fetched: the yolo26n / yoloe26_s /
       # yolo_world_v2_s ladders (pack_core_smoke walks all three shapes of
-      # all three kinds), dinov2_s_224 and the manifest (pack_core_smoke
+      # all three kinds), the two re-ID models and the manifest (pack_core_smoke
       # reads vocab from it), ~390 MB total. HEFs are skipped.
       # Cached on pack_version, which the manifest bumps whenever ONNX bytes
       # change, so a stale cache cannot outlive a model change.
@@ -508,11 +508,11 @@ jobs:
           gh release download "models-${PACK_VERSION}" -R "${GITHUB_REPOSITORY}" \
             -D "${RUNNER_TEMP}/model-pack" --clobber \
             -p 'yolo26n_*x*.onnx' -p 'yoloe26_s_*x*.onnx' -p 'yolo_world_v2_s_*x*.onnx' \
-            -p 'dinov2_s_224.onnx' -p models-manifest.json
+            -p 'dinov2_s_224.onnx' -p 'osnet_ain_x1_0_256x128.onnx' -p models-manifest.json
 
       # A missing file here must fail the job: the tests below treat it as
       # "skip, pass". Also exports the env vars the tests read: NEXUS_TEST_PACK
-      # (pack_core_smoke, dinov2_core_smoke) and the single-file smokes'
+      # (pack_core_smoke, dinov2_core_smoke, osnet_core_smoke) and the single-file smokes'
       # model/manifest vars, pointed at the 512x288 artifact of each kind
       # (the smokes take their input shape from the file name).
       - name: verify model weights and export test env
@@ -523,7 +523,7 @@ jobs:
             yolo26n_512x288.onnx yolo26n_1024x576.onnx yolo26n_1536x864.onnx \
             yoloe26_s_512x288.onnx yoloe26_s_1024x576.onnx yoloe26_s_1536x864.onnx \
             yolo_world_v2_s_512x288.onnx yolo_world_v2_s_1024x576.onnx yolo_world_v2_s_1536x864.onnx \
-            dinov2_s_224.onnx models-manifest.json; do
+            dinov2_s_224.onnx osnet_ain_x1_0_256x128.onnx models-manifest.json; do
             if [ -s "${pack}/${f}" ]; then
               echo "ok: ${f}"
             else
@@ -658,6 +658,7 @@ jobs:
           # cfg(feature = "ort") DINOv2 extractor (nexus-reid/src/ort_dinov2.rs).
           cargo check --locked -p nexus-reid      --features ep-cpu
           # dinov2_core_smoke (`#![cfg(feature = "ort")]`; ep-cpu implies ort)
-          # loads dinov2_s_224.onnx from NEXUS_TEST_PACK.
+          # loads dinov2_s_224.onnx from NEXUS_TEST_PACK, and
+          # osnet_core_smoke loads osnet_ain_x1_0_256x128.onnx.
           cargo test  --locked -p nexus-reid      --features ep-cpu --tests
           cargo test  --locked -p nexus-alpr      --features ort,ep-cpu

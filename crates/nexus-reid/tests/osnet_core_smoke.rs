@@ -1,7 +1,7 @@
 //! Engine-core smoke for the second re-ID model: open a REAL OSNet-AIN
 //! x1.0 ONNX (128 wide, 256 high, 512-dim) through the same extractor the
-//! engine uses. The weights are not in the model pack, so the path comes
-//! from `NEXUS_TEST_OSNET_AIN_MODEL` and each test skips when it is unset.
+//! engine uses. The path comes from `NEXUS_TEST_OSNET_AIN_MODEL`, or the
+//! model pack in `NEXUS_TEST_PACK`; each test skips when neither is set.
 //!
 //! ```bash
 //! ORT_DYLIB_PATH=/opt/homebrew/lib/libonnxruntime.dylib \
@@ -21,9 +21,14 @@ use nexus_reid::{Embedding, Extractor, ExtractorError};
 use nexus_types::{BBox, Frame, PixelFormat};
 
 fn osnet_onnx() -> Option<PathBuf> {
-    let path = std::env::var_os("NEXUS_TEST_OSNET_AIN_MODEL").map(PathBuf::from);
+    let path = std::env::var_os("NEXUS_TEST_OSNET_AIN_MODEL")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let pack = std::env::var_os("NEXUS_TEST_PACK")?;
+            Some(PathBuf::from(pack).join("osnet_ain_x1_0_256x128.onnx"))
+        });
     if path.is_none() {
-        eprintln!("[osnet-core] NEXUS_TEST_OSNET_AIN_MODEL not set, skipping");
+        eprintln!("[osnet-core] no model path set, skipping");
     }
     path
 }

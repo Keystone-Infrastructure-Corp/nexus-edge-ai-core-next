@@ -3,10 +3,9 @@
 Generate the OSNet-AIN x1.0 256x128 re-id ONNX that `nexus-reid` loads for
 model id `osnet-ain-x1.0-v1`.
 
-The weights are NOT in this repo, its releases or its model packs, and there is
-no manifest entry: they were trained on a research-only dataset. You supply the
-checkpoint and the two torchreid model files yourself, and the output is for the
-core you copy it to.
+You supply the checkpoint and the two torchreid model files yourself. The engine
+release ships the output from the model pack; if its bytes change, update the
+sha256 in models/models-manifest.json and cut a new pack.
 
     source .venv-modelgen/bin/activate
     python tools/models/gen_osnet.py \\

@@ -46,8 +46,8 @@ repository (KaiyangZhou/deep-person-reid); use `torchreid/models/osnet.py` and
 `osnet_ain.py`. The MSMT17 checkpoints (`osnet_x1_0_msmt17*`,
 `osnet_ain_x1_0_msmt17*`) come from its model zoo. Neither is vendored here.
 
-The weights were trained on a research-only dataset. Their licence position
-must be reviewed before any production use.
+The weights were trained on a research-only dataset (MSMT17). Production use is
+cleared for `osnet_ain_x1_0` only; `osnet_x1_0` is for measurement.
 
 ```bash
 python export_osnet.py --torchreid <dir with osnet.py and osnet_ain.py> \
