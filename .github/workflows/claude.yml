@@ -25,6 +25,8 @@ on:
 
 permissions: {}
 
+# SPEC-140: every job that starts a build needs the repository variable FACTORY_STOP to be `false`, so any
+# other value, or no variable, stops new builds (nexus-home's bin/nx-stop sets it).
 jobs:
   # @claude mentions. Factory builds (issues and fix-ci) run in `build`, which holds no GitHub write.
   claude:
@@ -34,6 +36,7 @@ jobs:
     # `@claude review` belongs to Claude Code Review (its own GitHub App), so it is
     # skipped here; otherwise one comment would start two Claude runs.
     if: >-
+      vars.FACTORY_STOP == 'false' && (
       (github.event_name == 'issue_comment' && contains(github.event.comment.body, '@claude') &&
         !contains(github.event.comment.body, '@claude review') &&
         contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)) ||
@@ -47,7 +50,7 @@ jobs:
         github.event.pull_request.head.repo.full_name == github.repository) ||
       (github.event_name == 'issues' && github.event.action == 'opened' &&
         (contains(github.event.issue.body, '@claude') || contains(github.event.issue.title, '@claude')) &&
-        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association))
+        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association)))
     runs-on: ubuntu-latest
     # 180 min, since a mention that changes code runs implement-loop too. Label-triggered
     # builds: one group per issue or PR. @claude mentions: one group per run. A shared
@@ -385,7 +388,7 @@ jobs:
   # SPEC-258 P3E-05: a fix-ci build starts only once dispatch started its controller; an issue build needs none.
   build:
     needs: dispatch
-    if: ((github.event_name == 'issues' && github.event.action == 'labeled' && (github.event.label.name == 'factory:small' || github.event.label.name == 'factory:medium')) || (github.event_name == 'pull_request' && github.event.label.name == 'factory:fix-ci' && github.event.pull_request.head.repo.full_name == github.repository && needs.dispatch.result == 'success')) && !cancelled()
+    if: vars.FACTORY_STOP == 'false' && ((github.event_name == 'issues' && github.event.action == 'labeled' && (github.event.label.name == 'factory:small' || github.event.label.name == 'factory:medium')) || (github.event_name == 'pull_request' && github.event.label.name == 'factory:fix-ci' && github.event.pull_request.head.repo.full_name == github.repository && needs.dispatch.result == 'success')) && !cancelled()
     runs-on: ubuntu-latest
     timeout-minutes: 180
     outputs:
@@ -458,7 +461,7 @@ jobs:
   # deploys from the default branch only). This job starts the build's controller in a workflow_dispatch run
   # of this workflow on the default branch, naming this run; GITHUB_TOKEN may start one. It runs no candidate code.
   dispatch:
-    if: github.event_name == 'pull_request' && github.event.label.name == 'factory:fix-ci' && github.event.pull_request.head.repo.full_name == github.repository
+    if: vars.FACTORY_STOP == 'false' && github.event_name == 'pull_request' && github.event.label.name == 'factory:fix-ci' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -480,9 +483,10 @@ jobs:
   # failed, timed out or was cancelled; it skips events the build jobs ignored. The closing
   # comment is the controller's, as the writer App. A fix-ci build is reported by its
   # controller's run, or here when that run could not be started (its build never starts).
+  # SPEC-140: it also reports a build the stop switch skipped; only then is RESULT `skipped`.
   outcome:
     needs: [build, dispatch, controller]
-    if: always() && (github.event_name == 'issues' && needs.build.result != 'skipped' || github.event_name == 'pull_request' && needs.dispatch.result != 'skipped' && needs.dispatch.result != 'success' || github.event_name == 'workflow_dispatch')
+    if: always() && (github.event_name == 'issues' && needs.build.result != 'skipped' || github.event_name == 'pull_request' && needs.dispatch.result != 'skipped' && needs.dispatch.result != 'success' || github.event_name == 'workflow_dispatch' || vars.FACTORY_STOP != 'false' && needs.build.result == 'skipped' && needs.dispatch.result == 'skipped' && (github.event_name == 'issues' && github.event.action == 'labeled' && (github.event.label.name == 'factory:small' || github.event.label.name == 'factory:medium') || github.event_name == 'pull_request' && github.event.label.name == 'factory:fix-ci' && github.event.pull_request.head.repo.full_name == github.repository))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -507,6 +511,9 @@ jobs:
           }
           case $N in '' | *[!0-9]*) echo "::error::no work order to report on (got '$N')"; exit 1 ;; esac
           case $RUN_ID in '' | *[!0-9]*) report "The factory build $RUN_URL names no run to check (got '$RUN_ID')." ;; esac
+          if [ "$RESULT" = skipped ]; then
+            report "The factory is stopped (the repository variable FACTORY_STOP is not \`false\`), so $RUN_URL did not start this build. After \`nx-stop off\` (nexus-home), remove the factory label and add the label again."
+          fi
           if [ "$RESULT" != success ] || [ -z "$STARTED" ]; then
             report "The factory build $RUN_URL did not finish (result: $RESULT). Read the run."
           fi
@@ -535,8 +542,10 @@ jobs:
   # controller is not counted against its own timeout. SPEC-194: it makes the build's writes
   # (push, pull request, closing comment) through the journal as the writer App, whose key is
   # only in this environment. The run id has no attempt, so a re-run reconciles the same journal.
+  # SPEC-140: stopped, an issue's controller claims nothing. A dispatched one still runs: it starts no build,
+  # and the fix-ci build it delivers may have been running when the stop came.
   controller:
-    if: (github.event_name == 'issues' && github.event.action == 'labeled' && (github.event.label.name == 'factory:small' || github.event.label.name == 'factory:medium')) || github.event_name == 'workflow_dispatch'
+    if: (vars.FACTORY_STOP == 'false' && github.event_name == 'issues' && github.event.action == 'labeled' && (github.event.label.name == 'factory:small' || github.event.label.name == 'factory:medium')) || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 200
     concurrency:

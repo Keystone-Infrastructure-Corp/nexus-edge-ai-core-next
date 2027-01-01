@@ -1,7 +1,8 @@
 # Canonical copy: nexus-home/ci/.github/workflows/factory-route.yml. Copy it verbatim.
 # Routes a work-order issue by its factory:<size> label. Every build runs on Claude:
 # claude.yml builds factory:small and factory:medium, and this hands factory:large to the
-# owner. An assigned factory:large issue has been claimed locally and is left alone.
+# owner and queues it for the Mac worker (factory:queued). A factory:large issue the worker
+# is building (factory:building), or that is assigned (claimed by hand), is left alone.
 name: Factory route
 
 on:
@@ -18,7 +19,8 @@ concurrency:
 jobs:
   route:
     if: >-
-      toJSON(github.event.issue.assignees) == '[]' && github.event.label.name == 'factory:large'
+      toJSON(github.event.issue.assignees) == '[]' && github.event.label.name == 'factory:large' &&
+      !contains(toJSON(github.event.issue.labels), '"factory:building"')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
@@ -43,6 +45,8 @@ jobs:
           if [ -z "$SPEC" ]; then
             body="factory:large: no \`spec:SPEC-NNN\` label, so there is nothing to build yet. Write and approve a spec first."
           else
+            gh label create factory:queued --repo "$REPO" >/dev/null 2>&1 || true
+            gh issue edit "$ISSUE" --repo "$REPO" --add-label factory:queued
             body="factory:large builds run locally. From a checkout of \`$from\`, run:
 
           \`\`\`text

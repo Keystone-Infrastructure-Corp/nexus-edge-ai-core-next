@@ -31,15 +31,17 @@ job_if() {
 
 # Evaluate a GitHub expression as JavaScript against a `github` context. contains()
 # ignores case as GitHub's does; == compares exactly, which these rules rely on. A
-# missing property throws, which fails the case loudly.
+# missing property throws, which fails the case loudly. VARS is the `vars` context: a running
+# factory unless a case sets it.
 cat >"$TMP/eval.mjs" <<'JS'
 const [expr, ctx, needs = '{}'] = process.argv.slice(2);
 const low = (v) => String(v ?? '').toLowerCase();
 const contains = (a, b) => (Array.isArray(a) ? a.some((v) => low(v) === low(b)) : low(a).includes(low(b)));
 const fromJSON = (s) => JSON.parse(s);
 const toJSON = (v) => JSON.stringify(v, null, 2);
-const f = new Function('github', 'contains', 'fromJSON', 'toJSON', 'needs', 'cancelled', `return (${expr});`);
-console.log(Boolean(f(JSON.parse(ctx), contains, fromJSON, toJSON, JSON.parse(needs), () => false)));
+const vars = JSON.parse(process.env.VARS ?? '{"FACTORY_STOP":"false"}');
+const f = new Function('github', 'contains', 'fromJSON', 'toJSON', 'needs', 'cancelled', 'vars', `return (${expr});`);
+console.log(Boolean(f(JSON.parse(ctx), contains, fromJSON, toJSON, JSON.parse(needs), () => false, vars)));
 JS
 
 # rule <workflow> <run|skip> <case> <event_name> <event JSON body>
@@ -106,6 +108,28 @@ if [ -f "$C" ]; then
   rule "$C" skip "factory:fix-ci, same-repo PR (the build job's)" pull_request "\"action\":\"labeled\",\"label\":{\"name\":\"factory:fix-ci\"},$SAME"
   rule "$C" skip "factory:fix-ci, fork PR" pull_request "\"action\":\"labeled\",\"label\":{\"name\":\"factory:fix-ci\"},$FORK"
   rule "$C" skip "a fix-ci controller dispatch" workflow_dispatch '"inputs":{"pr":"5","run":"77"}'
+
+  # SPEC-140: nothing builds unless FACTORY_STOP is `false`; a missing variable reads as empty. A dispatched
+  # controller still runs: it starts no build, and delivers the fix-ci build that was running when the stop came.
+  jif() { awk -v j="  $1:" '$0 == j { f = 1; next } f && /^  [a-z]/ { exit } f' "$C" | sed -n 's/^    if: //p'; }
+  fix="\"action\":\"labeled\",\"label\":{\"name\":\"factory:fix-ci\"},$SAME"
+  for v in '{"FACTORY_STOP":"true"}' '{"FACTORY_STOP":""}' '{"FACTORY_STOP":"0"}' '{}'; do
+    export VARS="$v"
+    rule "$C" skip "member @claude, vars $v" issue_comment "\"comment\":{\"body\":\"@claude fix it\",$m}"
+    rule "$C" skip "review comment, vars $v" pull_request_review_comment "\"comment\":{\"body\":\"@claude why\",$m},$SAME"
+    rule "$C" skip "review body, vars $v" pull_request_review "\"review\":{\"body\":\"@claude tidy\",$m},$SAME"
+    rule "$C" skip "opened issue with @claude, vars $v" issues "\"action\":\"opened\",\"issue\":{\"title\":\"x\",\"body\":\"@claude add\",$m}"
+    for c in "build|issues|\"action\":\"labeled\",\"label\":{\"name\":\"factory:small\"}|false" \
+             "build|issues|\"action\":\"labeled\",\"label\":{\"name\":\"factory:medium\"}|false" \
+             "build|pull_request|$fix|false" "dispatch|pull_request|$fix|false" \
+             "controller|issues|\"action\":\"labeled\",\"label\":{\"name\":\"factory:small\"}|false" \
+             "controller|workflow_dispatch|\"inputs\":{\"pr\":\"5\",\"run\":\"77\"}|true"; do
+      IFS='|' read -r job ev body want <<<"$c"
+      got=$(node "$TMP/eval.mjs" "$(jif "$job")" "{\"repository\":\"o/r\",\"event_name\":\"$ev\",\"event\":{$body}}" '{"dispatch":{"result":"success"}}' 2>&1) || got="error: $got"
+      if [ "$got" = "$want" ]; then ok "stop switch: $job on $ev, vars $v -> $got"; else bad "stop switch: $job on $ev, vars $v -> got $got, want $want"; fi
+    done
+  done
+  unset VARS
 
   # Only a same-repository PR passes the fork guard; anything else stops the job.
   if script "$C" "Refuse pull requests from forks" isCrossRepository; then
@@ -249,6 +273,14 @@ if [ -f "$C" ]; then
         bad "outcome check: build job $res not reported; log: $(tr '\n' ' ' <"$GH_STUB_LOG")"
       fi
     done
+    # SPEC-140: the work order says why nothing was built, and what starts it again.
+    : >"$GH_STUB_LOG"; rc=0
+    N=9 STARTED="" RESULT=skipped RUN_URL=u bash -e "$TMP/step.sh" >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ] && grep -q 'issue comment 9 .*The factory is stopped .*nx-stop off.*add the label again' "$GH_STUB_LOG"; then
+      ok "outcome check: a stopped build is reported on the work order"
+    else
+      bad "outcome check: a stopped build is not reported; exit $rc, log: $(tr '\n' ' ' <"$GH_STUB_LOG")"
+    fi
     : >"$GH_STUB_LOG"; rc=0
     N=9 STARTED="$T0" RESULT=success RUN_URL=u GH_FAIL=1 bash -e "$TMP/step.sh" >/dev/null 2>&1 || rc=$?
     if [ "$rc" -ne 0 ] && grep -q 'issue comment 9 .*could not be checked' "$GH_STUB_LOG"; then
@@ -285,30 +317,35 @@ if [ -f "$C" ]; then
   fi
   ex() { sed -n "s/^ *$1: \${{ *\(.*\) *}}\$/\1/p" <<<"$oj"; }
   oif="$(sed -n 's/^    if: //p' <<<"$oj")"
-  # event|build|dispatch|controller|runs?|result|number|marker
+  # event|build|dispatch|controller|runs?|result|number|marker|label of a build the stop switch skipped (SPEC-140)
   for c in "issues|success|skipped|success|true|success|9|77" "issues|failure|skipped|skipped|true|failure|9|77" \
            "issues|success|skipped|failure|true|failure|9|77" "issues|cancelled|skipped|success|true|cancelled|9|77" \
            "issues|skipped|skipped|skipped|false|||" "issue_comment|skipped|skipped|skipped|false|||" \
            "pull_request|success|success|skipped|false|||" "pull_request|failure|success|skipped|false|||" \
            "pull_request|success|failure|skipped|true|failure|5|77" "pull_request|skipped|failure|skipped|true|failure|5|77" \
            "pull_request|skipped|cancelled|skipped|true|cancelled|5|77" "pull_request|skipped|skipped|skipped|false|||" \
-           "workflow_dispatch|skipped|skipped|success|true|success|5|51" "workflow_dispatch|skipped|skipped|failure|true|failure|5|51"; do
-    IFS='|' read -r ev b d ctl runs want n mark <<<"$c"
-    ctx="{\"event_name\":\"$ev\",\"run_id\":\"77\",\"event\":{\"issue\":{\"number\":9},\"pull_request\":{\"number\":5}}}"
+           "workflow_dispatch|skipped|skipped|success|true|success|5|51" "workflow_dispatch|skipped|skipped|failure|true|failure|5|51" \
+           "issues|skipped|skipped|skipped|true|skipped|9|77|factory:small" "issues|skipped|skipped|skipped|true|skipped|9|77|factory:medium" \
+           "issues|skipped|skipped|skipped|false||||factory:large" "issues|success|skipped|success|true|success|9|77|factory:small" \
+           "pull_request|skipped|skipped|skipped|true|skipped|5|77|factory:fix-ci" "pull_request|skipped|skipped|skipped|false||||bug" \
+           "pull_request|skipped|success|skipped|false||||factory:fix-ci" "issue_comment|skipped|skipped|skipped|false||||none"; do
+    IFS='|' read -r ev b d ctl runs want n mark label <<<"$c"
+    stop=false; [ -z "$label" ] || stop=true
+    ctx="{\"repository\":\"o/r\",\"event_name\":\"$ev\",\"run_id\":\"77\",\"event\":{\"action\":\"labeled\",\"label\":{\"name\":\"$label\"},\"issue\":{\"number\":9},\"pull_request\":{\"number\":5,\"head\":{\"repo\":{\"full_name\":\"o/r\"}}}}}"
     [ "$ev" = issues ] || ctx="${ctx/\"number\":9/}"
-    [ "$ev" = pull_request ] || ctx="${ctx/\"number\":5/}"
+    [ "$ev" = pull_request ] || ctx="${ctx/\"number\":5,/}"
     inputs='{}'; [ "$ev" = workflow_dispatch ] && inputs='{"pr":"5","run":"51"}'
     nd="{\"build\":{\"result\":\"$b\"},\"dispatch\":{\"result\":\"$d\"},\"controller\":{\"result\":\"$ctl\"}}"
-    val() { node -e 'const [e, g, n, i] = process.argv.slice(1); const f = new Function("github", "needs", "inputs", "always", `return (${e});`); console.log(f(JSON.parse(g), JSON.parse(n), JSON.parse(i), () => true))' "$1" "$ctx" "$nd" "$inputs" 2>&1; }
+    val() { node -e 'const [e, g, n, i, s] = process.argv.slice(1); const f = new Function("github", "needs", "inputs", "always", "vars", `return (${e});`); console.log(f(JSON.parse(g), JSON.parse(n), JSON.parse(i), () => true, {FACTORY_STOP: s}))' "$1" "$ctx" "$nd" "$inputs" "$stop" 2>&1; }
     got="$(val "$oif")" || got="error: $got"
     if [ "$runs" = true ]; then
       got="$got|$(val "$(ex RESULT)")|$(val "$(ex N)")|$(val "$(ex RUN_ID)")"
     fi
     exp="$runs"; [ "$runs" = true ] && exp="true|$want|$n|$mark"
     if [ "$got" = "$exp" ]; then
-      ok "outcome: $ev build=$b dispatch=$d controller=$ctl -> $got"
+      ok "outcome: $ev build=$b dispatch=$d controller=$ctl${label:+ stopped $label} -> $got"
     else
-      bad "outcome: $ev build=$b dispatch=$d controller=$ctl -> '$got', want '$exp'"
+      bad "outcome: $ev build=$b dispatch=$d controller=$ctl${label:+ stopped $label} -> '$got', want '$exp'"
     fi
   done
 
@@ -937,6 +974,9 @@ if [ -f "$R" ]; then
   rule "$R" skip "factory:small (claude.yml)" issues '"action":"labeled","label":{"name":"factory:small"},"issue":{"assignees":[]}'
   rule "$R" run "unassigned factory:large" issues '"action":"labeled","label":{"name":"factory:large"},"issue":{"assignees":[]}'
   rule "$R" skip "assigned factory:large" issues '"action":"labeled","label":{"name":"factory:large"},"issue":{"assignees":[{"login":"a"}]}'
+  # SPEC-140: a worker's claim (factory:building) is left alone, as is an assigned manual build.
+  rule "$R" skip "factory:large being built" issues '"action":"labeled","label":{"name":"factory:large"},"issue":{"assignees":[],"labels":[{"name":"factory:building"},{"name":"factory:large"}]}'
+  rule "$R" run "queued factory:large" issues '"action":"labeled","label":{"name":"factory:large"},"issue":{"assignees":[],"labels":[{"name":"factory:queued"},{"name":"factory:large"}]}'
   rule "$R" skip "factory:medium (claude.yml)" issues '"action":"labeled","label":{"name":"factory:medium"},"issue":{"assignees":[]}'
 
   # spec <labels>: run "Read the spec label" and print the SPEC it exported.
@@ -956,8 +996,10 @@ if [ -f "$R" ]; then
         IFS='|' read -r name labels text repo <<<"$c"
         s="$(spec "$labels")"; : >"$GH_STUB_LOG"; rc=0
         REPO="$repo" SPEC="$s" bash -e "$TMP/step.sh" >/dev/null 2>&1 || rc=$?
-        if [ "$rc" -eq 0 ] && grep -qF "$text" "$GH_STUB_LOG" && grep -q 'add-label needs:owner' "$GH_STUB_LOG" && ! grep -q assignees "$GH_STUB_LOG"; then
-          ok "large route: $name spec label -> owner comment"
+        # SPEC-140: only a work order with a spec is queued for the worker.
+        queued=$(grep -c 'issue edit 9 .*--add-label factory:queued' "$GH_STUB_LOG" || true)
+        if [ "$rc" -eq 0 ] && [ "$queued" = "$([ -n "$s" ] && echo 1 || echo 0)" ] && grep -qF "$text" "$GH_STUB_LOG" && grep -q 'add-label needs:owner' "$GH_STUB_LOG" && ! grep -q assignees "$GH_STUB_LOG"; then
+          ok "large route: $name spec label -> owner comment, queued=$queued"
         else
           bad "large route: $name spec label -> exit $rc; log: $(tr '\n' ' ' <"$GH_STUB_LOG")"
         fi
