@@ -44,8 +44,12 @@ struct TrackState {
     /// Sum and count of the confidences of its detections so far.
     confidence_sum: f64,
     detections: u32,
-    /// Born on a remembered box.
-    inherited: bool,
+    /// Time earlier tracks had spent on its first box when it was born.
+    carried_ms: u64,
+    /// Its own time on that box, up to its last detection.
+    still_ms: u64,
+    /// How much of `still_ms` the memory already holds.
+    banked_ms: u64,
     moved: bool,
     /// Has been marked, even if a risen average has since released it.
     marked: bool,
@@ -69,7 +73,15 @@ impl TrackState {
 struct Remembered {
     label: String,
     bbox: BBox,
+    /// Time tracks that never moved have spent on the box.
+    still_ms: u64,
     last_seen: Instant,
+}
+
+impl Remembered {
+    fn is_spot_of(&self, label: &str, bbox: &BBox, min_iou: f32) -> bool {
+        self.label == label && self.bbox.iou(bbox) >= min_iou
+    }
 }
 
 pub struct UnmovedObjectFilter {
@@ -104,38 +116,37 @@ impl UnmovedObjectFilter {
         let ttl = Duration::from_secs(u64::from(self.cfg.memory_ttl_secs));
         let after_ms = f64::from(self.cfg.after_secs) * 1000.0;
 
-        // A marked track no longer emitted has ended: remember its first box,
-        // once, on the first frame it is missing. Done before any newborn is
-        // classified, so a replacement born on this same frame inherits.
+        self.memory
+            .retain(|m| now.saturating_duration_since(m.last_seen) <= ttl);
+
+        // A track no longer emitted, or whose id is back on a younger track,
+        // has ended: settle its time on its first box, once, on the first
+        // frame it is missing. Done before any newborn is classified, so a
+        // replacement born on this same frame inherits.
         let frames = self.frames;
-        let ended: Vec<_> = self
-            .tracks
-            .iter()
-            .filter(|(id, s)| {
-                s.marked
-                    && !s.moved
-                    && !s.kept(&self.cfg)
-                    && s.last_frame + 1 == frames
-                    && !objects.iter().any(|o| o.track_id == **id)
-            })
-            .map(|(_, s)| (s.label.clone(), s.first_box, s.last_mono))
-            .collect();
-        for (label, first, at) in ended {
-            self.remember(label, first, at);
+        for (id, s) in &mut self.tracks {
+            if s.last_frame + 1 == frames
+                && !s.moved
+                && !objects
+                    .iter()
+                    .any(|o| o.track_id == *id && o.age_ms >= s.last_age_ms)
+            {
+                if s.kept(&self.cfg) {
+                    withdraw(&mut self.memory, &self.cfg, s);
+                } else {
+                    remember(&mut self.memory, &self.cfg, s);
+                }
+            }
         }
 
         for o in objects.iter_mut() {
-            // A younger track under a known id is a new object: end the old one.
+            // A younger track under a known id is a new object.
             if self
                 .tracks
                 .get(&o.track_id)
                 .is_some_and(|s| o.age_ms < s.last_age_ms)
             {
-                if let Some(old) = self.tracks.remove(&o.track_id) {
-                    if old.marked && !old.moved && !old.kept(&self.cfg) {
-                        self.remember(old.label, old.first_box, old.last_mono);
-                    }
-                }
+                self.tracks.remove(&o.track_id);
             }
             let state = match self.tracks.entry(o.track_id) {
                 Entry::Occupied(e) => {
@@ -147,15 +158,16 @@ impl UnmovedObjectFilter {
                     if let Some(b) = o.detection_bbox {
                         s.confidence_sum += f64::from(o.confidence);
                         s.detections += 1;
+                        s.still_ms = o.age_ms.saturating_sub(s.first_age_ms);
                         // An overlap that is not a number cannot show the box stayed.
                         let iou = s.first_box.iou(&b);
                         if !s.moved && (iou.is_nan() || iou < min_iou) {
                             s.moved = true;
                             if s.marked {
-                                let (label, first) = (&s.label, s.first_box);
-                                self.memory.retain(|m| {
-                                    !(m.label == *label && m.bbox.iou(&first) >= min_iou)
-                                });
+                                self.memory
+                                    .retain(|m| !m.is_spot_of(&s.label, &s.first_box, min_iou));
+                            } else {
+                                withdraw(&mut self.memory, &self.cfg, s);
                             }
                         }
                     }
@@ -166,11 +178,13 @@ impl UnmovedObjectFilter {
                         continue;
                     };
                     let label = o.label.to_lowercase();
-                    let inherited = self.memory.iter().any(|m| {
-                        m.label == label
-                            && m.bbox.iou(&b) >= min_iou
-                            && now.saturating_duration_since(m.last_seen) <= ttl
-                    });
+                    let carried_ms = self
+                        .memory
+                        .iter()
+                        .filter(|m| m.is_spot_of(&label, &b, min_iou))
+                        .map(|m| m.still_ms)
+                        .max()
+                        .unwrap_or(0);
                     e.insert(TrackState {
                         label,
                         first_box: b,
@@ -178,7 +192,9 @@ impl UnmovedObjectFilter {
                         last_age_ms: o.age_ms,
                         confidence_sum: f64::from(o.confidence),
                         detections: 1,
-                        inherited,
+                        carried_ms,
+                        still_ms: 0,
+                        banked_ms: 0,
                         moved: false,
                         marked: false,
                         last_frame: self.frames,
@@ -191,8 +207,7 @@ impl UnmovedObjectFilter {
             }
             let newly = !state.marked
                 && o.detection_bbox.is_some()
-                && (state.inherited
-                    || o.age_ms.saturating_sub(state.first_age_ms) as f64 >= after_ms);
+                && (state.carried_ms + state.still_ms) as f64 >= after_ms;
             state.marked |= newly;
             if !state.marked {
                 continue;
@@ -208,7 +223,7 @@ impl UnmovedObjectFilter {
                     y1 = b.y1.round(),
                     x2 = b.x2.round(),
                     y2 = b.y2.round(),
-                    inherited = state.inherited,
+                    inherited = state.carried_ms as f64 >= after_ms,
                     avg_confidence = (state.avg_confidence() * 1000.0).round() / 1000.0,
                     "track marked static: never moved"
                 );
@@ -230,35 +245,58 @@ impl UnmovedObjectFilter {
             .retain(|_, s| frames - s.last_frame <= DEFAULT_STALE_TRACK_FRAMES);
         verdicts
     }
+}
 
-    fn remember(&mut self, label: String, bbox: BBox, at: Instant) {
-        if self.cfg.memory_ttl_secs == 0 {
-            return;
-        }
-        let min_iou = self.cfg.min_iou;
-        if let Some(m) = self
-            .memory
-            .iter_mut()
-            .find(|m| m.label == label && m.bbox.iou(&bbox) >= min_iou)
+/// Adds the track's time to its first box, less what an earlier gap in the
+/// track already added.
+fn remember(memory: &mut Vec<Remembered>, cfg: &UnmovedObjectConfig, s: &mut TrackState) {
+    let total = s.carried_ms + s.still_ms;
+    // A track seen once has no time to leave and takes no place.
+    if cfg.memory_ttl_secs == 0 || total == 0 {
+        return;
+    }
+    let added = s.still_ms - s.banked_ms;
+    s.banked_ms = s.still_ms;
+    if let Some(m) = memory
+        .iter_mut()
+        .find(|m| m.is_spot_of(&s.label, &s.first_box, cfg.min_iou))
+    {
+        m.still_ms = (m.still_ms + added).max(total);
+        m.last_seen = m.last_seen.max(s.last_mono);
+        return;
+    }
+    memory.push(Remembered {
+        label: s.label.clone(),
+        bbox: s.first_box,
+        still_ms: total,
+        last_seen: s.last_mono,
+    });
+    if memory.len() > MEMORY_CAP {
+        if let Some(oldest) = memory
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, m)| m.last_seen)
+            .map(|(i, _)| i)
         {
-            m.last_seen = m.last_seen.max(at);
-            return;
+            memory.swap_remove(oldest);
         }
-        self.memory.push(Remembered {
-            label,
-            bbox,
-            last_seen: at,
-        });
-        if self.memory.len() > MEMORY_CAP {
-            if let Some(oldest) = self
-                .memory
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, m)| m.last_seen)
-                .map(|(i, _)| i)
-            {
-                self.memory.swap_remove(oldest);
-            }
+    }
+}
+
+/// Takes back the time the track added at an earlier gap: it has moved, or
+/// turned out to be a person.
+fn withdraw(memory: &mut Vec<Remembered>, cfg: &UnmovedObjectConfig, s: &mut TrackState) {
+    let added = std::mem::take(&mut s.banked_ms);
+    if added == 0 {
+        return;
+    }
+    if let Some(i) = memory
+        .iter()
+        .position(|m| m.is_spot_of(&s.label, &s.first_box, cfg.min_iou))
+    {
+        memory[i].still_ms = memory[i].still_ms.saturating_sub(added);
+        if memory[i].still_ms == 0 {
+            memory.swap_remove(i);
         }
     }
 }
@@ -716,7 +754,10 @@ mod tests {
             for age in 0..=600 {
                 let mut objs = vec![at(confidence, seen(1, "person", STANDING, age))];
                 let v = f.classify(&frame(age), &mut objs);
-                assert!(!is_object_static(&objs[0]), "{confidence}: marked at {age} s");
+                assert!(
+                    !is_object_static(&objs[0]),
+                    "{confidence}: marked at {age} s"
+                );
                 assert_eq!(v, UnmovedVerdicts::default());
             }
         }
@@ -754,7 +795,11 @@ mod tests {
         let mut f = filter();
         let mut newly = 0;
         for age in 0..=242 {
-            let c = if (121..=241).contains(&age) { 0.75 } else { 0.25 };
+            let c = if (121..=241).contains(&age) {
+                0.75
+            } else {
+                0.25
+            };
             let mut objs = vec![at(c, seen(1, "person", STANDING, age))];
             newly += f.classify(&frame(age), &mut objs).newly_marked;
             // Under 0.5 again at 242 s: marked again, but not counted twice.
@@ -789,5 +834,136 @@ mod tests {
             let o = one(&mut f, 310 + age, at(0.3, seen(2, "person", STANDING, age)));
             assert_eq!(is_object_static(&o), age == 120, "at {age} s");
         }
+    }
+
+    /// Runs a car on the full frame for `secs` seconds of its age from
+    /// `start`, then ends it.
+    fn parked(f: &mut UnmovedObjectFilter, id: TrackId, start: u64, secs: u64) {
+        fixture(f, id, start, secs);
+        run(f, start + secs + 1, vec![]);
+    }
+
+    /// Runs a new track on box `b` from `start` and returns the age at which
+    /// it is marked.
+    fn marked_at(
+        f: &mut UnmovedObjectFilter,
+        id: TrackId,
+        label: &str,
+        b: BBox,
+        start: u64,
+    ) -> Option<u64> {
+        (0..=300).find(|&age| {
+            let o = at(0.3, seen(id, label, b, age));
+            is_never_moved(&one(f, start + age, o))
+        })
+    }
+
+    #[test]
+    fn time_on_a_spot_adds_up_across_tracks() {
+        let mut f = filter();
+        parked(&mut f, 1, 0, 50);
+        parked(&mut f, 2, 100, 50);
+        assert_eq!(marked_at(&mut f, 3, "vehicle.car", FULL, 200), Some(20));
+    }
+
+    #[test]
+    fn a_recycled_track_id_adds_the_time_of_the_track_before_it() {
+        let mut f = filter();
+        fixture(&mut f, 1, 0, 50);
+        assert_eq!(marked_at(&mut f, 1, "vehicle.car", FULL, 51), Some(70));
+    }
+
+    #[test]
+    fn another_label_or_another_place_starts_from_zero() {
+        let elsewhere = bx(200.0, 100.0, 300.0, 180.0);
+        for (label, b) in [("vehicle.truck", FULL), ("vehicle.car", elsewhere)] {
+            let mut f = filter();
+            parked(&mut f, 1, 0, 50);
+            parked(&mut f, 2, 100, 50);
+            assert_eq!(marked_at(&mut f, 3, label, b, 200), Some(120), "{label}");
+        }
+    }
+
+    #[test]
+    fn time_on_a_spot_expires_with_the_memory() {
+        // Last seen at 50 s; the memory lasts 86400 s.
+        for (gap, expected) in [(86_400, 70), (86_401, 120)] {
+            let mut f = filter();
+            parked(&mut f, 1, 0, 50);
+            let age = marked_at(&mut f, 2, "vehicle.car", FULL, 50 + gap);
+            assert_eq!(age, Some(expected), "after {gap} s");
+        }
+    }
+
+    #[test]
+    fn a_track_that_blinks_is_counted_once() {
+        let mut f = filter();
+        for age in 0..=50 {
+            let objs = vec![seen(1, "vehicle.car", FULL, age)];
+            let blink = age == 20 || age == 40;
+            run(&mut f, age, if blink { vec![] } else { objs });
+        }
+        run(&mut f, 51, vec![]);
+        assert_eq!(marked_at(&mut f, 2, "vehicle.car", FULL, 60), Some(70));
+    }
+
+    #[test]
+    fn a_track_that_moved_adds_no_time() {
+        for blinks in [false, true] {
+            let mut f = filter();
+            parked(&mut f, 1, 0, 30);
+            fixture(&mut f, 2, 40, 50);
+            if blinks {
+                run(&mut f, 91, vec![]);
+            }
+            let away = bx(0.0, 0.0, 200.0, 288.0);
+            one(&mut f, 92, seen(2, "vehicle.car", away, 52));
+            run(&mut f, 93, vec![]);
+            // Only the first track's 30 s count.
+            let age = marked_at(&mut f, 3, "vehicle.car", FULL, 100);
+            assert_eq!(age, Some(90), "blinks: {blinks}");
+        }
+    }
+
+    #[test]
+    fn a_person_who_ends_confident_takes_back_the_time_left_at_a_blink() {
+        let mut f = filter();
+        stood(&mut f, 1, 0.3, 0, 30);
+        // Faint for 50 s, missing for a frame, then clearly a person.
+        stood(&mut f, 2, 0.3, 40, 50);
+        for age in 52..=150 {
+            one(&mut f, 40 + age, at(0.9, seen(2, "person", STANDING, age)));
+        }
+        run(&mut f, 191, vec![]);
+        assert_eq!(marked_at(&mut f, 3, "person", STANDING, 200), Some(90));
+    }
+
+    /// A lost track is emitted for a while on a predicted box. Nothing was
+    /// seen on the spot then, so a busy lane does not fill the memory.
+    #[test]
+    fn time_after_the_last_detection_is_not_counted() {
+        let mut f = filter();
+        fixture(&mut f, 1, 0, 30);
+        for age in 31..=60 {
+            one(&mut f, age, predicted(1, "vehicle.car", FULL, age));
+        }
+        run(&mut f, 61, vec![]);
+        assert_eq!(marked_at(&mut f, 2, "vehicle.car", FULL, 70), Some(90));
+    }
+
+    /// Passing traffic the tracker never links must not push real spots out.
+    #[test]
+    fn a_track_seen_once_takes_no_place_in_the_memory() {
+        let mut f = filter();
+        parked(&mut f, 1, 0, 50);
+        for k in 0..40u64 {
+            let x = k as f32 * 12.0;
+            one(
+                &mut f,
+                60 + k,
+                seen(10 + k, "vehicle.car", bx(x, 0.0, x + 10.0, 10.0), 0),
+            );
+        }
+        assert_eq!(marked_at(&mut f, 2, "vehicle.car", FULL, 100), Some(70));
     }
 }

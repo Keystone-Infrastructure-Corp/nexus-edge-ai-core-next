@@ -72,7 +72,11 @@ fn a_marked_track_is_logged_once_with_its_average_confidence() {
             let mut objects = [TrackedObject {
                 track_id: 1,
                 label: "person".into(),
-                confidence: if (121..=241).contains(&age) { 0.75 } else { 0.25 },
+                confidence: if (121..=241).contains(&age) {
+                    0.75
+                } else {
+                    0.25
+                },
                 bbox: standing,
                 detection_bbox: Some(standing),
                 age_frames: age as u32 + 1,
