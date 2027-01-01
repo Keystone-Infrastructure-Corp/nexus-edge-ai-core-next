@@ -74,8 +74,11 @@ is not in the standard sibling layout.
    `email`, `phone` or any personal identifier with `entity_local_id`; M6 operator labels
    live in a separate table that never replicates. A plate token made with the org's
    plate key, and plate text sealed to the org's public key, are not personal identifiers
-   for this rule and may be stored with `entity_local_id` in the plate spool. Plate text
-   itself is never written to disk, a log or the diagnostics bundle.
+   for this rule and may be stored with `entity_local_id` in the plate spool. A plate
+   token may also be stored in the plate list file and in `plate_suppressions`; neither is
+   ever part of the diagnostics bundle, and a token is never written to `events`, a
+   tracked object's attributes or the bus. Plate text itself is never written to disk, a
+   log or the diagnostics bundle.
 8. **One `nexus-engine` process; privileged work is sudoers-gated (R8).** The engine runs
    as the unprivileged `nexus` user under `nexus-engine.service`: no Docker, no sidecar
    updater, no shared socket. OTA privileged work goes only through the root-owned
