@@ -50,7 +50,7 @@ is not in the standard sibling layout.
    **No face-recognition model at the edge in v1 (hard product invariant).** Names
    containing (any case) `AdaFace`, `ArcFace`, `InsightFace`, `Buffalo`, `FaceNet`,
    `SphereFace`, `CosFace` or `MagFace` fail unconditionally. Body and clothing
-   appearance (DINOv2-S default, OSNet-x1.0 opt-in) is the substrate.
+   appearance (DINOv2-S default, OSNet-AIN x1.0 opt-in) is the substrate.
 3. **Repo boundary is sacred (R1–R3).** No cloud-side crate here; the cloud never
    depends on this repo. The only cross-repo artifact is the generated
    [v1.rs](crates/nexus-cloud-protocol/src/v1.rs) plus `v1.CHECKSUM` of the cloud's

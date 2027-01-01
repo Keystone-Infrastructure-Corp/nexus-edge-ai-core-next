@@ -19,7 +19,9 @@
 #![allow(unsafe_code)]
 
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{sync_channel, RecvTimeoutError};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use ndarray::Array4;
@@ -53,7 +55,9 @@ pub struct DinoV2Extractor {
 impl DinoV2Extractor {
     /// Open an ORT session and run one blank image through it, so a model
     /// that does not match `input_w`, `input_h` and `expected_dim` is
-    /// refused here with [`ExtractorError::ModelLoad`].
+    /// refused here with [`ExtractorError::ModelLoad`]. That run is given
+    /// [`session_tuning::ACCELERATED_BUILD_TIMEOUT`], like the session
+    /// build, so a hung accelerator cannot stop the engine's boot.
     ///
     /// * `model_path` — path to the ONNX, normally
     ///   `models/dinov2_s_224.onnx` resolved from the engine config.
@@ -81,10 +85,13 @@ impl DinoV2Extractor {
     ) -> Result<Self, ExtractorError> {
         let mut built = session_tuning::build_session(model_path, ep_priority, &tuning)
             .map_err(ExtractorError::ModelLoad)?;
-        // shortcut: this run has no timeout, unlike the session build; bound
-        // it if a provider is ever seen to hang on its first inference.
         let blank = Array4::<f32>::zeros((1, 3, input_h as usize, input_w as usize));
-        run_dinov2(&mut built.session, &blank, expected_dim).map_err(|e| {
+        let (built, ran) = run_within(session_tuning::ACCELERATED_BUILD_TIMEOUT, move || {
+            let ran = run_dinov2(&mut built.session, &blank, expected_dim);
+            (built, ran)
+        })
+        .map_err(|why| ExtractorError::ModelLoad(format!("{}: {why}", model_path.display())))?;
+        ran.map_err(|e| {
             ExtractorError::ModelLoad(format!(
                 "{} does not take {input_w}x{input_h} input and return {expected_dim} values: {e}",
                 model_path.display()
@@ -111,6 +118,29 @@ impl DinoV2Extractor {
             _model_path: model_path.to_path_buf(),
         })
     }
+}
+
+/// Run `f` on its own thread and give up after `timeout`. The thread is
+/// abandoned, not cancelled: a provider stuck in an FFI call cannot be
+/// interrupted.
+fn run_within<T: Send + 'static>(
+    timeout: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    let (tx, rx) = sync_channel(1);
+    std::thread::Builder::new()
+        .name("reid-first-run".to_owned())
+        .spawn(move || {
+            let _ = tx.send(f());
+        })
+        .map_err(|e| format!("could not start the first inference: {e}"))?;
+    rx.recv_timeout(timeout).map_err(|e| match e {
+        RecvTimeoutError::Timeout => format!(
+            "the first inference did not finish within {}s",
+            timeout.as_secs()
+        ),
+        RecvTimeoutError::Disconnected => "the first inference panicked".to_owned(),
+    })
 }
 
 #[async_trait]
@@ -585,6 +615,23 @@ pub fn run_dinov2(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// An accelerator that never returns from its first run must not hold up
+    /// the engine's boot.
+    #[test]
+    fn a_first_run_that_hangs_is_abandoned_at_the_deadline() {
+        let started = std::time::Instant::now();
+        let got = run_within(std::time::Duration::from_millis(100), || {
+            std::thread::sleep(std::time::Duration::from_secs(20));
+        });
+        assert!(got.is_err(), "the hung run was waited for");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+
+        assert_eq!(
+            run_within(std::time::Duration::from_secs(30), || 7u8),
+            Ok(7)
+        );
+    }
 
     #[test]
     fn open_missing_model_returns_model_load_error_not_panic() {

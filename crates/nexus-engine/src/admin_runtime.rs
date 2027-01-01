@@ -37,11 +37,14 @@
 //! boundary instead of mid-request.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
-use nexus_config::{AuthConfig, AuthMode, OidcConfig};
+use nexus_config::{AuthConfig, AuthMode, OidcConfig, ReidConfig, ReidModel};
+use nexus_reid::Extractor;
 use nexus_store::audit::AuditOutcome;
 use nexus_store::Store;
 use nexus_types::HdTransport;
@@ -1685,31 +1688,33 @@ pub async fn get_server_all(
 }
 
 // ===========================================================
-// Section 10 — Re-ID master switch (Wedge Phase 5.6 follow-up)
+// Section 10 — Re-ID master switch and model (Phase 5.6, SPEC-243)
 // ===========================================================
 //
 // `PUT /v1/admin/reid/config` flips the cross-camera re-ID
-// worker on or off. The live + pending state is surfaced by the
-// existing `GET /v1/admin/reid/status` handler in `api.rs`
-// (it reads [`KEY_REID_ENABLED`] to compute the pending-restart
-// marker); this section owns the writer plus the boot-time
-// resolver `main.rs` calls before constructing the worker.
+// worker on or off and, when the request carries `model_id`, chooses
+// the model it runs. The live + pending state is surfaced by the
+// existing `GET /v1/admin/reid/status` handler in `api.rs`; this
+// section owns the writer plus the boot-time resolvers `main.rs`
+// calls before constructing the worker.
 //
-// Enabling re-ID is restart-required: the worker builds its ORT
-// session (DINOv2-S appearance extractor) once at boot and is not
-// rebuilt per-frame. So the PUT persists the requested flag to
-// `engine_runtime_settings.reid_enabled`, audit-logs, and returns
-// `{ restart_required: true }`; the operator then hits
-// `POST /v1/admin/server/restart` to apply it. Boot folds the
-// persisted flag over `nexus.toml`'s `[reid] enabled` via
-// [`resolve_persisted_reid_enabled`].
+// Both are restart-required: the worker builds its ORT session once
+// at boot and is not rebuilt per-frame. So the PUT persists to
+// `engine_runtime_settings.reid_enabled` and `.reid_model_id`,
+// audit-logs, and returns `{ restart_required: true }`; the operator
+// then hits `POST /v1/admin/server/restart` to apply it. Boot folds
+// the stored values over `nexus.toml`'s `[reid]` via
+// [`resolve_persisted_reid_enabled`] and
+// [`resolve_persisted_reid_model`].
 //
-// Scope note (WEDGE_PLAN invariant): this toggle flips the master
-// switch ONLY. The model stays the bundled DINOv2-S appearance
-// extractor — `build_reid_extractor` in `main.rs` auto-resolves the
-// release-staged `share/models/dinov2_s_224.onnx` when `model_path`
-// is unset — and never selects a face-recognition model. Per-model
-// and emit-cadence knobs remain `nexus.toml`-only for now.
+// Scope note (WEDGE_PLAN invariant): only the appearance models in
+// [`nexus_config::REID_MODELS`] can be chosen, so no face-recognition
+// model can be selected here. A model's file is
+// `share/models/<file>` in the release folder, or `[reid] model_path`
+// for the model `nexus.toml` names. A file copied by hand into
+// `share/models` is lost at the next engine upgrade, which installs a
+// new release folder; a `model_path` outside the release folder is
+// kept. The emit-cadence knobs remain `nexus.toml`-only.
 
 /// Operator-persisted re-ID master switch. A present row wins over
 /// `nexus.toml`'s `[reid] enabled`. Stored as the literal string
@@ -1717,11 +1722,18 @@ pub async fn get_server_all(
 /// `api.rs` can read it to compute the pending-restart marker.
 pub(crate) const KEY_REID_ENABLED: &str = "reid_enabled";
 
+/// Operator-chosen re-ID model id. A present row wins over `nexus.toml`'s
+/// `[reid] model_id`; see [`resolve_persisted_reid_model`].
+pub(crate) const KEY_REID_MODEL_ID: &str = "reid_model_id";
+
 #[derive(Debug, Deserialize)]
 pub struct PutReidConfigReq {
     /// Desired master-switch state. `true` turns the cross-camera
     /// re-ID worker on at next restart; `false` turns it off.
     pub enabled: bool,
+    /// Model to run from the next restart, an id in
+    /// [`nexus_config::REID_MODELS`]. Omitted leaves the stored choice alone.
+    pub model_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1731,6 +1743,10 @@ pub struct PutReidConfigOut {
     pub current_enabled: bool,
     /// The persisted state that takes effect at next restart.
     pub pending_enabled: bool,
+    /// The model running now.
+    pub current_model_id: String,
+    /// The model the next restart will use.
+    pub pending_model_id: String,
     pub restart_required: bool,
 }
 
@@ -1743,9 +1759,36 @@ pub async fn put_reid_config(
 ) -> Result<Json<PutReidConfigOut>, ApiError> {
     let current_enabled = s.reid_config.enabled;
     let new_enabled = req.enabled;
+    let mut before = serde_json::json!({ "enabled": current_enabled });
+    let mut after = serde_json::json!({ "enabled": new_enabled });
 
-    let before_str = serde_json::to_string(&serde_json::json!({ "enabled": current_enabled })).ok();
-    let after_str = serde_json::to_string(&serde_json::json!({ "enabled": new_enabled })).ok();
+    if let Some(id) = req.model_id.as_deref() {
+        let Some((_, path)) = s.reid_models.iter().find(|(m, _)| m.id == id) else {
+            let known: Vec<&str> = s.reid_models.iter().map(|(m, _)| m.id).collect();
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "\"{id}\" is not a re-ID model this core knows. Choose one of: {}.",
+                    known.join(", ")
+                ),
+            ));
+        };
+        if !path.is_file() {
+            let file = path.file_name().unwrap_or_default().to_string_lossy();
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "The file for re-ID model {id} ({file}) is not on this core. \
+                     Install an engine release that includes it, or add the file, then try again."
+                ),
+            ));
+        }
+        before["model_id"] = serde_json::json!(s.reid_config.model_id);
+        after["model_id"] = serde_json::json!(id);
+    }
+
+    let before_str = serde_json::to_string(&before).ok();
+    let after_str = serde_json::to_string(&after).ok();
     let value = if new_enabled { "true" } else { "false" };
 
     let tx_res: Result<(), nexus_store::StoreError> = async {
@@ -1753,6 +1796,11 @@ pub async fn put_reid_config(
         s.store
             .write_runtime_setting_tx(&mut tx, KEY_REID_ENABLED, Some(value))
             .await?;
+        if let Some(id) = req.model_id.as_deref() {
+            s.store
+                .write_runtime_setting_tx(&mut tx, KEY_REID_MODEL_ID, Some(id))
+                .await?;
+        }
         crate::auth::admin_audit::audit_admin_action_in_tx(
             &s.store,
             &mut tx,
@@ -1781,12 +1829,20 @@ pub async fn put_reid_config(
     tracing::warn!(
         current_enabled,
         new_enabled,
-        "admin set re-ID enabled flag; restart required to apply",
+        new_model_id = ?req.model_id,
+        "admin set re-ID config; restart required to apply",
     );
+
+    let current_model_id = s.reid_config.model_id.clone();
+    let pending_model_id = read_stored_reid_model_id(&s.store)
+        .await
+        .unwrap_or_else(|| current_model_id.clone());
 
     Ok(Json(PutReidConfigOut {
         current_enabled,
         pending_enabled: new_enabled,
+        current_model_id,
+        pending_model_id,
         restart_required: true,
     }))
 }
@@ -1829,6 +1885,128 @@ pub async fn resolve_persisted_reid_enabled(store: &Store, toml_enabled: bool) -
             tracing::warn!(error = %e, "could not read reid_enabled from engine_runtime_settings; using nexus.toml");
             toml_enabled
         }
+    }
+}
+
+/// The file this core loads for `model`: `[reid] model_path` when `reid`
+/// names this model and sets a path, otherwise the release's own
+/// `<release>/share/models/<file>`, the layout `release.yml` stages. No
+/// other folder is searched.
+pub fn reid_model_path(reid: &ReidConfig, model: &ReidModel) -> PathBuf {
+    if let Some(path) = reid
+        .model_path
+        .as_ref()
+        .filter(|_| reid.model_id == model.id)
+    {
+        return path.clone();
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.parent()?.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("/opt/nexus/current"))
+        .join("share/models")
+        .join(model.file)
+}
+
+/// Every known model with its [`reid_model_path`]. Call it with the
+/// `nexus.toml` values, before a stored choice replaces them.
+pub fn reid_model_files(toml: &ReidConfig) -> Vec<(ReidModel, PathBuf)> {
+    nexus_config::REID_MODELS
+        .iter()
+        .map(|m| (*m, reid_model_path(toml, m)))
+        .collect()
+}
+
+/// The operator's stored model choice. An unreadable row counts as none.
+pub(crate) async fn read_stored_reid_model_id(store: &Store) -> Option<String> {
+    match store.read_runtime_setting(KEY_REID_MODEL_ID).await {
+        Ok(row) => row.flatten(),
+        Err(e) => {
+            tracing::warn!(error = %e, "could not read reid_model_id from engine_runtime_settings; using nexus.toml");
+            None
+        }
+    }
+}
+
+/// Forget a stored model this core cannot run, so the status stops
+/// reporting it and the next boot does not try it again.
+async fn clear_stored_reid_model(store: &Store, stored: &str, why: &str) {
+    tracing::warn!(
+        stored,
+        why,
+        "the chosen re-ID model cannot run; clearing the choice and using nexus.toml",
+    );
+    if let Err(e) = store.write_runtime_setting(KEY_REID_MODEL_ID, None).await {
+        tracing::warn!(error = %e, "could not clear reid_model_id");
+    }
+}
+
+/// Apply the stored model over `nexus.toml`: `reid` then carries that
+/// model's id, dim and path. A choice that is unknown or whose file is gone
+/// is cleared instead. For a known model the dim always comes from the model
+/// table.
+///
+/// Returns the `nexus.toml` config when the stored model replaced it, for
+/// [`open_reid_extractor`] to fall back to. Called from `main.rs` before
+/// `cfg.reid` is used or cloned.
+pub async fn resolve_persisted_reid_model(
+    store: &Store,
+    reid: &mut ReidConfig,
+    models: &[(ReidModel, PathBuf)],
+) -> Option<ReidConfig> {
+    if let Some(model) = nexus_config::reid_model(&reid.model_id) {
+        if reid.dim != model.dim {
+            tracing::warn!(
+                model_id = model.id,
+                configured = reid.dim,
+                actual = model.dim,
+                "[reid] dim does not match the model; using the model's own",
+            );
+            reid.dim = model.dim;
+        }
+    }
+    let stored = read_stored_reid_model_id(store).await?;
+    let Some((model, path)) = models.iter().find(|(m, _)| m.id == stored) else {
+        clear_stored_reid_model(store, &stored, "this engine does not know it").await;
+        return None;
+    };
+    if !path.is_file() {
+        clear_stored_reid_model(store, &stored, "its file is not on this core").await;
+        return None;
+    }
+    if model.id == reid.model_id {
+        return None;
+    }
+    tracing::warn!(
+        stored,
+        toml_model_id = %reid.model_id,
+        "applying operator-chosen re-ID model from engine_runtime_settings (overrides nexus.toml)",
+    );
+    let toml = reid.clone();
+    reid.model_id = stored;
+    reid.dim = model.dim;
+    reid.model_path = Some(path.clone());
+    Some(toml)
+}
+
+/// Open the extractor for `reid` with `build`, which answers with a mock
+/// when it refuses the model. When `reid` is a stored choice (`toml` is the
+/// config it replaced) and is refused, clear the choice and open `toml`
+/// instead, leaving `reid` describing the model that runs.
+pub async fn open_reid_extractor(
+    store: &Store,
+    reid: &mut ReidConfig,
+    toml: Option<ReidConfig>,
+    build: impl Fn(&ReidConfig) -> Arc<dyn Extractor>,
+) -> Arc<dyn Extractor> {
+    let extractor = build(reid);
+    match toml {
+        Some(toml) if extractor.model_id() != reid.model_id => {
+            clear_stored_reid_model(store, &reid.model_id, "it was refused when opened").await;
+            *reid = toml;
+            build(reid)
+        }
+        _ => extractor,
     }
 }
 
@@ -2040,18 +2218,191 @@ mod tests {
         // typed client posts exactly this.
         let req: PutReidConfigReq = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
         assert!(req.enabled);
+        assert_eq!(req.model_id, None);
 
         // Response: the three fields the UI reads to render the
         // pending-restart affordance.
         let out = PutReidConfigOut {
             current_enabled: false,
             pending_enabled: true,
+            current_model_id: "dinov2-s-v1".into(),
+            pending_model_id: "dinov2-s-v1".into(),
             restart_required: true,
         };
         let v = serde_json::to_value(&out).unwrap();
         assert_eq!(v["current_enabled"], serde_json::json!(false));
         assert_eq!(v["pending_enabled"], serde_json::json!(true));
         assert_eq!(v["restart_required"], serde_json::json!(true));
+    }
+
+    const DINO: &str = "dinov2-s-v1";
+    const OSNET: &str = "osnet-ain-x1.0-v1";
+
+    async fn reid_test_store(dir: &std::path::Path) -> Store {
+        Store::open(&nexus_config::StoreConfig {
+            url: format!("sqlite:{}?mode=rwc", dir.join("nexus.db").display()),
+            seed_from_config: false,
+            duckdb_attach: false,
+            duckdb_path: PathBuf::from("/tmp/unused.duckdb"),
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn stored_model(store: &Store) -> Option<String> {
+        store
+            .read_runtime_setting(KEY_REID_MODEL_ID)
+            .await
+            .unwrap()
+            .flatten()
+    }
+
+    /// `[reid] model_path` belongs to the model `nexus.toml` names; the other
+    /// model always comes from the release folder.
+    #[test]
+    fn reid_model_path_applies_only_to_the_model_nexus_toml_names() {
+        let files = |model_id: &str, model_path: Option<&str>| {
+            reid_model_files(&ReidConfig {
+                model_id: model_id.into(),
+                model_path: model_path.map(Into::into),
+                ..Default::default()
+            })
+            .into_iter()
+            .map(|(m, p)| (m.id, p))
+            .collect::<Vec<_>>()
+        };
+        let custom = PathBuf::from("/srv/custom.onnx");
+
+        let named_osnet = files(OSNET, Some("/srv/custom.onnx"));
+        assert_eq!(named_osnet.len(), 2);
+        assert_eq!(named_osnet[0].0, DINO);
+        assert!(named_osnet[0].1.ends_with("share/models/dinov2_s_224.onnx"));
+        assert_eq!(named_osnet[1], (OSNET, custom.clone()));
+
+        let named_dino = files(DINO, Some("/srv/custom.onnx"));
+        assert_eq!(named_dino[0], (DINO, custom.clone()));
+        assert!(named_dino[1]
+            .1
+            .ends_with("share/models/osnet_ain_x1_0_256x128.onnx"));
+
+        // A path for a model the engine does not know belongs to no row.
+        assert!(files("mystery", Some("/srv/custom.onnx"))
+            .iter()
+            .all(|(_, p)| *p != custom));
+        assert!(files(DINO, None)[0]
+            .1
+            .ends_with("share/models/dinov2_s_224.onnx"));
+    }
+
+    #[tokio::test]
+    async fn stored_reid_model_replaces_the_nexus_toml_model_at_boot() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = reid_test_store(dir.path()).await;
+        let osnet_file = dir.path().join("osnet.onnx");
+        std::fs::write(&osnet_file, b"x").unwrap();
+        let models = [
+            (
+                nexus_config::REID_MODELS[0],
+                dir.path().join("absent-dino.onnx"),
+            ),
+            (nexus_config::REID_MODELS[1], osnet_file.clone()),
+        ];
+        // A dim that disagrees with the model table is corrected.
+        let toml = ReidConfig {
+            dim: 512,
+            ..Default::default()
+        };
+
+        let mut reid = toml.clone();
+        let replaced = resolve_persisted_reid_model(&store, &mut reid, &models).await;
+        assert_eq!((reid.model_id.as_str(), reid.dim), (DINO, 384));
+        assert_eq!(replaced, None, "nothing stored, nothing replaced");
+
+        store
+            .write_runtime_setting(KEY_REID_MODEL_ID, Some(OSNET))
+            .await
+            .unwrap();
+        let mut reid = toml.clone();
+        let replaced = resolve_persisted_reid_model(&store, &mut reid, &models)
+            .await
+            .expect("the nexus.toml model is handed back for the fallback");
+        assert_eq!((reid.model_id.as_str(), reid.dim), (OSNET, 512));
+        assert_eq!(reid.model_path, Some(osnet_file));
+        assert_eq!((replaced.model_id.as_str(), replaced.dim), (DINO, 384));
+        assert_eq!(replaced.model_path, None);
+        assert_eq!(stored_model(&store).await.as_deref(), Some(OSNET));
+    }
+
+    /// A stored model this core cannot run must not stop re-ID or leave a
+    /// restart pending forever: the engine runs the `nexus.toml` model and
+    /// forgets the choice.
+    #[tokio::test]
+    async fn unusable_stored_reid_model_is_cleared_and_nexus_toml_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = reid_test_store(dir.path()).await;
+        let models = nexus_config::REID_MODELS.map(|m| (m, dir.path().join(m.file)));
+        for (stored, why) in [("osnet-x1.0-v1", "unknown"), (OSNET, "file gone")] {
+            store
+                .write_runtime_setting(KEY_REID_MODEL_ID, Some(stored))
+                .await
+                .unwrap();
+            let mut reid = ReidConfig::default();
+            let replaced = resolve_persisted_reid_model(&store, &mut reid, &models).await;
+            assert_eq!(reid, ReidConfig::default(), "{why}");
+            assert_eq!(replaced, None, "{why}");
+            assert_eq!(stored_model(&store).await, None, "{why}");
+        }
+    }
+
+    /// A stored model refused when opened falls back the same way, and the
+    /// running config then describes the model that did open.
+    #[tokio::test]
+    async fn stored_reid_model_refused_on_open_falls_back_to_nexus_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = reid_test_store(dir.path()).await;
+        let chosen = ReidConfig {
+            model_id: OSNET.into(),
+            dim: 512,
+            model_path: Some("/srv/osnet.onnx".into()),
+            ..Default::default()
+        };
+        // As `build_reid_extractor`: a refused model comes back as its mock.
+        let opens_only = |good: &'static str| {
+            move |c: &ReidConfig| -> Arc<dyn Extractor> {
+                let prefix = if c.model_id == good { "" } else { "mock_" };
+                Arc::new(nexus_reid::MockExtractor::with_config(
+                    format!("{prefix}{}", c.model_id),
+                    c.dim,
+                ))
+            }
+        };
+
+        store
+            .write_runtime_setting(KEY_REID_MODEL_ID, Some(OSNET))
+            .await
+            .unwrap();
+        let mut reid = chosen.clone();
+        let x = open_reid_extractor(
+            &store,
+            &mut reid,
+            Some(ReidConfig::default()),
+            opens_only(OSNET),
+        )
+        .await;
+        assert_eq!((x.model_id(), x.dim()), (OSNET, 512));
+        assert_eq!(reid, chosen);
+        assert_eq!(stored_model(&store).await.as_deref(), Some(OSNET));
+
+        let x = open_reid_extractor(
+            &store,
+            &mut reid,
+            Some(ReidConfig::default()),
+            opens_only(DINO),
+        )
+        .await;
+        assert_eq!((x.model_id(), x.dim()), (DINO, 384));
+        assert_eq!(reid, ReidConfig::default());
+        assert_eq!(stored_model(&store).await, None);
     }
 
     #[test]

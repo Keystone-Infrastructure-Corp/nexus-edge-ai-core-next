@@ -452,7 +452,7 @@ pub fn build_diag_ready_envelope(
 /// # Wire-shape invariants
 ///
 /// * `embedding_model` MUST match the cloud's allowlist
-///   (`dinov2-s-v1`, `osnet-x1.0-v1` as of v1). Anything else is
+///   (`dinov2-s-v1`, `osnet-ain-x1.0-v1`). Anything else is
 ///   rejected by the gateway with `embedding_model_unknown`; mock
 ///   model ids (e.g. `mock_dinov2_s_224` produced by
 ///   [`nexus_reid::MockExtractor::default`]) should NOT be published
@@ -481,7 +481,8 @@ pub struct EntitySightingProjection {
     pub entity_local_id: String,
     /// Raw L2-normalised float32 embedding in little-endian wire
     /// order. Length MUST equal `embedding_model`'s declared
-    /// dimension (384 for `dinov2-s-v1`, 512 for `osnet-x1.0-v1`).
+    /// dimension (384 for `dinov2-s-v1`, 512 for
+    /// `osnet-ain-x1.0-v1`).
     /// `build_entity_sighting_envelope` base64-encodes this verbatim.
     pub embedding: Vec<f32>,
     /// Model id string from [`nexus_reid::Extractor::model_id`]. MUST

@@ -309,6 +309,10 @@ pub struct ApiState {
     /// live per-camera emit counters. Restart-required: this
     /// value never changes for the lifetime of the process.
     pub reid_config: Arc<nexus_config::ReidConfig>,
+    /// Every re-ID model with the file this core would load for it, from
+    /// [`crate::admin_runtime::reid_model_files`]. The list is fixed at boot;
+    /// whether a file is present is checked on each request.
+    pub reid_models: Arc<Vec<(nexus_config::ReidModel, PathBuf)>>,
     /// Phase 7.6.6 — whether the generic LAN device proxy
     /// (`POST /v1/admin/proxy`) is enabled. Sourced from
     /// `[lan_proxy] enabled` at boot; defaults `false` (the feature
@@ -427,10 +431,10 @@ pub fn router(state: ApiState) -> Router {
             "/v1/admin/system/metrics-history",
             get(crate::system_metrics::get_metrics_history),
         )
-        // Wedge Phase 5.6 follow-up — re-ID master-switch writer.
-        // Restart-required (the worker's ORT session is built once
-        // at boot); persists to `engine_runtime_settings.reid_enabled`
-        // and returns `{ restart_required: true }`. The cloud console
+        // Wedge Phase 5.6 follow-up — re-ID master switch and model
+        // writer. Restart-required (the worker's ORT session is built
+        // once at boot); persists to `engine_runtime_settings`
+        // (`reid_enabled`, `reid_model_id`) and returns `{ restart_required: true }`. The cloud console
         // reaches this via the generic `/admin/*` passthrough proxy,
         // so a human-initiated enable carries a verified actor_token.
         .route(
@@ -6112,7 +6116,9 @@ async fn post_admin_sink_test(
 // boot-time `[reid]` config snapshot with the live per-camera emit
 // counters from `ReidStatsRegistry` so an operator standing next
 // to the box can answer the question "is the re-ID worker actually
-// firing for the camera I'm walking in front of?".
+// firing for the camera I'm walking in front of?". It also lists
+// every re-ID model with whether its file is on this core, and any
+// switch or model choice waiting for a restart.
 //
 // Shape is intentionally stable across the disabled / enabled
 // branches: when `reid.enabled = false`, the `cameras` array is
@@ -6126,7 +6132,7 @@ async fn post_admin_sink_test(
 struct ReidStatusResp {
     enabled: bool,
     model_id: String,
-    /// Configured embedding dimension. The worker only publishes
+    /// Embedding dimension of the running model. The worker only publishes
     /// snapshots whose extracted embedding length matches this
     /// value exactly — a mismatch drops the snapshot with a WARN
     /// and skips the `emit_count` bump.
@@ -6140,9 +6146,22 @@ struct ReidStatusResp {
     /// the engine hasn't restarted yet. `None` when the persisted
     /// value matches the live state (or no override exists).
     pending_enabled: Option<bool>,
-    /// Convenience mirror of `pending_enabled.is_some()` so the UI
-    /// can render a "pending restart" banner without re-deriving it.
+    /// Every model the engine knows, in table order.
+    models: Vec<ReidModelRow>,
+    /// The model the next restart will use, when the operator chose
+    /// one that is not running yet.
+    pending_model_id: Option<String>,
+    /// True when the switch or the model is pending, so the UI can
+    /// render a "pending restart" banner without re-deriving it.
     restart_required: bool,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct ReidModelRow {
+    model_id: &'static str,
+    dim: usize,
+    /// Whether the model's file is on this core right now.
+    available: bool,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -6186,6 +6205,18 @@ async fn get_admin_reid_status(State(s): State<ApiState>) -> Json<ReidStatusResp
         .flatten()
         .and_then(|raw| raw.trim().parse::<bool>().ok())
         .filter(|p| *p != cfg.enabled);
+    let pending_model_id = crate::admin_runtime::read_stored_reid_model_id(&s.store)
+        .await
+        .filter(|id| *id != cfg.model_id);
+    let models = s
+        .reid_models
+        .iter()
+        .map(|(m, path)| ReidModelRow {
+            model_id: m.id,
+            dim: m.dim,
+            available: path.is_file(),
+        })
+        .collect();
     Json(ReidStatusResp {
         enabled: cfg.enabled,
         model_id: cfg.model_id.clone(),
@@ -6193,8 +6224,10 @@ async fn get_admin_reid_status(State(s): State<ApiState>) -> Json<ReidStatusResp
         emit_interval_s: cfg.emit_interval_s,
         min_track_age_frames: cfg.min_track_age_frames,
         cameras,
-        restart_required: pending_enabled.is_some(),
+        restart_required: pending_enabled.is_some() || pending_model_id.is_some(),
         pending_enabled,
+        models,
+        pending_model_id,
     })
 }
 
@@ -6890,6 +6923,9 @@ pub(crate) mod tests {
             // and exercises the same code paths as a real
             // operator who left `[reid]` defaulted.
             reid_config: Arc::new(nexus_config::ReidConfig::default()),
+            reid_models: Arc::new(crate::admin_runtime::reid_model_files(
+                &nexus_config::ReidConfig::default(),
+            )),
             // Phase 7.6.6 — enabled in the test router so the LAN-proxy
             // route tests exercise the real handler; the default-off
             // behaviour is pinned by the nexus-config default test.
@@ -9816,6 +9852,138 @@ pub(crate) mod tests {
         // TOML says enabled=true, but the persisted "false" wins.
         let resolved_off = crate::admin_runtime::resolve_persisted_reid_enabled(&store, true).await;
         assert!(!resolved_off);
+    }
+
+    /// SPEC-243 — choosing the re-ID model. Both refusals write nothing, a
+    /// choice reads back as pending, a request without `model_id` leaves it
+    /// alone, and the status checks each model file when asked.
+    #[tokio::test]
+    async fn reid_model_choice_persists_and_reports_pending() {
+        use axum::body::to_bytes;
+        use serde_json::json;
+        const ADMIN_SECRET: &[u8] = b"reid-model-choice-secret-abc";
+        const DINO: &str = "dinov2-s-v1";
+        const OSNET: &str = "osnet-ain-x1.0-v1";
+        let (mut state, store, dir, _reg, _bus) = build_test_state(Some(ADMIN_SECRET)).await;
+        let osnet_file = dir.path().join("osnet_ain_x1_0_256x128.onnx");
+        state.reid_models = Arc::new(
+            nexus_config::REID_MODELS
+                .map(|m| (m, dir.path().join(m.file)))
+                .to_vec(),
+        );
+        let app = super::router(state);
+        let token = sign_admin_jwt(ADMIN_SECRET);
+        let call = |method: Method, path: &str, body: String| {
+            let mut req = Request::builder()
+                .method(method)
+                .uri(format!("/api/v1/admin/reid/{path}"))
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::from(body))
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(loopback_peer()));
+            let app = app.clone();
+            async move {
+                let res = app.oneshot(req).await.unwrap();
+                let status = res.status();
+                let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+                (status, String::from_utf8(bytes.to_vec()).unwrap())
+            }
+        };
+        let put = |body: serde_json::Value| call(Method::PUT, "config", body.to_string());
+        let status = || async {
+            let (code, body) = call(Method::GET, "status", String::new()).await;
+            assert_eq!(code, StatusCode::OK);
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()
+        };
+        let stored = |key: &'static str| {
+            let store = store.clone();
+            async move { store.read_runtime_setting(key).await.unwrap().flatten() }
+        };
+        let audits = || async {
+            store
+                .list_audit_filtered(&nexus_store::AuditFilter::default(), 200, 0)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|r| r.action == "reid.config.put")
+                .map(|r| {
+                    let json = |s: Option<String>| {
+                        serde_json::from_str::<serde_json::Value>(&s.unwrap()).unwrap()
+                    };
+                    (json(r.before_json), json(r.after_json))
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // Neither file is there yet.
+        let s = status().await;
+        assert_eq!(
+            s["models"],
+            json!([
+                { "model_id": DINO, "dim": 384, "available": false },
+                { "model_id": OSNET, "dim": 512, "available": false },
+            ])
+        );
+        assert_eq!(s["pending_model_id"], json!(null));
+        assert_eq!(s["restart_required"], json!(false));
+
+        // Both refusals say what is wrong and write nothing.
+        let (code, body) = put(json!({ "enabled": true, "model_id": "osnet-x1.0-v1" })).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(body.contains("osnet-x1.0-v1"), "{body}");
+        let (code, body) = put(json!({ "enabled": true, "model_id": OSNET })).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(body.contains("osnet_ain_x1_0_256x128.onnx"), "{body}");
+        assert!(
+            !body.contains(dir.path().to_str().unwrap()),
+            "the full path leaked: {body}"
+        );
+        assert_eq!(stored(crate::admin_runtime::KEY_REID_ENABLED).await, None);
+        assert_eq!(stored(crate::admin_runtime::KEY_REID_MODEL_ID).await, None);
+        assert_eq!(audits().await.len(), 0);
+
+        // The file arrives: available on the next request, and choosable.
+        std::fs::write(&osnet_file, b"x").unwrap();
+        assert_eq!(status().await["models"][1]["available"], json!(true));
+        let (code, body) = put(json!({ "enabled": false, "model_id": OSNET })).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+            json!({
+                "current_enabled": false,
+                "pending_enabled": false,
+                "current_model_id": DINO,
+                "pending_model_id": OSNET,
+                "restart_required": true,
+            })
+        );
+        assert_eq!(
+            audits().await,
+            [(
+                json!({ "enabled": false, "model_id": DINO }),
+                json!({ "enabled": false, "model_id": OSNET }),
+            )]
+        );
+        // The switch matches the running state, so only the model is pending.
+        let s = status().await;
+        assert_eq!(s["model_id"], json!(DINO));
+        assert_eq!(s["pending_enabled"], json!(null));
+        assert_eq!(s["pending_model_id"], json!(OSNET));
+        assert_eq!(s["restart_required"], json!(true));
+
+        // No `model_id`: the stored model stays, and the audit omits it.
+        let (code, body) = put(json!({ "enabled": true })).await;
+        assert_eq!(code, StatusCode::OK);
+        let out: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(out["pending_model_id"], json!(OSNET));
+        assert_eq!(
+            stored(crate::admin_runtime::KEY_REID_MODEL_ID).await,
+            Some(OSNET.to_string())
+        );
+        assert!(audits()
+            .await
+            .contains(&(json!({ "enabled": false }), json!({ "enabled": true }))));
     }
 
     /// The critical at-rest test: PUT a cloud backend with a

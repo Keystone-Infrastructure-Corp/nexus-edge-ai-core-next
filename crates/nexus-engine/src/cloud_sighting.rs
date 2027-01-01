@@ -24,7 +24,8 @@
 //! ### Cloud-allowlist gate
 //!
 //! The cloud's edge-gateway rejects any `embedding_model` not in
-//! `('dinov2-s-v1', 'osnet-x1.0-v1')` (see migration `0035` CHECK).
+//! `('dinov2-s-v1', 'osnet-ain-x1.0-v1')`, the ids in
+//! [`nexus_config::REID_MODELS`].
 //! When the configured extractor's `model_id` starts with `"mock_"`
 //! we treat this as a dev-mode round-trip test and skip the cloud
 //! publish entirely (just log at debug). That lets a developer run
@@ -69,7 +70,8 @@ struct QueuedSighting {
     track_id: u64,
     entity_local_id: String,
     /// Pre-cropped + pre-resized RGB24 buffer at the extractor's
-    /// expected input dims (typically 224×224 for DINOv2-S).
+    /// expected input dims (224×224 for DINOv2-S, 128×256 for
+    /// OSNet-AIN).
     /// `Arc` so the engine's batched ORT path can hand the worker
     /// stable references without copying.
     crop: Arc<Vec<u8>>,

@@ -54,23 +54,23 @@ pub struct ReidConfig {
     /// cloud.
     #[serde(default)]
     pub enabled: bool,
-    /// Optional ONNX model path. When `Some(_)` AND the engine is
-    /// built with `--features ort`, the engine loads
-    /// `nexus_reid::DinoV2Extractor`. When `None` (or `ort` feature
-    /// off), the engine falls back to
-    /// `nexus_reid::MockExtractor::with_config(model_id, dim)` —
-    /// useful for end-to-end wire tests against a real cloud without
-    /// shipping ONNX weights to the dev box.
+    /// Optional ONNX file for the model named by `model_id`, and only
+    /// that one. `None` uses the release's own `share/models/<file>`
+    /// ([`ReidModel::file`]). With no usable file, or the engine's `ort`
+    /// feature off, a `nexus_reid::MockExtractor` runs instead and nothing
+    /// is published. A file copied by hand into `share/models` is lost at
+    /// the next engine upgrade; a path outside the release folder is kept.
     #[serde(default)]
     pub model_path: Option<PathBuf>,
     /// Model id string. MUST match the cloud's wire allowlist —
     /// "dinov2-s-v1" (384-dim, default) or "osnet-ain-x1.0-v1" (512-dim);
-    /// see [`REID_MODELS`].
-    /// Anything else is rejected by the edge-gateway at ingest time.
+    /// see [`REID_MODELS`]. Anything else logs an error and runs the mock.
+    /// A model chosen through the admin API wins over this one.
     #[serde(default = "default_reid_model_id")]
     pub model_id: String,
-    /// Embedding dimension. Must match `model_id`'s declared dim
-    /// (384 for dinov2-s-v1, 512 for osnet-ain-x1.0-v1).
+    /// Embedding dimension. For a known `model_id` the engine uses the
+    /// model's own (384 for dinov2-s-v1, 512 for osnet-ain-x1.0-v1) and
+    /// warns when this disagrees.
     #[serde(default = "default_reid_dim")]
     pub dim: usize,
     /// Periodic re-emit cadence in seconds. After the first
@@ -139,7 +139,7 @@ pub struct ReidConfig {
     #[serde(default = "default_reid_max_overlap_iou")]
     pub max_overlap_iou: f32,
     /// EP priority list for the ORT session. Applies to the auto-discovered
-    /// release-staged `dinov2_s_224.onnx` too, not just an explicit
+    /// release-staged model file too, not just an explicit
     /// `model_path`. `nexus-probe emit-config` pins this per box; the
     /// default chain below matches no shipped hardware.
     ///
