@@ -104,9 +104,9 @@ fn default_static_object_anchor_ttl_secs() -> u32 {
     3600
 }
 
-/// SPEC-263: marks a track static when its detection box has overlapped
-/// its first detection box ever since it was first seen, after an
-/// allowance. Runs on every camera, independent of `parking_lot_mode`.
+/// SPEC-263, SPEC-273: marks a track static when it has not moved off its
+/// first detection box since it was first seen, after an allowance. Runs on
+/// every camera, independent of `parking_lot_mode`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UnmovedObjectConfig {
@@ -114,18 +114,24 @@ pub struct UnmovedObjectConfig {
     #[serde(default = "crate::inference::default_true")]
     pub enabled: bool,
     /// Seconds a track that has never moved is allowed before it is
-    /// marked static. Default: 120.
+    /// marked static, counting the time earlier tracks of its label stayed
+    /// on the same spot. Default: 120.
     #[serde(default = "default_unmoved_object_after_secs")]
     pub after_secs: f32,
-    /// Overlap (IoU) with the first box under which the track has moved,
-    /// for good. Also the overlap a newborn track needs with a remembered
-    /// box to be marked at birth. Default: 0.8.
+    /// Overlap (IoU) with the first box under which a `person` track has
+    /// moved, for good. Also the overlap a newborn track of any label needs
+    /// with a remembered box to inherit its time. Default: 0.8.
     #[serde(default = "default_unmoved_object_min_iou")]
     pub min_iou: f32,
-    /// How long the box of a marked track that ended is remembered, in
-    /// memory only. `0` disables the memory. Default: 86400 (one day).
+    /// How long the box of a track that ended without moving is remembered,
+    /// in memory only. `0` disables the memory. Default: 86400 (one day).
     #[serde(default = "default_unmoved_object_memory_ttl_secs")]
     pub memory_ttl_secs: u32,
+    /// A `person` track whose detections average at least this confidence
+    /// is never marked and never remembered. `0` protects every person.
+    /// Default: 0.5.
+    #[serde(default = "default_unmoved_object_person_keep_confidence")]
+    pub person_keep_confidence: f32,
 }
 
 impl Default for UnmovedObjectConfig {
@@ -135,6 +141,7 @@ impl Default for UnmovedObjectConfig {
             after_secs: default_unmoved_object_after_secs(),
             min_iou: default_unmoved_object_min_iou(),
             memory_ttl_secs: default_unmoved_object_memory_ttl_secs(),
+            person_keep_confidence: default_unmoved_object_person_keep_confidence(),
         }
     }
 }
@@ -153,6 +160,12 @@ impl UnmovedObjectConfig {
                 self.min_iou
             ));
         }
+        if !(0.0..=1.0).contains(&self.person_keep_confidence) {
+            return Err(format!(
+                "person_keep_confidence must be within 0 to 1, got {}",
+                self.person_keep_confidence
+            ));
+        }
         Ok(())
     }
 }
@@ -165,6 +178,9 @@ fn default_unmoved_object_min_iou() -> f32 {
 }
 fn default_unmoved_object_memory_ttl_secs() -> u32 {
     86_400
+}
+fn default_unmoved_object_person_keep_confidence() -> f32 {
+    0.5
 }
 
 #[cfg(test)]
@@ -226,5 +242,31 @@ mod tests {
         cfg.validate().unwrap();
         cfg.tracker.unmoved_object.min_iou = 1.0;
         cfg.validate().unwrap();
+    }
+
+    /// SPEC-273: a config written before the setting existed gets 0.5.
+    #[test]
+    fn person_keep_confidence_defaults_to_one_half() {
+        let cfg: TrackerConfig = toml::from_str("").unwrap();
+        assert_eq!(cfg.unmoved_object.person_keep_confidence, 0.5);
+        let cfg: TrackerConfig = toml::from_str("[unmoved_object]\nafter_secs = 60\n").unwrap();
+        assert_eq!(cfg.unmoved_object.person_keep_confidence, 0.5);
+        let d = TrackerConfig::default().unmoved_object;
+        assert_eq!(d.person_keep_confidence, 0.5);
+    }
+
+    /// SPEC-273: the confidence that protects a person is a share, 0 to 1.
+    #[test]
+    fn person_keep_confidence_must_be_within_0_to_1() {
+        for bad in [-0.1, 1.1, f32::NAN] {
+            let mut cfg = Config::default();
+            cfg.tracker.unmoved_object.person_keep_confidence = bad;
+            assert!(cfg.validate().is_err(), "{bad} must be refused");
+        }
+        for good in [0.0, 1.0] {
+            let mut cfg = Config::default();
+            cfg.tracker.unmoved_object.person_keep_confidence = good;
+            cfg.validate().unwrap();
+        }
     }
 }
