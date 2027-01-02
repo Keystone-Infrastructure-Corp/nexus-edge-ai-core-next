@@ -614,6 +614,20 @@ fn commit(
 mod tests {
     use super::*;
 
+    /// SPEC-289 — a chain with no accelerator is refused outright, which is
+    /// also what stops a wedged build being demoted to a CPU session.
+    #[test]
+    fn a_session_that_may_not_use_the_cpu_is_refused_without_an_accelerator() {
+        let tuning = SessionTuning {
+            no_cpu_fallback: true,
+            ..Default::default()
+        };
+        let Err(why) = build_session(Path::new("unused.onnx"), &["cpu".to_owned()], &tuning) else {
+            panic!("a CPU session was built");
+        };
+        assert!(why.contains("the CPU is not allowed"), "{why}");
+    }
+
     /// The defect BUG-120 was filed for: a provider that never returns
     /// must still leave the caller with a CPU-backed session.
     #[test]

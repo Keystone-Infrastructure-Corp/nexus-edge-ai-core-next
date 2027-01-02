@@ -337,28 +337,27 @@ fn check_frame(image: &CocoImage, w: u32, h: u32) -> Result<()> {
             image.file_name
         );
     }
-    check_16_by_9(&image.file_name, w, h)
+    check_16_by_9(w, h).with_context(|| image.file_name.clone())
 }
 
 #[cfg_attr(
     not(any(feature = "ort", test)),
     expect(dead_code, reason = "called by the ort path")
 )]
-fn check_16_by_9(name: &str, w: u32, h: u32) -> Result<()> {
+fn check_16_by_9(w: u32, h: u32) -> Result<()> {
     // Within one pixel of height, so 854x480 passes.
     if (i64::from(w) * 9 - i64::from(h) * 16).abs() > 16 {
-        bail!("{name} is {w}x{h}, not 16:9 like a supervisor frame");
+        bail!("{w}x{h} is not 16:9 like a supervisor frame");
     }
     Ok(())
 }
 
-/// Decode an image as the supervisor frame the detector would see.
+/// Decode an image as the supervisor frame the detector would see. Errors leave
+/// the file name to the caller.
 #[cfg(feature = "ort")]
 pub(crate) fn read_frame(path: &Path, id: u64) -> Result<nexus_types::Frame> {
-    let rgb = image::open(path)
-        .with_context(|| format!("decode {}", path.display()))?
-        .into_rgb8();
-    check_16_by_9(&path.display().to_string(), rgb.width(), rgb.height())?;
+    let rgb = image::open(path).context("decode")?.into_rgb8();
+    check_16_by_9(rgb.width(), rgb.height())?;
     Ok(nexus_types::Frame {
         camera_id: 0,
         frame_id: id,
@@ -391,7 +390,7 @@ fn detect(args: &Args, coco: &Coco) -> Result<(f32, HashMap<u64, Vec<Detection>>
     let mut out = HashMap::new();
     for image in &coco.images {
         let path = args.dataset.join(&image.file_name);
-        let frame = read_frame(&path, image.id)?;
+        let frame = read_frame(&path, image.id).with_context(|| path.display().to_string())?;
         check_frame(image, frame.width, frame.height)?;
         let dets = rt
             .block_on(detector.detect(&frame, &[]))

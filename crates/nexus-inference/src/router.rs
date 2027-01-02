@@ -602,6 +602,19 @@ pub(crate) fn closed_vocab_onnx(size: DetectorSize, w: u32, h: u32) -> String {
     format!("{}_{w}x{h}.onnx", size.yolo_stem())
 }
 
+fn lists_backend(ep_priority: &[String], name: &str) -> bool {
+    ep_priority
+        .iter()
+        .any(|ep| ep.trim().eq_ignore_ascii_case(name))
+}
+
+/// `npu` by name, or the `openvino` entry pointed at one through `OV_DEVICE`.
+fn reaches_npu(ep_priority: &[String], ov_device: Option<&str>) -> bool {
+    lists_backend(ep_priority, "npu")
+        || (lists_backend(ep_priority, "openvino")
+            && ov_device.is_some_and(|d| d.to_ascii_uppercase().contains("NPU")))
+}
+
 /// See [`InferenceRouter::refuse_unrunnable_size`]; `cfg` is the derived
 /// per-layer config, so `pack_path` is already inherited from the host.
 fn refuse_unrunnable_size(cfg: &InferenceConfig) -> Result<(), String> {
@@ -627,19 +640,14 @@ fn refuse_unrunnable_size(cfg: &InferenceConfig) -> Result<(), String> {
             m.kind
         ));
     }
-    let runs_on = |name: &str| {
-        cfg.ep_priority
-            .iter()
-            .any(|ep| ep.trim().eq_ignore_ascii_case(name))
-    };
-    if runs_on("hailo") {
+    if lists_backend(&cfg.ep_priority, "hailo") {
         return Err(
             "detector size `s` is refused: this core runs the `hailo` backend, which has no \
              small detector build"
                 .to_owned(),
         );
     }
-    if runs_on("npu") {
+    if reaches_npu(&cfg.ep_priority, std::env::var("OV_DEVICE").ok().as_deref()) {
         if let Some(why) = crate::npu_small::refusal(m.input_width, m.input_height) {
             return Err(why);
         }
@@ -1483,6 +1491,19 @@ mod tests {
                 Ok(())
             );
         }
+    }
+
+    #[test]
+    fn an_npu_is_found_by_name_or_through_ov_device() {
+        let eps = |ep: &str| vec![ep.to_owned(), "cpu".to_owned()];
+        assert!(reaches_npu(&eps("NPU"), None));
+        assert!(reaches_npu(&eps("openvino"), Some("HETERO:npu,GPU")));
+        assert!(!reaches_npu(&eps("openvino"), Some("GPU")));
+        assert!(!reaches_npu(&eps("openvino"), None));
+        assert!(
+            !reaches_npu(&eps("gpu"), Some("NPU")),
+            "`gpu` ignores OV_DEVICE"
+        );
     }
 
     /// SPEC-289 — the heartbeat tag's answer: the size runs at the core's

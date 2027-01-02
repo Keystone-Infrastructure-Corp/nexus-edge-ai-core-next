@@ -6,32 +6,38 @@
 use nexus_types::Detection;
 use serde::Serialize;
 
-/// How far apart a pair may be, and how near the detector threshold a
-/// detection may be to go missing on one side.
+/// How far apart a pair may be.
 const MAX_SCORE_GAP: f32 = 0.05;
 const MIN_IOU: f32 = 0.9;
+/// Fewer pairs than this prove too little.
+const MIN_PAIRS: u32 = 50;
 
 /// The CPU and device detections of every frame, compared.
 #[derive(Debug, Default, PartialEq, Serialize)]
 struct Comparison {
+    /// Pairs with a score at the detector threshold or above.
     pairs: u32,
     max_score_gap: f32,
     min_iou: f32,
     /// Pairs outside [`MAX_SCORE_GAP`] or [`MIN_IOU`].
     bad_pairs: u32,
-    /// Detections with no partner, other than those at the threshold.
+    /// Detections at the threshold or above with no partner.
     unpaired: u32,
-    unpaired_at_threshold: u32,
 }
 
 impl Comparison {
-    /// Nothing compared proves nothing.
+    fn agrees(&self) -> bool {
+        self.bad_pairs == 0 && self.unpaired == 0
+    }
+
     fn passed(&self) -> bool {
-        self.pairs > 0 && self.bad_pairs == 0 && self.unpaired == 0
+        self.agrees() && self.pairs >= MIN_PAIRS
     }
 }
 
-/// `frames` is (CPU detections, device detections) per frame.
+/// `frames` is (CPU detections, device detections) per frame. Both sides must
+/// hold everything down to `threshold - MAX_SCORE_GAP`, so a detection that
+/// slips just under the threshold on one side still shows its real score.
 fn compare<'a>(
     frames: impl IntoIterator<Item = (&'a [Detection], &'a [Detection])>,
     threshold: f32,
@@ -63,28 +69,21 @@ fn compare<'a>(
                 continue;
             }
             (cpu_used[c], device_used[d]) = (true, true);
+            if cpu[c].confidence.max(device[d].confidence) < threshold {
+                continue;
+            }
             let gap = gap(c, d);
             out.pairs += 1;
             out.max_score_gap = out.max_score_gap.max(gap);
             out.min_iou = out.min_iou.min(iou);
             out.bad_pairs += u32::from(gap > MAX_SCORE_GAP || iou < MIN_IOU);
         }
-        let lone = |dets: &[Detection], used: &[bool]| -> Vec<f32> {
-            dets.iter()
+        for (dets, used) in [(cpu, &cpu_used), (device, &device_used)] {
+            out.unpaired += dets
+                .iter()
                 .zip(used)
-                .filter(|(_, used)| !**used)
-                .map(|(d, _)| d.confidence)
-                .collect()
-        };
-        for score in lone(cpu, &cpu_used)
-            .into_iter()
-            .chain(lone(device, &device_used))
-        {
-            if score <= threshold + MAX_SCORE_GAP {
-                out.unpaired_at_threshold += 1;
-            } else {
-                out.unpaired += 1;
-            }
+                .filter(|(d, used)| !**used && d.confidence >= threshold)
+                .count() as u32;
         }
     }
     out
@@ -111,7 +110,7 @@ mod run {
     use nexus_types::{Detection, Frame};
     use serde::Serialize;
 
-    use super::{compare, quantile, Comparison};
+    use super::{compare, quantile, Comparison, MAX_SCORE_GAP};
     use crate::detector_eval::{parse_shape, read_frame};
 
     /// Runs before the clock starts: the first ones include warm-up.
@@ -128,8 +127,9 @@ mod run {
         /// Detector size: `n` (nano) or `s` (small).
         #[arg(long, default_value = "s", value_parser = ["n", "s"])]
         size: String,
-        /// The accelerator, as written in `ep_priority`.
-        #[arg(long, default_value = "npu")]
+        /// The accelerator, as written in `ep_priority`. Not `openvino`, which
+        /// can pick OpenVINO's own CPU device.
+        #[arg(long, default_value = "npu", value_parser = ["npu", "gpu"])]
         device: String,
         /// Directory holding `yolo26<size>_<W>x<H>.onnx`.
         #[arg(long, default_value = "models")]
@@ -150,6 +150,9 @@ mod run {
         /// PCI device id of the Intel NPU, when that is the device.
         npu: Option<String>,
         kernel: Option<String>,
+        /// The ONNX Runtime, OpenVINO and NPU driver files loaded; their names
+        /// carry the versions.
+        libraries: Vec<String>,
         frames: usize,
         detector_threshold: f32,
         comparison: Comparison,
@@ -172,6 +175,23 @@ mod run {
         Some(std::fs::read_to_string(path).ok()?.trim().to_owned())
     }
 
+    fn loaded_libraries() -> Vec<String> {
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+        let mut names: Vec<String> = maps
+            .lines()
+            .filter_map(|l| l.rsplit('/').next())
+            .filter(|n| {
+                ["libonnxruntime", "libopenvino", "libze_", "libnpu"]
+                    .iter()
+                    .any(|k| n.starts_with(k))
+            })
+            .map(str::to_owned)
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
     fn load_frames(dir: &Path) -> Result<Vec<Frame>> {
         let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
             .with_context(|| format!("read {}", dir.display()))?
@@ -186,12 +206,15 @@ mod run {
         });
         paths.sort();
         ensure!(!paths.is_empty(), "no JPEG or PNG in {}", dir.display());
-        (0..).zip(&paths).map(|(id, p)| read_frame(p, id)).collect()
+        // Named by position: a private file name must not reach the output.
+        (1..)
+            .zip(&paths)
+            .map(|(n, p)| read_frame(p, n).with_context(|| format!("frame {n} by name order")))
+            .collect()
     }
 
     pub(crate) fn run(args: Args) -> Result<()> {
-        let device = args.device.trim().to_ascii_lowercase();
-        ensure!(device != "cpu", "--device is what the CPU is compared with");
+        let device = args.device;
         let npu = if device == "npu" {
             Some(npu_dir().context("no Intel NPU that reports its busy time")?)
         } else {
@@ -210,6 +233,8 @@ mod run {
         let threshold = nexus_config::InferenceConfig::default()
             .model
             .score_threshold;
+        // See `compare`; the hair keeps a score exactly on the limit.
+        let floor = threshold - MAX_SCORE_GAP - 1e-4;
         let frames = load_frames(&args.frames)?;
 
         let open = |ep: &str, no_cpu_fallback: bool| {
@@ -217,7 +242,7 @@ mod run {
                 &path,
                 w,
                 h,
-                threshold,
+                floor,
                 &[ep.to_owned()],
                 SessionTuning {
                     no_cpu_fallback,
@@ -287,6 +312,7 @@ mod run {
             npu: npu.as_deref().and_then(|d| read(&d.join("device"))),
             device,
             kernel: read(Path::new("/proc/sys/kernel/osrelease")),
+            libraries: loaded_libraries(),
             frames: frames.len(),
             detector_threshold: threshold,
             comparison,
@@ -305,9 +331,14 @@ mod run {
             bail!("the NPU stayed idle, so the model did not run on it");
         }
         ensure!(
-            report.passed,
+            report.comparison.agrees(),
             "{} does not match the CPU on these frames",
             report.device
+        );
+        ensure!(
+            report.passed,
+            "they match, but {} pairs is too few to pass; use more frames",
+            report.comparison.pairs
         );
         Ok(())
     }
@@ -339,7 +370,7 @@ mod tests {
     #[test]
     fn close_scores_and_boxes_pass() {
         let c = one(&[det("person", 0.80, 0.0)], &[det("person", 0.77, 2.0)]);
-        assert!(c.passed(), "{c:?}");
+        assert!(c.agrees(), "{c:?}");
         assert_eq!((c.pairs, c.bad_pairs, c.unpaired), (1, 0, 0));
     }
 
@@ -352,34 +383,51 @@ mod tests {
             det("vehicle.car", 0.80, 0.0),
         ] {
             let c = one(&cpu, std::slice::from_ref(&device));
-            assert!(!c.passed(), "{device:?}: {c:?}");
+            assert!(!c.agrees(), "{device:?}: {c:?}");
         }
     }
 
     #[test]
-    fn a_detection_on_one_side_fails_unless_it_sits_at_the_threshold() {
+    fn a_detection_on_one_side_fails_even_just_above_the_threshold() {
         let sure = det("person", 0.80, 0.0);
-        let extra = [sure.clone(), det("person", 0.60, 300.0)];
-        assert_eq!(one(std::slice::from_ref(&sure), &extra).unpaired, 1);
-        assert_eq!(one(&extra, std::slice::from_ref(&sure)).unpaired, 1);
+        for score in [0.60, 0.31] {
+            let more = [sure.clone(), det("person", score, 300.0)];
+            assert_eq!(one(std::slice::from_ref(&sure), &more).unpaired, 1);
+            assert_eq!(one(&more, std::slice::from_ref(&sure)).unpaired, 1);
+        }
+    }
 
-        let at_cut = [sure.clone(), det("person", 0.33, 300.0)];
-        let c = one(&at_cut, std::slice::from_ref(&sure));
-        assert!(c.passed(), "{c:?}");
-        assert_eq!(c.unpaired_at_threshold, 1);
+    #[test]
+    fn a_detection_that_slips_under_the_threshold_is_judged_by_its_score() {
+        let c = one(&[det("person", 0.31, 0.0)], &[det("person", 0.28, 0.0)]);
+        assert!(c.agrees() && c.pairs == 1, "{c:?}");
+        let c = one(&[det("person", 0.33, 0.0)], &[det("person", 0.26, 0.0)]);
+        assert_eq!(c.bad_pairs, 1, "{c:?}");
+    }
+
+    #[test]
+    fn detections_both_sides_drop_are_ignored() {
+        let c = one(
+            &[det("person", 0.28, 0.0), det("person", 0.27, 300.0)],
+            &[det("person", 0.28, 40.0)],
+        );
+        assert_eq!((c.pairs, c.bad_pairs, c.unpaired), (0, 0, 0));
     }
 
     #[test]
     fn two_boxes_on_one_object_pair_by_score() {
         let both = [det("person", 0.80, 0.0), det("person", 0.50, 0.0)];
         let reversed = [both[1].clone(), both[0].clone()];
-        assert!(one(&both, &reversed).passed());
+        assert!(one(&both, &reversed).agrees());
     }
 
     #[test]
-    fn a_run_that_compared_nothing_does_not_pass() {
-        assert!(!one(&[], &[]).passed());
-        assert!(!one(&[det("person", 0.31, 0.0)], &[]).passed());
+    fn too_few_pairs_do_not_pass() {
+        let frame = [det("person", 0.80, 0.0)];
+        let run = |n: u32| compare((0..n).map(|_| (&frame[..], &frame[..])), 0.3);
+        assert!(!run(0).passed());
+        assert!(!run(MIN_PAIRS - 1).passed());
+        assert!(run(MIN_PAIRS).passed());
     }
 
     #[test]

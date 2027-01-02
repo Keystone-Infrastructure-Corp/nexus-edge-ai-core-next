@@ -159,11 +159,15 @@ ORT_DYLIB_PATH=/path/to/libonnxruntime.so \
   none of them.
 - A CPU detection and a device detection pair when their labels are equal, best
   overlap first. Every pair needs scores within 0.05 and an overlap of at least
-  0.9. A detection without a partner fails, unless its score is within 0.05 of the
-  detector threshold, where a small difference moves it across.
+  0.9, and every detection at the detector threshold or above needs a partner.
+  Both sides run 0.05 below the threshold, so one that slips just under it on one
+  side is judged by its score. A pass needs at least 50 pairs.
 - The timing covers the whole `detect` call, preprocessing and decoding included:
   median, 95th percentile and frames a second back to back. On an Intel NPU
   it also reads the driver's busy time, and a run that left the NPU idle fails.
+- The report lists the kernel and the runtime and driver libraries that were
+  loaded, whose file names carry their versions. Record the NPU driver package
+  version beside it.
 - The exit code is non-zero when the comparison fails. Add a shape to `PASSED` in
   `crates/nexus-inference/src/npu_small.rs` only after a pass on that NPU
   generation, with the report recorded in SPEC-289.
