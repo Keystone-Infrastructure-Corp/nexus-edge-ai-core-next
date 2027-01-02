@@ -3,7 +3,11 @@
 //! clock, and no token in a `Debug` or an error.
 
 use std::collections::HashMap;
+use std::fmt;
+use std::marker::PhantomData;
 
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use uuid::Uuid;
 
@@ -34,8 +38,8 @@ struct RawFile {
     format: u64,
     list_version: u64,
     key_version: u64,
-    lists: Vec<RawList>,
-    entries: Vec<RawEntry>,
+    lists: Vec<Object<RawList>>,
+    entries: Vec<Object<RawEntry>>,
 }
 
 #[derive(Deserialize)]
@@ -61,6 +65,26 @@ struct RawEntry {
     f: Option<String>,
     #[serde(default, deserialize_with = "not_null")]
     x: Option<i64>,
+}
+
+/// A `T` written as an object: serde also reads one from an array of its
+/// fields.
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Keys<T>(PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for Keys<T> {
+            type Value = T;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(map))
+            }
+        }
+        d.deserialize_map(Keys(PhantomData)).map(Self)
+    }
 }
 
 /// A key that may be absent but not `null`, which serde reads as absent.
@@ -105,7 +129,7 @@ impl PlateLists {
         if bytes.len() as u64 > MAX_FILE_BYTES {
             return refuse(format!("more than {MAX_FILE_BYTES} bytes"));
         }
-        let raw: RawFile = serde_json::from_slice(bytes).map_err(|e| {
+        let Object(raw): Object<RawFile> = serde_json::from_slice(bytes).map_err(|e| {
             // serde_json's own text quotes the value it stopped at.
             let what = if e.is_data() {
                 "a key that is missing, repeated, unknown or of the wrong type"
@@ -125,7 +149,7 @@ impl PlateLists {
         }
 
         let mut lists = Vec::with_capacity(raw.lists.len());
-        for (i, list) in raw.lists.iter().enumerate() {
+        for (i, Object(list)) in raw.lists.iter().enumerate() {
             // `Uuid` also reads upper case and the forms without hyphens.
             match Uuid::try_parse(&list.id) {
                 Ok(id) if id.to_string() == list.id => lists.push((id, list.kind)),
@@ -136,7 +160,7 @@ impl PlateLists {
         let len = raw.entries.len();
         let mut exact = Entries::with_capacity(len);
         let mut folded = Entries::new();
-        for (i, entry) in raw.entries.iter().enumerate() {
+        for (i, Object(entry)) in raw.entries.iter().enumerate() {
             let Some(&(list_id, kind)) = lists.get(entry.l) else {
                 return refuse(format!("entry {i}: l is outside lists"));
             };
@@ -450,6 +474,24 @@ mod tests {
                 &t0,
                 format!(r#"{t0}","f":"{f1}"#),
                 "entry 0: an allow entry with f",
+            ),
+            (
+                "the file as an array",
+                &good,
+                "[1,17,2,[],[]]".into(),
+                not_shape,
+            ),
+            (
+                "a list as an array",
+                &format!(r#"{{"id":"{ALLOW_0}","kind":"allow"}}"#),
+                format!(r#"["{ALLOW_0}","allow"]"#),
+                not_shape,
+            ),
+            (
+                "an entry as an array",
+                &watch(1, 0xcd, 0xef, None),
+                format!(r#"[1,"{t1}","{f1}",{NOW}]"#),
+                not_shape,
             ),
             ("f null", &format!(r#""{f1}""#), "null".into(), not_shape),
             (
