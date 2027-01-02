@@ -42,7 +42,8 @@ pub const MIN_CONSENSUS_CONFIDENCE: f32 = 0.9;
 pub const MIN_READS_TO_FINISH: usize = 2;
 /// Frames a track must have been seen before it is worked on.
 pub const STABLE_AGE_FRAMES: u32 = 5;
-/// Recogniser calls one track (with the tracks merged into it) may spend.
+/// Recogniser calls one track (with the tracks merged into it) may spend. A
+/// take-over that is confirmed has as many of its own.
 pub const MAX_ATTEMPTS: u32 = 12;
 /// Longest wait between two attempts on one track.
 pub const BACKOFF_MAX: Duration = Duration::from_secs(30);
