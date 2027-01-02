@@ -147,7 +147,7 @@ pub(crate) struct EntryKey {
     /// respawn applies an edit.
     score_threshold: Option<u32>,
     /// SPEC-227 — the size of the layer the router runs the camera on
-    /// ([`InferenceRouter::main_size`]), picked at spawn, so a size edit
+    /// ([`InferenceRouter::layer_size`]), picked at spawn, so a size edit
     /// restarts the camera onto a layer of that size when boot built one.
     detector_size: nexus_config::DetectorSize,
     /// SPEC-093 — the `(kind, input width, input height)` of the layer the
