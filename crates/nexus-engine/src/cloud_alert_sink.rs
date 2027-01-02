@@ -46,6 +46,7 @@ use nexus_cloud_client::entitlements::EntitlementCache;
 use nexus_cloud_client::outbox::caps;
 use nexus_cloud_client::{build_alert_envelope, AlertProjection, TunnelOutbox};
 use nexus_cloud_protocol::v1::VerificationState;
+use nexus_pipeline::CLOUD_SINK_PREFIX;
 use nexus_rules::{
     PlateListValue, PLATE_LIST_ID_KEY, PLATE_LIST_KEY, PLATE_LIST_LATE_KEY, PLATE_LIST_POSSIBLE_KEY,
 };
@@ -60,9 +61,6 @@ use crate::plate_links::PlateLinks;
 const CLOUD_SINK_KIND: &str = "cloud";
 /// `<name>` half of the reserved cloud sink id.
 const CLOUD_SINK_NAME: &str = "console";
-/// Sink-id prefix (`"cloud:"`) that [`CloudAwarePolicy`] uses to recognise
-/// cloud-destined outbox rows.
-pub const CLOUD_SINK_PREFIX: &str = "cloud:";
 
 /// How long `deliver()` waits for the cloud's `alert_ack` before treating
 /// the delivery as unconfirmed (→ `SinkError::Transient`, retried from the

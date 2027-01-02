@@ -82,7 +82,7 @@ impl AlprWorker {
     /// frame and [`AlprHandle::available`] says why. Rows an earlier run left
     /// open in the spool are made final either way. `lists` is what the plates
     /// of live cameras are looked up in (SPEC-255).
-    pub fn spawn_live_with_lists(
+    pub fn spawn_live(
         models: Option<PlateModels>,
         profile: Option<&str>,
         spool: Spool,
@@ -94,26 +94,6 @@ impl AlprWorker {
             profile,
             Some(spool),
             Some(lists),
-            crops,
-            TRACK_IDLE,
-            QUEUE_FRAMES,
-        )
-    }
-
-    /// [`Self::spawn_live_with_lists`] without lists, for the tests of other
-    /// modules.
-    #[cfg(test)]
-    pub fn spawn_live(
-        models: Option<PlateModels>,
-        profile: Option<&str>,
-        spool: Spool,
-        crops: Option<Arc<FieldCrops>>,
-    ) -> (Arc<dyn AlprFeed>, AlprHandle) {
-        Self::start(
-            models,
-            profile,
-            Some(spool),
-            None,
             crops,
             TRACK_IDLE,
             QUEUE_FRAMES,
@@ -3429,7 +3409,7 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_live_cameras_vehicle_is_allowed_while_in_view_and_at_its_end() {
         let dir = tempfile::tempdir().unwrap();
-        let (feed, handle, _store) = listing_worker(dir.path(), WAIT).await;
+        let (feed, handle, store) = listing_worker(dir.path(), WAIT).await;
         handle.set_live(1, true);
         pass(&*feed, false);
         until("the read", || {
@@ -3442,6 +3422,15 @@ pub(crate) mod tests {
             told(&*feed) == Some((PlateListValue::Allow, true))
         })
         .await;
+        // The suppression record gets the whole token of the sighting.
+        let rows = until_rows(&store, "the final row", |r| {
+            r.len() == 1 && r[0].item.is_final
+        })
+        .await;
+        let read = feed.plate_states(1).remove(0).read.unwrap();
+        assert_eq!(read.token_hex.len(), 64);
+        assert_eq!(read.token_hex, rows[0].item.plate_token);
+        assert_eq!(read.sighting_id.to_string(), rows[0].item.sighting_id);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

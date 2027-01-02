@@ -9,13 +9,13 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use nexus_bus::{topic, BroadcastBus, Bus, DynStream};
 use nexus_config::{
@@ -28,7 +28,8 @@ use nexus_pipeline::cache::LatestFrameCache;
 use nexus_pipeline::supervisor::SightingSchedulerConfig;
 use nexus_pipeline::{
     spawn_camera_with_alpr_feed, AlprFeed, CameraHandle, ClipFinal, ClipHandle, ClipMeta,
-    ClipRecorder, FrameSource, FrameSourceError, OpenClip, RecorderError,
+    ClipRecorder, FrameSource, FrameSourceError, OpenClip, RecorderError, SinkRouter,
+    StubClipRecorder,
 };
 use nexus_rules::{PlateListValue, PlateRead, RuleEvaluator, TrackPlateState};
 use nexus_store::Store;
@@ -64,29 +65,49 @@ impl FrameSource for Piped {
     }
 }
 
-/// Hands out the sources in turn and records no clip.
-struct Sources(Mutex<VecDeque<Box<dyn FrameSource + Send>>>);
+/// Hands out the sources in turn, and counts the alert clips asked for.
+struct Recorder {
+    sources: Mutex<VecDeque<Box<dyn FrameSource + Send>>>,
+    motion_clips: StubClipRecorder,
+    armed: AtomicUsize,
+}
 
 #[async_trait]
-impl ClipRecorder for Sources {
-    async fn open(&self, _args: OpenClip) -> Result<ClipHandle, RecorderError> {
-        Err(RecorderError::Refused)
+impl ClipRecorder for Recorder {
+    async fn open(&self, args: OpenClip) -> Result<ClipHandle, RecorderError> {
+        self.motion_clips.open(args).await
     }
-    async fn close(&self, _h: ClipHandle, _args: ClipFinal) -> Result<ClipMeta, RecorderError> {
-        Err(RecorderError::Refused)
+    async fn close(&self, h: ClipHandle, args: ClipFinal) -> Result<ClipMeta, RecorderError> {
+        self.motion_clips.close(h, args).await
+    }
+    async fn arm_alert_clip(&self, _: CameraId, _: DateTime<Utc>) -> Option<i64> {
+        self.armed.fetch_add(1, Ordering::SeqCst);
+        None
     }
     fn set_panic(&self, _panic: bool) {}
     fn is_panic(&self) -> bool {
         false
     }
     fn kind(&self) -> &'static str {
-        "sources"
+        "test"
     }
     fn resize_camera_rgb_tap(&self, _: CameraId, _: u32, _: u32) -> Result<bool, RecorderError> {
         Ok(true)
     }
     fn shared_frame_source(&self, _id: CameraId) -> Option<Box<dyn FrameSource + Send>> {
-        self.0.lock().pop_front()
+        self.sources.lock().pop_front()
+    }
+}
+
+const CLOUD: &str = "cloud:console";
+const WEBHOOK: &str = "webhook:yard";
+
+/// Routes every rule to the same sinks.
+struct Routes(Vec<String>);
+
+impl SinkRouter for Routes {
+    fn sinks_for(&self, _rule_id: &str) -> Vec<String> {
+        self.0.clone()
     }
 }
 
@@ -185,6 +206,7 @@ struct Rig {
     detector: Arc<Vehicles>,
     feed: Arc<Told>,
     evaluator: Arc<RuleEvaluator>,
+    recorder: Arc<Recorder>,
     store: Arc<Store>,
     t0: Instant,
     sent: u64,
@@ -194,17 +216,10 @@ struct Rig {
 impl Rig {
     /// A camera in `mode`, with one vehicle in view and one rule.
     async fn start(mode: AlprMode, rule: RuleConfig) -> Self {
-        Self::with(
-            CameraBehavior {
-                alpr_mode: mode,
-                ..Default::default()
-            },
-            rule,
-        )
-        .await
+        Self::with(behavior(mode), &[rule], &[WEBHOOK, CLOUD]).await
     }
 
-    async fn with(behavior: CameraBehavior, rule: RuleConfig) -> Self {
+    async fn with(behavior: CameraBehavior, rules: &[RuleConfig], sinks: &[&str]) -> Self {
         let bus: Arc<dyn Bus> = Arc::new(BroadcastBus::new(1024));
         let metadata = bus.subscribe_raw(topic::FRAME_METADATA).await.unwrap();
         let alerts = bus.subscribe_raw(topic::ALERT_EVENT).await.unwrap();
@@ -259,7 +274,12 @@ impl Rig {
             ..Default::default()
         });
         let feed = Arc::<Told>::default();
-        let evaluator = Arc::new(RuleEvaluator::new(&RulesConfig::default(), &[rule]).unwrap());
+        let evaluator = Arc::new(RuleEvaluator::new(&RulesConfig::default(), rules).unwrap());
+        let recorder = Arc::new(Recorder {
+            sources: Mutex::new(sources),
+            motion_clips: StubClipRecorder::new(store.clone(), dir.path().join("clips")),
+            armed: AtomicUsize::new(0),
+        });
         let tiling = cam.behavior.effective_tiling(512, "yolo");
         let handle = spawn_camera_with_alpr_feed(
             cam,
@@ -273,7 +293,7 @@ impl Rig {
             dir.path().to_path_buf(),
             evaluator.clone(),
             store.clone(),
-            Arc::new(Sources(Mutex::new(sources))),
+            recorder.clone(),
             bus,
             Arc::new(LatestFrameCache::new()),
             Arc::new(nexus_pipeline::FrameStatsRegistry::new()),
@@ -286,7 +306,7 @@ impl Rig {
             Vec::new(),
             Arc::new(nexus_pipeline::NoopEntityLocalPersist),
             None,
-            Arc::new(nexus_pipeline::NoopSinkRouter),
+            Arc::new(Routes(sinks.iter().map(ToString::to_string).collect())),
             Arc::new(nexus_pipeline::NoopAlertClipScheduleGate),
             feed.clone(),
         );
@@ -299,6 +319,7 @@ impl Rig {
             detector,
             feed,
             evaluator,
+            recorder,
             store,
             t0: Instant::now(),
             sent: 0,
@@ -365,9 +386,106 @@ impl Rig {
         alert
     }
 
-    async fn stored(&self) -> Vec<AlertEvent> {
+    async fn events(&self, as_alert: bool) -> Vec<AlertEvent> {
         let rows = self.store.list_recent_events_with_alerted(100, None).await;
-        rows.unwrap().into_iter().map(|(event, _)| event).collect()
+        let rows = rows.unwrap().into_iter();
+        rows.filter(|(_, alerted)| *alerted == as_alert)
+            .map(|(event, _)| event)
+            .collect()
+    }
+
+    /// The alerts among the stored events.
+    async fn stored(&self) -> Vec<AlertEvent> {
+        self.events(true).await
+    }
+
+    /// The one event of an alert that an allow list stopped. It is written
+    /// after the frame's metadata went out, so it may take a moment.
+    async fn suppressed(&self) -> AlertEvent {
+        let start = Instant::now();
+        loop {
+            let mut events = self.events(false).await;
+            let linked = match events.first() {
+                // The link to the motion clip is the last of it.
+                Some(e) => self.clip_of(e).await.is_some(),
+                None => false,
+            };
+            if linked || start.elapsed() > SOON {
+                assert_eq!(events.len(), 1);
+                return events.remove(0);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn clip_of(&self, event: &AlertEvent) -> Option<i64> {
+        let id = event.event_id.to_string();
+        self.store.get_event_clip_id(&id).await.unwrap()
+    }
+
+    /// The sinks an event was queued for.
+    async fn queued(&self, event: &AlertEvent) -> Vec<String> {
+        let id = event.event_id.to_string();
+        let rows = self.store.outbox_for_event(&id).await.unwrap();
+        let mut sinks: Vec<String> = rows.into_iter().map(|r| r.sink_id).collect();
+        sinks.sort();
+        sinks
+    }
+
+    /// This crate has no `sqlx`: a custom BEGIN statement runs the SQL.
+    async fn sql(&self, sql: &str) -> bool {
+        let tx = self.store.pool().begin_with(format!("BEGIN; {sql}"));
+        match tx.await {
+            Ok(tx) => tx.commit().await.is_ok(),
+            Err(_) => false,
+        }
+    }
+
+    /// Whether `condition` is true in the database.
+    async fn holds(&self, condition: &str) -> bool {
+        self.sql(&format!(
+            "CREATE TEMP TABLE t (ok INTEGER CHECK(ok = 1)); \
+             INSERT INTO t VALUES (COALESCE(({condition}), 0)); DROP TABLE t;"
+        ))
+        .await
+    }
+
+    /// The only suppression row is this event's, holds the whole token, and
+    /// names `alert` as what replaced it.
+    async fn assert_row(&self, event: &AlertEvent, alert: Option<&AlertEvent>) {
+        let superseded = alert.map_or("IS NULL".into(), |a| format!("= '{}'", a.event_id));
+        let (id, sighting, now) = (event.event_id, Uuid::from_u128(1), Utc::now());
+        let row = format!(
+            "SELECT count(*) = 1 AND min(event_id = '{id}' AND camera_id = 1 \
+               AND rule_id = 'gate' AND sighting_id = '{sighting}' AND plate_token = '{TOKEN}' \
+               AND token_key_version = 1 AND list_id = '{LIST}' \
+               AND created_at_ms BETWEEN {now} - 60000 AND {now} \
+               AND superseded_by_event_id {superseded}) FROM plate_suppressions",
+            now = now.timestamp_millis(),
+        );
+        assert!(self.holds(&row).await, "no such row: {row}");
+    }
+
+    /// `event` is a record with a picture, for the cloud alone.
+    async fn assert_record_only(&mut self, event: &AlertEvent) {
+        assert_eq!(event.context["plate_list_suppressed"], true);
+        assert_eq!(event.context["plate_list"], "allow");
+        let snapshot = event.artifacts.snapshot.as_ref().expect("a snapshot");
+        assert!(Path::new(snapshot).exists());
+        let text = serde_json::to_string(event).unwrap();
+        assert!(!text.contains(&TOKEN[..32]), "{text}");
+        assert_eq!(self.queued(event).await, [CLOUD]);
+        assert!(self.clip_of(event).await.is_some(), "in the open clip");
+        assert!(self.alert(QUIET).await.is_none());
+        assert!(self.stored().await.is_empty());
+        assert_eq!(self.recorder.armed.load(Ordering::SeqCst), 0);
+    }
+}
+
+fn behavior(alpr_mode: AlprMode) -> CameraBehavior {
+    CameraBehavior {
+        alpr_mode,
+        ..Default::default()
     }
 }
 
@@ -406,9 +524,9 @@ const SOON: Duration = Duration::from_secs(4);
 const QUIET: Duration = Duration::from_millis(300);
 
 /// The rules and the live view get the state; nobody gets a token. What the
-/// allow list stopped is no alert: neither stored nor published here.
+/// allow list stopped is a record and no alert, and the late alert replaces it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_allowed_vehicle_raises_no_alert_and_its_state_is_on_the_object() {
+async fn an_allow_match_that_ends_in_view_is_a_record_and_then_one_late_alert() {
     let mut rig = Rig::start(AlprMode::Live, rule(true)).await;
     assert_eq!(plate_list(&rig.frame(0).await), "pending");
     let states = vec![state(&rig, Some(read(PlateListValue::Allow, false)))];
@@ -421,20 +539,100 @@ async fn an_allowed_vehicle_raises_no_alert_and_its_state_is_on_the_object() {
         let text = m.to_string();
         assert!(!text.contains(&TOKEN[..32]), "{text}");
     }
-    assert!(rig.alert(QUIET).await.is_none());
-    assert!(rig.stored().await.is_empty());
+    let record = rig.suppressed().await;
+    assert_eq!((record.frame_id, record.track_id), (2, Some(1)));
+    rig.assert_record_only(&record).await;
+    rig.assert_row(&record, None).await;
 
-    // The match ends while the vehicle is in view: it alerts on that frame.
+    // The match ends while the vehicle is in view, as when the entry expires:
+    // it alerts on that frame.
     let states = vec![state(&rig, Some(read(PlateListValue::Unlisted, false)))];
     *rig.feed.states.lock() = states;
     rig.frame(4 * STEP_MS).await;
     let alert = rig.alert(AT_ONCE).await.expect("the late alert");
     assert_eq!(alert.context["plate_list"], "unlisted");
     assert_eq!(alert.context["plate_list_late"], true);
+    assert_eq!(
+        alert.context["plate_list_supersedes"],
+        json!(record.event_id)
+    );
     assert_eq!(alert.frame_id, 5);
     let text = serde_json::to_string(&alert).unwrap();
     assert!(!text.contains(&TOKEN[..32]), "{text}");
+    // Two frames on, all of the alert's frame is done.
+    rig.frame(5 * STEP_MS).await;
+    rig.frame(6 * STEP_MS).await;
+    assert!(rig.alert(QUIET).await.is_none(), "one late alert");
     assert_eq!(rig.stored().await.len(), 1);
+    assert_eq!(rig.queued(&alert).await, [CLOUD, WEBHOOK]);
+    assert_eq!(rig.recorder.armed.load(Ordering::SeqCst), 1);
+    rig.assert_row(&record, Some(&alert)).await;
+    assert_eq!(rig.suppressed().await.event_id, record.event_id);
+}
+
+/// The alerts of a frame come first, and a failure to write what an allow list
+/// stopped costs none of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_that_cannot_be_written_costs_no_alert_of_its_frame() {
+    let fail = |table: &str, when: &str| {
+        format!(
+            "CREATE TRIGGER broken BEFORE INSERT ON {table} {when} \
+             BEGIN SELECT RAISE(ABORT, 'scripted'); END;"
+        )
+    };
+    for (broken, records, rows) in [
+        (None, 1, 1),
+        (Some(fail("plate_suppressions", "")), 1, 0),
+        (Some(fail("events", "WHEN NEW.alerted = 0")), 0, 0),
+    ] {
+        // It alerts on the frame on which the other rule is quieted.
+        let mut listed = rule(true);
+        listed.id = "listed".into();
+        listed.predicate.when = "object.attributes['plate_list'] == 'allow'".into();
+        let rules = [rule(true), listed];
+        let mut rig = Rig::with(behavior(AlprMode::Live), &rules, &[WEBHOOK, CLOUD]).await;
+        if let Some(trigger) = &broken {
+            assert!(rig.sql(trigger).await);
+        }
+        rig.frame(0).await;
+        let states = vec![state(&rig, Some(read(PlateListValue::Allow, false)))];
+        *rig.feed.states.lock() = states;
+        rig.frame(STEP_MS).await;
+        rig.frame(2 * STEP_MS).await;
+        rig.frame(3 * STEP_MS).await;
+        let alert = rig.alert(AT_ONCE).await.expect("the other rule's alert");
+        assert_eq!((alert.rule_id.as_str(), alert.frame_id), ("listed", 2));
+        assert_eq!(rig.queued(&alert).await, [CLOUD, WEBHOOK]);
+        assert_eq!(rig.events(false).await.len(), records, "{broken:?}");
+        let count = format!("SELECT count(*) = {rows} FROM plate_suppressions");
+        assert!(rig.holds(&count).await, "{broken:?}");
+        let first = "SELECT rule_id = 'listed' FROM events ORDER BY rowid LIMIT 1";
+        assert!(rig.holds(first).await, "the alert is stored first");
+    }
+}
+
+/// No row without a read of an allow list, and no other sink in place of a
+/// cloud the rule is not routed to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_needs_neither_the_cloud_nor_a_whole_read() {
+    for whole in [true, false] {
+        let rules = [rule(true)];
+        let mut rig = Rig::with(behavior(AlprMode::Live), &rules, &[WEBHOOK]).await;
+        rig.frame(0).await;
+        let mut allow = read(PlateListValue::Allow, false);
+        allow.list_id = allow.list_id.filter(|_| whole);
+        let states = vec![state(&rig, Some(allow))];
+        *rig.feed.states.lock() = states;
+        rig.frame(STEP_MS).await;
+        let record = rig.suppressed().await;
+        assert!(rig.queued(&record).await.is_empty());
+        if whole {
+            rig.assert_row(&record, None).await;
+        } else {
+            let none = "SELECT count(*) = 0 FROM plate_suppressions";
+            assert!(rig.holds(none).await);
+        }
+    }
 }
 
 /// Nobody reads a plate and no rule asks: nothing of SPEC-255 runs.
@@ -513,14 +711,36 @@ async fn a_final_read_decides_a_vehicle_that_left() {
         let states = vec![state(&rig, Some(read(value, true)))];
         *rig.feed.states.lock() = states;
         rig.frame(3 * STEP_MS).await;
-        let alert = rig.alert(if alerts { AT_ONCE } else { QUIET }).await;
-        assert_eq!(alert.is_some(), alerts, "{value:?}");
-        assert_eq!(rig.stored().await.len(), usize::from(alerts));
-        if let Some(alert) = alert {
-            assert_eq!((alert.frame_id, alert.bbox), (4, None));
-            assert_eq!(alert.context["plate_list"], "unlisted");
+        if !alerts {
+            // Written from the final: the gate has dropped the track.
+            let record = rig.suppressed().await;
+            assert_eq!((record.frame_id, record.bbox), (4, None));
+            rig.assert_record_only(&record).await;
+            rig.assert_row(&record, None).await;
+            continue;
         }
+        let alert = rig.alert(AT_ONCE).await.expect("an alert");
+        assert_eq!((alert.frame_id, alert.bbox), (4, None));
+        assert_eq!(alert.context["plate_list"], "unlisted");
+        assert_eq!(rig.stored().await.len(), 1);
     }
+}
+
+/// The same when no frame comes after the one it left on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_final_allow_between_frames_is_a_record() {
+    let mut rig = Rig::start(AlprMode::Live, rule(true)).await;
+    for n in 0..3 {
+        rig.frame(n * STEP_MS).await;
+    }
+    rig.detector.vehicles.store(0, Ordering::SeqCst);
+    rig.frame(3 * STEP_MS).await;
+    let states = vec![state(&rig, Some(read(PlateListValue::Allow, true)))];
+    *rig.feed.states.lock() = states;
+    let record = rig.suppressed().await;
+    assert_eq!((record.frame_id, record.bbox), (4, None));
+    rig.assert_record_only(&record).await;
+    rig.assert_row(&record, None).await;
 }
 
 /// No frame comes any more: the loop wakes by itself. The alert shows the
@@ -624,7 +844,7 @@ async fn the_source_is_rebuilt_while_a_vehicle_is_pending() {
         supervisor_downscale_to_width: Some(512),
         ..Default::default()
     };
-    let mut rig = Rig::with(behavior, rule(true)).await;
+    let mut rig = Rig::with(behavior, &[rule(true)], &[]).await;
     rig.detector.vehicles.store(20, Ordering::SeqCst);
     for n in 0..5 {
         assert_eq!(plate_list(&rig.frame(n * STEP_MS).await), "pending");

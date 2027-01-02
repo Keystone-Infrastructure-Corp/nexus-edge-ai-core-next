@@ -1222,7 +1222,7 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
     tokio::spawn(plate_crops.clone().run(cloud_outbox.clone()));
     // SPEC-254 — written by the worker, read by the cloud alert sink.
     let plate_links = Arc::<plate_links::PlateLinks>::default();
-    let (alpr_feed, alpr_handle) = alpr_worker::AlprWorker::spawn_live_with_lists(
+    let (alpr_feed, alpr_handle) = alpr_worker::AlprWorker::spawn_live(
         models,
         capability_profile.as_deref(),
         alpr_worker::Spool {
@@ -2514,8 +2514,9 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
     safety_handle.abort();
     // Every bounded wait below shares the unit's `TimeoutStopSec=30s`; past it
     // systemd SIGKILLs mid-teardown (#360). Budget: 5 s for these background
-    // tasks together (one shared deadline, not 5 s each), 15 s recorder drain,
-    // 4 s teardown pool, 3 s detector threads = 27 s.
+    // tasks together (one shared deadline, not 5 s each), 1 s for the live
+    // cameras, 15 s recorder drain, 4 s teardown pool, 3 s detector threads
+    // = 28 s.
     //
     // Signals go out to every task together, then all ten handles are
     // awaited concurrently against the one shared deadline. Signalling and
@@ -2565,6 +2566,7 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
     state_hashes_handle.abort();
     talkdown_library_handle.abort();
     model_catalog_handle.abort();
+    reconciler::stop_live_cameras(&running).await;
     // Abort every per-camera supervisor. `drain()` empties the map
     // under one lock acquisition; the reconciler has ended above, so
     // nothing will re-populate it.

@@ -1093,6 +1093,12 @@ mod controller {
                 .unwrap()
         }
 
+        async fn link(&self, event_id: &str) -> RecordingReceipt {
+            self.send(RecordingCommand::Link(vec![event_id.into()]), LONG)
+                .await
+                .unwrap()
+        }
+
         async fn event(&self, ms: u64) -> String {
             let ev = AlertEvent {
                 event_id: uuid::Uuid::from_u128(u128::from(ms) + 1),
@@ -1170,6 +1176,37 @@ mod controller {
                 .await
                 .expect("the controller ends after its stop");
             receipt
+        }
+    }
+
+    /// SPEC-255: an event that is a record and no alert is linked to the clip
+    /// that is open, and opens none, under either policy.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_linked_record_joins_an_open_clip_and_opens_none() {
+        for mut c in [
+            cam(config(None), 0, false, false).await,
+            observed_and_quiet(2, 0).await,
+        ] {
+            let t = c.elapsed_ms();
+            c.frame(t, quiet()).await;
+            let early = c.event(t).await;
+            let calls = c.rec.calls();
+            assert!(c.link(&early).await.clip.is_none());
+            assert_eq!(c.rec.calls(), calls);
+
+            let alert = c.event(t + 1).await;
+            let alerts = Motion {
+                alerts: 1,
+                ..quiet()
+            };
+            c.frame(t + 1, alerts).await;
+            let clip = clip_id(&c.alert(t + 1, &alert).await);
+            assert!(clip.is_some());
+            let record = c.event(t + 2).await;
+            c.link(&record).await;
+            assert_eq!(c.linked(&record).await, clip);
+            assert_eq!(c.linked(&early).await, None);
+            c.stop().await;
         }
     }
 

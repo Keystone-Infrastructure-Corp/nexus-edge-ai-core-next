@@ -18,9 +18,10 @@ use nexus_config::{
 };
 use nexus_inference::{label_matches_any_prompt, Detector};
 use nexus_rules::{
-    PlateListGate, RuleEvaluator, TrackFinal, TrackPlateState, PLATE_LIST_SUPPRESSED_KEY,
+    PlateListGate, PlateListValue, RuleEvaluator, TrackFinal, TrackPlateState,
+    PLATE_LIST_SUPERSEDES_KEY, PLATE_LIST_SUPPRESSED_KEY,
 };
-use nexus_store::Store;
+use nexus_store::{PlateSuppression, Store};
 use nexus_tracker::{
     filter_excluded_zones, filter_zone_min_area, is_object_static, MotionEventEmitter, MotionKind,
     StaticObjectFilter, TrackAnnotator, Tracker, UnmovedObjectFilter,
@@ -47,7 +48,7 @@ use crate::recording_controller::{
     RecordingControl, RecordingReceipt, COMMAND_TIMEOUT,
 };
 use crate::recording_diagnostics::{evidence_counts, tracker_backend, EvidenceCounts};
-use crate::sink_router::{AlertClipScheduleGate, SinkRouter};
+use crate::sink_router::{AlertClipScheduleGate, SinkRouter, CLOUD_SINK_PREFIX};
 use crate::skip_policy::DetectorSkipPolicy;
 use crate::source::{FrameSource, VirtualSource};
 use crate::static_clear::StaticAnchorClearRegistry;
@@ -605,24 +606,7 @@ impl Alerts<'_> {
         // subscribers / the local admin API. The writes for this
         // frame run concurrently, so N simultaneous fires cost one
         // encode's latency on the analysis loop rather than N.
-        if let Some(frame) = frame {
-            stamp_alert_snapshots(&mut events, |ev| {
-                let event_id = ev.event_id.to_string();
-                let label = ev.label.clone();
-                let bbox = ev.bbox;
-                let snap_conf = ev
-                    .context
-                    .get("confidence")
-                    .and_then(serde_json::Value::as_f64)
-                    .map(|f| f as f32);
-                let snapshots_dir = self.snapshots_dir;
-                async move {
-                    write_alert_snapshot(snapshots_dir, &event_id, frame, bbox, &label, snap_conf)
-                        .await
-                }
-            })
-            .await;
-        }
+        self.stamp_snapshots(&mut events, frame).await;
         // Record + publish the events now so the row exists.
         // We defer the events.clip_id stamp until AFTER the
         // motion lifecycle has run for this frame, because a
@@ -696,9 +680,78 @@ impl Alerts<'_> {
         events_to_link
     }
 
+    async fn stamp_snapshots(&self, events: &mut [AlertEvent], frame: Option<&Arc<Frame>>) {
+        let Some(frame) = frame else {
+            return;
+        };
+        stamp_alert_snapshots(events, |ev| {
+            let event_id = ev.event_id.to_string();
+            let label = ev.label.clone();
+            let bbox = ev.bbox;
+            let snap_conf = ev
+                .context
+                .get("confidence")
+                .and_then(serde_json::Value::as_f64)
+                .map(|f| f as f32);
+            let snapshots_dir = self.snapshots_dir;
+            async move {
+                write_alert_snapshot(snapshots_dir, &event_id, frame, bbox, &label, snap_conf).await
+            }
+        })
+        .await;
+    }
+
+    /// SPEC-255: writes what an allow list did to a batch whose alerts are out
+    /// (`raised`), so that no alert waits for it or fails with it.
+    async fn record_plates(
+        &self,
+        plates: PlateRecords,
+        raised: &[String],
+        frame: Option<&Arc<Frame>>,
+    ) {
+        let (mut events, rows): (Vec<_>, Vec<_>) = plates.suppressed.into_iter().unzip();
+        self.stamp_snapshots(&mut events, frame).await;
+        let mut recorded = Vec::new();
+        for (ev, row) in events.iter().zip(rows) {
+            let sinks = self.sink_router.sinks_for(&ev.rule_id);
+            let cloud = sinks.iter().map(String::as_str);
+            let cloud: Vec<&str> = cloud.filter(|s| s.starts_with(CLOUD_SINK_PREFIX)).collect();
+            if let Err(e) = self
+                .store
+                .record_event_and_enqueue_classified(ev, &cloud, false)
+                .await
+            {
+                warn!(event = %ev.event_id, "suppressed plate alert not recorded: {e}");
+                continue;
+            }
+            recorded.push(ev.event_id.to_string());
+            let Some(row) = row else {
+                warn!(event = %ev.event_id, "suppressed plate alert without an allow-list read");
+                continue;
+            };
+            if let Err(e) = self.store.record_plate_suppression(&row).await {
+                warn!(event = %ev.event_id, "plate suppression not recorded: {e}");
+            }
+        }
+        // After the rows: one batch can hold both.
+        for (suppressed, by) in &plates.superseded {
+            if !raised.contains(by) {
+                continue;
+            }
+            if let Err(e) = self.store.supersede_plate_suppression(suppressed, by).await {
+                warn!(event = %by, "plate suppression not marked superseded: {e}");
+            }
+        }
+        // As an off-schedule match, but it opens no clip and keeps none open.
+        if !recorded.is_empty() {
+            let link = RecordingCommand::Link(recorded);
+            record(self.recording, self.camera_id, link).await;
+        }
+    }
+
     async fn link(
         &self,
-        events_to_link: Vec<String>,
+        events_to_link: &[String],
         captured_mono: Instant,
         captured_at: DateTime<Utc>,
     ) {
@@ -714,11 +767,10 @@ impl Alerts<'_> {
         // video".
         if !events_to_link.is_empty() {
             let alert = Alert {
-                event_ids: events_to_link,
+                event_ids: events_to_link.to_vec(),
                 captured_mono,
                 captured_at,
             };
-            let ids = alert.event_ids.clone();
             match record(
                 self.recording,
                 self.camera_id,
@@ -728,14 +780,14 @@ impl Alerts<'_> {
             {
                 Some(receipt) if receipt.clip.is_none() => debug!(
                     camera_id = self.camera_id,
-                    events = ?ids,
+                    events = ?events_to_link,
                     error = ?receipt.error,
                     "alert events not linked: no motion clip is open"
                 ),
                 Some(_) => {}
                 None => warn!(
                     camera_id = self.camera_id,
-                    events = ?ids,
+                    events = ?events_to_link,
                     "alert events may not be linked to a motion clip"
                 ),
             }
@@ -743,10 +795,62 @@ impl Alerts<'_> {
     }
 }
 
-/// An event for an alert that an allow list stopped is a record, not an alert:
-/// it is neither stored nor published yet.
-fn is_alert(event: &AlertEvent) -> bool {
-    !event.context.contains_key(PLATE_LIST_SUPPRESSED_KEY)
+/// SPEC-255: what an allow list did to a batch of events.
+#[derive(Default)]
+struct PlateRecords {
+    /// The events of alerts it stopped, which are records and not alerts, each
+    /// with its row if the read that stopped it is known.
+    suppressed: Vec<(AlertEvent, Option<PlateSuppression>)>,
+    /// The suppressed events a late alert replaces, each with that alert.
+    superseded: Vec<(String, String)>,
+}
+
+/// Parts the alerts of a batch from its [`PlateRecords`]. `finals` are the
+/// tracks the batch was finished with: the gate has dropped those that left.
+fn part_alerts(
+    events: Vec<AlertEvent>,
+    finals: &[TrackFinal],
+    gate: &PlateListGate,
+) -> (Vec<AlertEvent>, PlateRecords) {
+    let mut records = PlateRecords::default();
+    let mut alerts = Vec::with_capacity(events.len());
+    for ev in events {
+        if ev.context.contains_key(PLATE_LIST_SUPPRESSED_KEY) {
+            let row = suppression_row(&ev, finals, gate);
+            records.suppressed.push((ev, row));
+            continue;
+        }
+        let superseded = ev.context.get(PLATE_LIST_SUPERSEDES_KEY);
+        if let Some(id) = superseded.and_then(serde_json::Value::as_str) {
+            let pair = (id.to_owned(), ev.event_id.to_string());
+            records.superseded.push(pair);
+        }
+        alerts.push(ev);
+    }
+    (alerts, records)
+}
+
+fn suppression_row(
+    ev: &AlertEvent,
+    finals: &[TrackFinal],
+    gate: &PlateListGate,
+) -> Option<PlateSuppression> {
+    let track_id = ev.track_id?;
+    let read = match finals.iter().find(|f| f.track_id == track_id) {
+        Some(f) => f.read.as_ref(),
+        None => gate.read_for(track_id),
+    };
+    let read = read.filter(|r| r.value == PlateListValue::Allow)?;
+    Some(PlateSuppression {
+        event_id: ev.event_id.to_string(),
+        camera_id: ev.camera_id,
+        rule_id: ev.rule_id.clone(),
+        sighting_id: read.sighting_id.to_string(),
+        plate_token: read.token_hex.clone(),
+        token_key_version: read.key_version,
+        list_id: read.list_id?.to_string(),
+        created_at_ms: Utc::now().timestamp_millis(),
+    })
 }
 
 /// SPEC-255: the plate state of this camera's vehicles, for the rules that wait
@@ -816,7 +920,7 @@ impl Plates<'_> {
         } else {
             self.gate.tick(&states, now)
         };
-        let mut events = self.evaluator.finish_tracks(
+        let events = self.evaluator.finish_tracks(
             self.camera_id,
             &finals,
             last.frame_id,
@@ -826,9 +930,12 @@ impl Plates<'_> {
             last.width,
             last.height,
         );
-        events.retain(is_alert);
-        let ids = alerts.raise(events, last.frame.as_ref(), at).await;
-        alerts.link(ids, now, at).await;
+        let (events, records) = part_alerts(events, &finals, &self.gate);
+        let raised = alerts.raise(events, last.frame.as_ref(), at).await;
+        alerts.link(&raised, now, at).await;
+        alerts
+            .record_plates(records, &raised, last.frame.as_ref())
+            .await;
         if self.gate.next_deadline().is_none() {
             last.frame = None;
         }
@@ -1702,7 +1809,7 @@ async fn run_camera(
                 // SPEC-252 — every track, not `dynamic_tracked`.
                 alpr_gate.feed(alpr_feed.as_ref(), cfg.id, &frame_arc, &tracked_arc);
 
-                let mut events = {
+                let events = {
                     let _g = info_span!("frame.rules").entered();
                     let mut events = evaluator.evaluate_frame(
                         !skip_detector,
@@ -1731,7 +1838,8 @@ async fn run_camera(
                     ));
                     events
                 };
-                events.retain(is_alert);
+                let (events, plate_records) =
+                    part_alerts(events, &plate_finals, &plates.gate);
                 let events_to_link = alerts
                     .raise(events, Some(&frame_arc), frame.captured_at)
                     .await;
@@ -1791,7 +1899,10 @@ async fn run_camera(
                 }
 
                 alerts
-                    .link(events_to_link, frame.captured_mono, frame.captured_at)
+                    .link(&events_to_link, frame.captured_mono, frame.captured_at)
+                    .await;
+                alerts
+                    .record_plates(plate_records, &events_to_link, Some(&frame_arc))
                     .await;
 
                 // SPEC-088 — this frame went through the zone filters and
@@ -2014,6 +2125,95 @@ mod tests {
             artifacts: Default::default(),
             context: serde_json::Map::new(),
         }
+    }
+
+    /// SPEC-255: a batch can hold a suppression and the alert that replaces it.
+    /// The row has to exist before it is marked, and only an alert that was
+    /// recorded marks one.
+    #[tokio::test]
+    async fn a_suppression_is_recorded_before_an_alert_of_its_batch_replaces_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&nexus_config::StoreConfig {
+            url: format!("sqlite:{}?mode=rwc", dir.path().join("nexus.db").display()),
+            seed_from_config: false,
+            duckdb_attach: false,
+            duckdb_path: PathBuf::from("/tmp/unused.duckdb"),
+        })
+        .await
+        .unwrap();
+        let cam: CameraConfig = serde_json::from_value(serde_json::json!({
+            "id": 1, "name": "c", "url": "rtsp://cam.invalid/s",
+        }))
+        .unwrap();
+        store.upsert_camera(&cam).await.unwrap();
+        let store = Arc::new(store);
+        let bus: Arc<dyn Bus> = Arc::new(nexus_bus::BroadcastBus::new(8));
+        let recorder = crate::StubClipRecorder::new(store.clone(), dir.path().join("clips"));
+        let alerts = Alerts {
+            camera_id: 1,
+            store: &store,
+            bus: &bus,
+            recorder: &recorder,
+            sink_router: &crate::NoopSinkRouter,
+            alert_clip_gate: &crate::NoopAlertClipScheduleGate,
+            alert_clips_enabled: false,
+            snapshots_dir: dir.path(),
+            recording: &RecordingControl {
+                tx: mpsc::channel(1).0,
+                generation: 0,
+            },
+        };
+        let suppressed = |id: u128| {
+            let mut ev = event(id);
+            (ev.camera_id, ev.track_id) = (1, Some(id as u64));
+            ev.context
+                .insert(PLATE_LIST_SUPPRESSED_KEY.into(), true.into());
+            ev
+        };
+        let late = |id: u128, replaces: u128| {
+            let mut ev = event(id);
+            ev.camera_id = 1;
+            let replaces = uuid::Uuid::from_u128(replaces).to_string();
+            ev.context
+                .insert(PLATE_LIST_SUPERSEDES_KEY.into(), replaces.into());
+            ev
+        };
+        let finals = [1, 2].map(|track_id| TrackFinal {
+            track_id,
+            read: Some(nexus_rules::PlateRead {
+                value: PlateListValue::Allow,
+                possible: false,
+                list_id: Some(uuid::Uuid::from_u128(7)),
+                sighting_id: uuid::Uuid::from_u128(8),
+                is_final: true,
+                token_hex: "c0ffee00".repeat(8),
+                key_version: 1,
+            }),
+        });
+        let batch = vec![suppressed(1), late(3, 1), suppressed(2), late(4, 2)];
+        let (events, records) = part_alerts(batch, &finals, &PlateListGate::new(true));
+        assert_eq!(events.len(), 2);
+        // The second alert cannot be stored: its id is taken.
+        store
+            .record_event_and_enqueue(&late(4, 2), &[])
+            .await
+            .unwrap();
+        let raised = alerts.raise(events, None, chrono::Utc::now()).await;
+        alerts.record_plates(records, &raised, None).await;
+
+        // No `sqlx` in this crate: the CHECK fails on any other rows.
+        let by = |id: u128| uuid::Uuid::from_u128(id);
+        let check = format!(
+            "BEGIN; CREATE TEMP TABLE t (ok INTEGER CHECK(ok = 1)); INSERT INTO t \
+             SELECT count(*) = 2 AND min(CASE event_id \
+               WHEN '{}' THEN superseded_by_event_id IS '{}' \
+               WHEN '{}' THEN superseded_by_event_id IS NULL \
+             END) FROM plate_suppressions; DROP TABLE t;",
+            by(1),
+            by(3),
+            by(2)
+        );
+        store.pool().begin_with(check).await.expect("both rows");
     }
 
     /// Without a static filter every track is dynamic, so the rule /

@@ -18,6 +18,9 @@
 
 use chrono::{DateTime, Utc};
 
+/// What the id of every sink of the cloud console starts with.
+pub const CLOUD_SINK_PREFIX: &str = "cloud:";
+
 /// Resolves the alert-delivery sink ids an alert for a given rule
 /// should be enqueued to. See the module docs for the resolution
 /// contract; implementations are expected to be cheap (called once

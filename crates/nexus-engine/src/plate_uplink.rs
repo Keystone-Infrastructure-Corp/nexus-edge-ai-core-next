@@ -783,8 +783,9 @@ pub(crate) mod tests {
             links: Arc::default(),
             crops: unused(&keys),
         };
+        let lists = Arc::new(crate::plate_list_store::PlateListStore::new(dir.path()));
         let (_feed, handle) =
-            crate::alpr_worker::AlprWorker::spawn_live(None, Some("cpu"), spool, None);
+            crate::alpr_worker::AlprWorker::spawn_live(None, Some("cpu"), spool, lists, None);
         assert_eq!(handle.available(), Err("models_missing"));
         let rig = Rig::start((store, clock), keys);
         rig.pass(Duration::from_secs(5)).await;
