@@ -69,6 +69,17 @@ pub struct AlertProjection {
     /// (SPEC-254). Callers MUST set it only while the cloud advertises
     /// [`crate::cloud_capabilities::ALERT_PLATE_SIGHTING_ID`].
     pub plate_sighting_id: Option<String>,
+    /// What the plate lists said of the alert's vehicle: `allow`, `watch`,
+    /// `unlisted` or `unreadable` (SPEC-255). Callers MUST set this and the
+    /// three below only while the cloud advertises
+    /// [`crate::cloud_capabilities::PLATE_LIST_SYNC`].
+    pub plate_list: Option<String>,
+    /// The list that matched, with `allow` and `watch`.
+    pub plate_list_id: Option<String>,
+    /// `Some(true)` for a watch match on the folded token only.
+    pub plate_list_possible: Option<bool>,
+    /// `Some(true)` for an alert that an allow match had stopped at first.
+    pub plate_list_late: Option<bool>,
 }
 
 /// Sink shell. Wraps any [`TunnelHandle`] impl so the engine can
@@ -186,10 +197,10 @@ pub fn build_alert_envelope(alert: AlertProjection) -> (Envelope, String) {
         verdict_confidence: None,
         evidence_clip_ref: None,
         plate_sighting_id: alert.plate_sighting_id,
-        plate_list: None,
-        plate_list_id: None,
-        plate_list_late: None,
-        plate_list_possible: None,
+        plate_list: alert.plate_list,
+        plate_list_id: alert.plate_list_id,
+        plate_list_late: alert.plate_list_late,
+        plate_list_possible: alert.plate_list_possible,
     };
     // Stamp the edge's W3C trace id into meta.trace so the cloud can wire
     // the alert to its end-to-end App Insights trace. The alert is a root
@@ -721,6 +732,10 @@ mod tests {
             trace_id: Some("0af7651916cd43dd8448eb211c80319c".into()),
             alerted: None,
             plate_sighting_id: None,
+            plate_list: None,
+            plate_list_id: None,
+            plate_list_possible: None,
+            plate_list_late: None,
         })
         .await
         .expect("send");
@@ -742,7 +757,14 @@ mod tests {
 
     /// The wire JSON of one alert with fixed envelope fields.
     fn alert_json(plate_sighting_id: Option<&str>) -> String {
-        let (mut envelope, _) = build_alert_envelope(AlertProjection {
+        json_of(AlertProjection {
+            plate_sighting_id: plate_sighting_id.map(Into::into),
+            ..alert()
+        })
+    }
+
+    fn alert() -> AlertProjection {
+        AlertProjection {
             edge_event_id: "evt-1".into(),
             ts: DateTime::UNIX_EPOCH,
             camera_id: 7,
@@ -757,8 +779,16 @@ mod tests {
             verification_state: Some(VerificationState::Verified),
             trace_id: Some("0af7651916cd43dd8448eb211c80319c".into()),
             alerted: Some(true),
-            plate_sighting_id: plate_sighting_id.map(Into::into),
-        });
+            plate_sighting_id: None,
+            plate_list: None,
+            plate_list_id: None,
+            plate_list_possible: None,
+            plate_list_late: None,
+        }
+    }
+
+    fn json_of(alert: AlertProjection) -> String {
+        let (mut envelope, _) = build_alert_envelope(alert);
         envelope.meta.id = "env-1".into();
         envelope.meta.ts = "1970-01-01T00:00:00+00:00".into();
         envelope.meta.trace.as_mut().unwrap().parent_span_id = "00f067aa0ba902b7".into();
@@ -789,6 +819,26 @@ mod tests {
             r#""plate_sighting_id":"sighting-1","severity":3"#,
         );
         assert_eq!(alert_json(Some("sighting-1")), want);
+    }
+
+    #[test]
+    fn the_plate_list_status_adds_its_four_keys_to_an_alert() {
+        let got = json_of(AlertProjection {
+            plate_list: Some("watch".into()),
+            plate_list_id: Some("list-1".into()),
+            plate_list_possible: Some(true),
+            plate_list_late: Some(true),
+            ..alert()
+        });
+        let mut want: serde_json::Value = serde_json::from_str(ALERT_JSON).unwrap();
+        want["payload"]["plate_list"] = "watch".into();
+        want["payload"]["plate_list_id"] = "list-1".into();
+        want["payload"]["plate_list_possible"] = true.into();
+        want["payload"]["plate_list_late"] = true.into();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&got).unwrap(),
+            want
+        );
     }
 
     #[tokio::test]
