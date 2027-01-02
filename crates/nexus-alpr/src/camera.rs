@@ -306,7 +306,12 @@ impl AlprCamera {
                 state.own_from = state.reads.len();
                 state.own_text = None;
                 if self.confirm_take_overs {
+                    // A rule waits for this read: none of the old waits.
                     state.done = false;
+                    state.wait_frames = 0;
+                    state.next_frame = 0;
+                    state.gate_next = 0;
+                    state.gate_check = None;
                 }
                 self.live.insert(t.track_id, state);
             }
@@ -385,8 +390,9 @@ impl AlprCamera {
         })
     }
 
-    /// Whether a track that takes over a finished state is read again, so that
-    /// it gets a text of its own. Off, such a track is never read.
+    /// Whether a track that takes over a state is read again at once, so that it
+    /// gets a text of its own. Off, it keeps that state's waits, and is never
+    /// read when that state is finished.
     pub fn confirm_take_overs(&mut self, on: bool) {
         self.confirm_take_overs = on;
     }
@@ -1773,6 +1779,29 @@ mod tests {
             // Another vehicle on the same spot.
             let mut sim = taken_over(coasts, true, "XK2OTHER44");
             assert_eq!(sim.run(2, 1..6).pop(), Some(some("XK2OTHER44")));
+        }
+    }
+
+    /// The waits of a parked vehicle grow to 30 s; its successor has none.
+    #[test]
+    fn a_confirmed_take_over_is_tried_at_once() {
+        // A wide plate no read of which passes, then one that is too narrow.
+        for plate_w in [300.0, 100.0] {
+            for (confirm, tries) in [(true, vec![5, 6, 8]), (false, vec![])] {
+                let mut sim = Sim::new(1536, true, plate_w, vec![read(A, 0.3)]);
+                sim.cam.confirm_take_overs(confirm);
+                // The last try was at age 132, the next is due at age 260.
+                sim.run(1, 0..140);
+                let mut at = Vec::new();
+                for age in 0..10 {
+                    let before = sim.localiser_calls();
+                    sim.step(&[vehicle(2, age, VEHICLE)]);
+                    if sim.localiser_calls() > before {
+                        at.push(age);
+                    }
+                }
+                assert_eq!(at, tries, "{plate_w} {confirm}");
+            }
         }
     }
 
