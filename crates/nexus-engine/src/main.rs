@@ -63,6 +63,7 @@ mod ov_prewarm;
 mod plate_crops;
 mod plate_key;
 mod plate_links;
+mod plate_list_store;
 mod plate_uplink;
 mod proc_metrics;
 mod reconciler;
@@ -1188,12 +1189,25 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
     // roster, the heartbeat and the camera stats read. SPEC-253 — it spools
     // the sightings of live cameras, under the plate key the tunnel installs.
     let plate_keys = Arc::new(plate_key::PlateKeyStore::load(&state_dir));
+    // SPEC-255 — the org's plate lists, which the tunnel keeps current.
+    let plate_lists = Arc::new(plate_list_store::PlateListStore::new(&state_dir));
     // Before the worker and the uplink start: without a key, the uplink clears
     // the spool, whose rows are then a previous org's.
     match store.get_cloud_enrollment().await {
-        Ok(Some(e)) => plate_keys.begin_enrolment(e.enrolled_at),
-        Ok(None) => {}
-        Err(e) => warn!(error = %e, "alpr: enrolment unreadable; plate key not checked against it"),
+        Ok(Some(e)) => {
+            plate_keys.begin_enrolment(e.enrolled_at);
+            plate_lists.begin_enrolment(e.enrolled_at);
+        }
+        // A list still on disk is one of an org this core has left.
+        Ok(None) => {
+            if let Err(e) = plate_lists.remove() {
+                warn!(error = %e.kind(), "alpr: leftover plate list file not deleted");
+            }
+        }
+        // The tunnel reads the row again and begins the enrolment with it.
+        Err(e) => {
+            warn!(error = %e, "alpr: enrolment unreadable; plate key not checked against it, no plate list held");
+        }
     }
     let (models, recogniser_model) = plate_models(cfg.inference.model.pack_path.as_deref()).unzip();
     // SPEC-253 — sends field crops once the tunnel installs its issuer.
@@ -1871,6 +1885,7 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
         },
         alpr_handle.clone(),
         plate_keys.clone(),
+        plate_lists.clone(),
         plate_uplink,
         field_crops,
     );
@@ -2085,6 +2100,7 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
         talkdown: talkdown::session::TalkdownSessions::with_library(talkdown_library),
         alpr_handle: alpr_handle.clone(),
         plate_keys,
+        plate_lists,
     };
 
     // M-Admin Phase 1B — start the registry eviction sweep. Holds

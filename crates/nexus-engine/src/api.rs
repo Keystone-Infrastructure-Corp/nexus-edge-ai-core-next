@@ -346,6 +346,8 @@ pub struct ApiState {
     /// SPEC-253 — the org's plate key, removed by the enrolment handlers in
     /// `crate::admin_cloud`.
     pub plate_keys: Arc<crate::plate_key::PlateKeyStore>,
+    /// SPEC-255 — the org's plate lists, removed with the plate key.
+    pub plate_lists: Arc<crate::plate_list_store::PlateListStore>,
 }
 
 pub fn router(state: ApiState) -> Router {
@@ -6920,6 +6922,7 @@ pub(crate) mod tests {
             // for "no persisted map yet".
             state_dir: dir.path().to_path_buf(),
             plate_keys: Arc::new(crate::plate_key::PlateKeyStore::load(dir.path())),
+            plate_lists: Arc::new(crate::plate_list_store::PlateListStore::new(dir.path())),
             // No supervisors running under the unit-test app, so
             // the clear registry is just a satisfied dependency —
             // bumping it is a no-op without a polling consumer.

@@ -57,6 +57,9 @@ pub mod caps {
     pub const PLATE_SIGHTING_BATCH: &str = "plate_sighting_batch";
     /// Cloud accepts `AlertPayload.plate_sighting_id` (SPEC-254).
     pub const ALERT_PLATE_SIGHTING_ID: &str = "alert_plate_sighting_id";
+    /// Cloud sends plate list files and reads `plate_list_version`
+    /// (SPEC-255). The edge advertises the same tag in its own `caps`.
+    pub const PLATE_LIST_SYNC: &str = "plate_list_sync";
 }
 
 /// Shared, swappable tunnel handle slot. See module docs.

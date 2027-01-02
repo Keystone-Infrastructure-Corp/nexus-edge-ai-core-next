@@ -250,6 +250,7 @@ pub async fn post_cloud_enroll(
         req.history_days,
         s.talkdown.library(),
         &s.plate_keys,
+        &s.plate_lists,
     )
     .await
     .map_err(|e| enrollment_failure(&e))?;
@@ -341,16 +342,17 @@ pub async fn delete_cloud_enrollment(
     // delete can be sent again.
     let took_keys = s.plate_keys.takes_keys();
     let cleared = async {
-        remove_plate_data(&s.store, &s.plate_keys).await?;
+        remove_plate_data(&s.store, &s.plate_keys, &s.plate_lists).await?;
         s.store.clear_cloud_enrollment().await?;
         anyhow::Ok(())
     }
     .await;
     if let Err(e) = cleared {
-        // Still enrolled: the cloud may send the key again. Not so a box that
-        // had already left its org.
+        // Still enrolled: the cloud may send the key and the lists again. Not
+        // so a box that had already left its org.
         if took_keys {
             s.plate_keys.resume_enrolment();
+            s.plate_lists.resume_enrolment();
         }
         return Err(ApiError(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -419,7 +421,8 @@ mod tests {
 
     /// SPEC-253: sends `request` to an engine that holds a plate key and a
     /// spooled sighting. The key the plate worker and the tunnel share, the
-    /// key file and the spool must all be gone after it.
+    /// key file and the spool must all be gone after it, and the plate lists
+    /// (SPEC-255) with them.
     async fn removes_the_plate_key_and_the_spool(request: Request<Body>, expected: StatusCode) {
         use crate::plate_key::tests::{hmac, seal_public, update};
         let (state, store, dir, _reg, _bus) = crate::api::tests::build_test_state(None).await;
@@ -429,6 +432,14 @@ mod tests {
             .plate_spool_upsert(&crate::plate_uplink::tests::item("s-1", 1))
             .await
             .unwrap();
+        let lists = Arc::clone(&state.plate_lists);
+        crate::plate_list_store::tests::put_file(
+            dir.path(),
+            crate::plate_list_store::tests::enrolled(1),
+            &crate::plate_list_store::tests::list(3, 1),
+        );
+        lists.begin_enrolment(crate::plate_list_store::tests::enrolled(1));
+        assert_eq!(lists.version(), 3);
 
         let mut request = request;
         let peer = std::net::SocketAddr::from(([127, 0, 0, 1], 8089));
@@ -438,6 +449,8 @@ mod tests {
         assert_eq!(res.status(), expected);
         assert!(keys.current().is_none(), "the key is still in memory");
         assert!(!dir.path().join("plate-key.json").exists());
+        assert!(lists.current().is_none(), "the lists are still in memory");
+        assert!(!dir.path().join("plate-list.json").exists());
         assert_eq!(store.plate_spool_oldest(10).await.unwrap(), Vec::new());
     }
 
@@ -476,6 +489,37 @@ mod tests {
             assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
             assert_eq!(keys.takes_keys(), enrolled);
         }
+    }
+
+    /// SPEC-255: a delete that fails for the list file leaves the box enrolled,
+    /// and its cloud can send the list again. What could go is gone.
+    #[tokio::test]
+    async fn a_plate_list_that_cannot_be_deleted_fails_the_un_enrolment() {
+        use crate::plate_list_store::tests::{enrolled, held_open, list, message, put_file};
+        let (server, _asked, go) = held_open();
+        let (mut state, _store, dir, _reg, _bus) = crate::api::tests::build_test_state(None).await;
+        let lists = crate::plate_list_store::PlateListStore::trusting(dir.path(), &server);
+        state.plate_lists = Arc::clone(&lists);
+        put_file(dir.path(), enrolled(1), &list(3, 2));
+        lists.begin_enrolment(enrolled(1));
+        let file = dir.path().join("plate-list.json");
+        std::fs::remove_file(&file).unwrap();
+        // A folder in the file's place cannot be deleted as a file.
+        std::fs::create_dir(&file).unwrap();
+        let mut request = Request::delete("/api/v1/admin/cloud/enrollment")
+            .body(Body::empty())
+            .unwrap();
+        let peer = std::net::SocketAddr::from(([127, 0, 0, 1], 8089));
+        request.extensions_mut().insert(super::ConnectInfo(peer));
+        let res = crate::api::router(state).oneshot(request).await.unwrap();
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(lists.current().is_none());
+
+        std::fs::remove_dir(&file).unwrap();
+        go.notify_one();
+        let again = message(format!("{}/4", server.base), &list(4, 2), 4);
+        lists.apply(&again).await.unwrap();
+        assert_eq!(lists.version(), 4);
     }
 
     #[tokio::test]

@@ -27,6 +27,7 @@ use nexus_store::Store;
 use tracing::{info, warn};
 
 use crate::plate_key::PlateKeyStore;
+use crate::plate_list_store::PlateListStore;
 use crate::time_sync;
 
 /// CLI args for `nexus-engine enroll`.
@@ -86,6 +87,7 @@ pub async fn run_enroll(cfg: &Config, args: &EnrollArgs) -> Result<()> {
         args.history_days,
         None,
         &PlateKeyStore::load(&cfg.runtime.state_dir),
+        &PlateListStore::new(&cfg.runtime.state_dir),
     )
     .await?;
     // Banner. Use eprintln so it shows up even if telemetry is
@@ -168,15 +170,16 @@ fn restart_engine() -> Result<()> {
 /// `library` is the running engine's talk-down library, if any: its lock is
 /// held around the library reset so an in-flight fleet push cannot undo it.
 ///
-/// `plate_keys` is the running engine's plate key store, or one opened on the
-/// same state folder: the previous org's key and spooled sightings are removed.
+/// `plate_keys` and `plate_lists` are the running engine's plate stores, or ones
+/// opened on the same state folder: the previous org's key, lists and spooled
+/// sightings are removed.
 ///
 /// # Errors
 ///
 /// * Time-sync gate fails (clock not synced, no `NEXUS_TIME_SYNC_OVERRIDE`).
 /// * CSR generation fails.
 /// * Cloud-side `/v1/enroll` returns a non-2xx status or a malformed body.
-/// * The previous org's plate key or spool cannot be removed.
+/// * The previous org's plate key, lists or spool cannot be removed.
 /// * Persisting the `cloud_enrollment` row fails.
 #[allow(clippy::too_many_arguments)]
 pub async fn perform_enrollment(
@@ -188,6 +191,7 @@ pub async fn perform_enrollment(
     history_days: u32,
     library: Option<&crate::talkdown::library::Library>,
     plate_keys: &PlateKeyStore,
+    plate_lists: &PlateListStore,
 ) -> Result<CloudEnrollment> {
     // Phase 1.15 — refuse to enroll a box whose clock isn't synced.
     // The actor_token verifier has a ±30 s skew window; a freshly
@@ -326,7 +330,7 @@ pub async fn perform_enrollment(
     let changing = plate_keys.changing.lock().await;
     let took_keys = plate_keys.takes_keys();
     let stored = async {
-        remove_plate_data(store, plate_keys).await?;
+        remove_plate_data(store, plate_keys, plate_lists).await?;
         store
             .set_cloud_enrollment(&persisted)
             .await
@@ -334,9 +338,10 @@ pub async fn perform_enrollment(
     }
     .await;
     if stored.is_err() && took_keys {
-        // Still in the old org: its cloud may send the key again. Not so a box
-        // that had left it, whose tunnel is up until the restart.
+        // Still in the old org: its cloud may send the key and the lists again.
+        // Not so a box that had left it, whose tunnel is up until the restart.
         plate_keys.resume_enrolment();
+        plate_lists.resume_enrolment();
     }
     drop(changing);
     stored?;
@@ -353,18 +358,27 @@ pub async fn perform_enrollment(
     Ok(persisted)
 }
 
-/// Removes the org's plate key and spooled sightings (SPEC-253). The key goes
-/// first: a sighting the plate worker still writes meanwhile is then cleared
-/// with the rest, or refused by the worker.
-pub async fn remove_plate_data(store: &Store, plate_keys: &PlateKeyStore) -> Result<()> {
-    plate_keys.remove().context("remove the plate key")?;
+/// Removes the org's plate key and spooled sightings (SPEC-253) and its plate
+/// lists (SPEC-255). The key goes first: a sighting the plate worker still
+/// writes meanwhile is then cleared with the rest, or refused by the worker.
+///
+/// Every step runs, also after one failed; the first error is returned.
+pub async fn remove_plate_data(
+    store: &Store,
+    plate_keys: &PlateKeyStore,
+    plate_lists: &PlateListStore,
+) -> Result<()> {
+    let key = plate_keys.remove().context("remove the plate key");
     let removals = plate_keys.removals();
-    store
+    let lists = plate_lists.remove().context("remove the plate list");
+    let spool = store
         .plate_spool_clear()
         .await
-        .context("clear the plate spool")?;
-    plate_keys.spool_cleared(removals);
-    Ok(())
+        .context("clear the plate spool");
+    if spool.is_ok() {
+        plate_keys.spool_cleared(removals);
+    }
+    key.and(lists).and(spool.map(drop))
 }
 
 /// The certificate of this box's current enrollment, with proof that the box
@@ -563,10 +577,22 @@ pub(crate) mod previous_enrollment_tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let store = open_store(tmp.path()).await;
         let keys = PlateKeyStore::load(tmp.path());
+        let lists = PlateListStore::new(tmp.path());
         let enroll = |host: String| {
-            let (store, keys) = (&store, &keys);
+            let (store, keys, lists) = (&store, &keys, &lists);
             async move {
-                perform_enrollment(store, "CODE", &host, Some("box"), false, 30, None, keys).await
+                perform_enrollment(
+                    store,
+                    "CODE",
+                    &host,
+                    Some("box"),
+                    false,
+                    30,
+                    None,
+                    keys,
+                    lists,
+                )
+                .await
             }
         };
         let accepting = cloud(200).await;
@@ -593,10 +619,22 @@ pub(crate) mod previous_enrollment_tests {
         // A folder in the file's place cannot be deleted as a file.
         std::fs::create_dir(tmp.path().join("plate-key.json")).unwrap();
         let keys = PlateKeyStore::load(tmp.path());
+        let lists = PlateListStore::new(tmp.path());
         let cloud = cloud(200).await;
         let host = cloud.uri();
-        let enroll =
-            || perform_enrollment(&store, "CODE", &host, Some("box"), false, 30, None, &keys);
+        let enroll = || {
+            perform_enrollment(
+                &store,
+                "CODE",
+                &host,
+                Some("box"),
+                false,
+                30,
+                None,
+                &keys,
+                &lists,
+            )
+        };
         let err = enroll().await.unwrap_err();
         assert!(format!("{err:#}").contains("plate key"), "{err:#}");
         assert!(store.get_cloud_enrollment().await.unwrap().is_none());
@@ -608,6 +646,62 @@ pub(crate) mod previous_enrollment_tests {
         assert!(!keys.takes_keys());
     }
 
+    /// SPEC-255: every removal runs though an earlier one fails, and the first
+    /// error is the one returned.
+    #[tokio::test]
+    async fn one_failed_removal_does_not_stop_the_others() {
+        use crate::plate_list_store::tests::{enrolled, list, put_file};
+        for blocked in ["plate-key.json", "plate-list.json"] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let store = open_store(tmp.path()).await;
+            let keys = PlateKeyStore::load(tmp.path());
+            let lists = PlateListStore::new(tmp.path());
+            hold_plate_data(&store, &keys).await;
+            put_file(tmp.path(), enrolled(1), &list(3, 1));
+            lists.begin_enrolment(enrolled(1));
+            assert_eq!(lists.version(), 3);
+            std::fs::remove_file(tmp.path().join(blocked)).unwrap();
+            // A folder in the file's place cannot be deleted as a file.
+            std::fs::create_dir(tmp.path().join(blocked)).unwrap();
+
+            let err = remove_plate_data(&store, &keys, &lists).await.unwrap_err();
+            let what = blocked.trim_end_matches(".json").replace('-', " ");
+            assert!(format!("{err:#}").contains(&what), "{err:#}");
+            assert!(keys.current().is_none() && lists.current().is_none());
+            for file in ["plate-key.json", "plate-list.json"] {
+                assert_eq!(tmp.path().join(file).exists(), file == blocked);
+            }
+            assert_eq!(store.plate_spool_oldest(10).await.unwrap(), Vec::new());
+        }
+    }
+
+    /// SPEC-255: what a crash at any point of a re-enrolment leaves on disk is
+    /// the old org's list under the old row, or no list under the new one.
+    #[tokio::test]
+    async fn a_re_enrolment_cut_short_never_puts_the_old_list_in_the_new_org() {
+        use crate::plate_list_store::tests::{enrolled, list, put_file};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = open_store(tmp.path()).await;
+        let (old, new) = (enrolled(1), enrolled(2));
+        let restart = |enrolled_at| {
+            let lists = PlateListStore::new(tmp.path());
+            lists.begin_enrolment(enrolled_at);
+            lists.version()
+        };
+        put_file(tmp.path(), enrolled(1), &list(3, 1));
+        let keys = PlateKeyStore::load(tmp.path());
+        keys.remove().unwrap();
+        assert_eq!(restart(old), 3);
+        let lists = PlateListStore::new(tmp.path());
+        remove_plate_data(&store, &keys, &lists).await.unwrap();
+        assert_eq!(restart(old), 0);
+        // The running engine's tunnel, still on the old enrolment, wrote it
+        // after the `enroll` command's removal.
+        put_file(tmp.path(), enrolled(1), &list(3, 1));
+        assert_eq!(restart(new), 0);
+        assert!(!tmp.path().join("plate-list.json").exists());
+    }
+
     /// SPEC-253: an enrolment waits for another change to be done with the key
     /// store, and one that then fails does not undo that change.
     #[tokio::test]
@@ -615,6 +709,7 @@ pub(crate) mod previous_enrollment_tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let store = open_store(tmp.path()).await;
         let keys = PlateKeyStore::load(tmp.path());
+        let lists = PlateListStore::new(tmp.path());
         // A folder in the key file's place cannot be deleted as a file.
         std::fs::create_dir(tmp.path().join("plate-key.json")).unwrap();
         let cloud = cloud(200).await;
@@ -627,7 +722,8 @@ pub(crate) mod previous_enrollment_tests {
             false,
             30,
             None,
-            &keys
+            &keys,
+            &lists
         ));
         let other = keys.changing.lock().await;
         let wait = std::time::Duration::from_millis(500);
@@ -648,10 +744,21 @@ pub(crate) mod previous_enrollment_tests {
         let store = open_store(tmp.path()).await;
         let cloud = cloud(200).await;
         let keys = PlateKeyStore::load(tmp.path());
+        let lists = PlateListStore::new(tmp.path());
 
         let host = cloud.uri();
         let enroll = |code: &'static str| {
-            perform_enrollment(&store, code, &host, Some("box"), false, 30, None, &keys)
+            perform_enrollment(
+                &store,
+                code,
+                &host,
+                Some("box"),
+                false,
+                30,
+                None,
+                &keys,
+                &lists,
+            )
         };
         let first = enroll("CODE-1").await.unwrap();
         let second = enroll("CODE-2").await.unwrap();
