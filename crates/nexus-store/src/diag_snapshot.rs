@@ -623,6 +623,7 @@ mod tests {
                 plate_token: token.clone(),
                 token_key_version: 1,
                 list_id: "l-1".into(),
+                enrolled_at_ms: 1,
                 created_at_ms: 1,
             })
             .await

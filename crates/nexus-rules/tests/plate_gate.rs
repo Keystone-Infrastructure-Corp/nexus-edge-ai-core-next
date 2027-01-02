@@ -66,6 +66,7 @@ fn read(value: PlateListValue, is_final: bool) -> PlateRead {
         is_final,
         token_hex: TOKEN.into(),
         key_version: 1,
+        enrolled_at_ms: 1,
     }
 }
 
@@ -565,10 +566,14 @@ fn a_camera_that_stops_reports_every_track_with_its_newest_read() {
     let finals = rig.gate.finish_all(&states);
     let got: Vec<_> = finals.iter().map(|f| (f.track_id, f.value())).collect();
     assert_eq!(got, [(1, Allow), (2, Unreadable), (3, Unreadable)]);
-    // Those in view may come back. If they do not, they have left.
-    assert_eq!(rig.tick(2_099, SILENT), []);
-    assert_eq!(rig.tick(2_100, SILENT), [(1, Unreadable), (2, Unreadable)]);
+    // Those in view may come back, however long that takes.
     assert_eq!(rig.next(), None);
+    assert_eq!(rig.tick(60_000, SILENT), []);
+    assert!(rig.gate.read_for(3).is_none());
+    // If they do not, they have left.
+    let at = rig.clock.at(61_000);
+    assert!(rig.gate.stamp(&[], &mut [], at, at).is_empty());
+    assert_eq!(rig.tick(63_000, SILENT), [(1, Unreadable), (2, Unreadable)]);
     assert!(rig.gate.read_for(1).is_none());
 }
 
@@ -1001,7 +1006,7 @@ fn a_source_that_is_rebuilt_neither_repeats_a_record_nor_waits_again() {
         (
             Some(read(Allow, false)),
             Some(read(Unlisted, false)),
-            vec![(4_000, "late", "unlisted")],
+            vec![(15_000, "late", "unlisted")],
         ),
         (None, None, vec![]),
     ] {
@@ -1012,7 +1017,8 @@ fn a_source_that_is_rebuilt_neither_repeats_a_record_nor_waits_again() {
         scene.finish(3_100, &finals);
         let first = scene.said.len();
         assert_eq!(first, 1, "{:?}", scene.said);
-        scene.drive(4_000, 9_000, NEVER, |_| (None, after.clone()));
+        scene.stopped(|_| SILENT);
+        scene.drive(15_000, 20_000, NEVER, |_| (None, after.clone()));
         assert_eq!(scene.said[first..], said(&events));
     }
 }

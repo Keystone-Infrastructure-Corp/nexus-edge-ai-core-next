@@ -68,6 +68,8 @@ pub struct PlateRead {
     /// The exact plate token. Never logged and never in an event.
     pub token_hex: String,
     pub key_version: u32,
+    /// When the enrolment that the key came under was stored.
+    pub enrolled_at_ms: i64,
 }
 
 impl fmt::Debug for PlateRead {
@@ -448,7 +450,7 @@ impl PlateListGate {
     }
 
     /// The source ends: a word on every track. One that was in view does not
-    /// wait again if the next source shows it; if none does, it has left.
+    /// wait again if the next source shows it, and has left if it does not.
     pub fn finish_all(&mut self, states: &[TrackPlateState]) -> Vec<TrackFinal> {
         let Some(last) = self.last else {
             return Vec::new();
@@ -463,7 +465,6 @@ impl PlateListGate {
                 in_view,
             });
             t.decided = true;
-            t.left = Some(last);
             in_view
         });
         finals
@@ -490,6 +491,7 @@ mod tests {
             is_final: true,
             token_hex: "c0ffee00".repeat(8),
             key_version: 3,
+            enrolled_at_ms: 0,
         }
     }
 

@@ -176,6 +176,7 @@ impl Scene {
                     is_final: true,
                     token_hex: TOKEN.into(),
                     key_version: 1,
+                    enrolled_at_ms: 1,
                 }),
                 in_view: false,
             })

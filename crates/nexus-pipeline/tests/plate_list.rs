@@ -470,7 +470,7 @@ impl Rig {
         let row = format!(
             "SELECT count(*) = 1 AND min(event_id = '{id}' AND camera_id = 1 \
                AND rule_id = 'gate' AND sighting_id = '{sighting}' AND plate_token = '{TOKEN}' \
-               AND token_key_version = 1 AND list_id = '{LIST}' \
+               AND token_key_version = 1 AND list_id = '{LIST}' AND enrolled_at_ms = 77 \
                AND created_at_ms BETWEEN {now} - 60000 AND {now} \
                AND superseded_by_event_id {superseded}) FROM plate_suppressions",
             now = now.timestamp_millis(),
@@ -516,6 +516,7 @@ fn read(value: PlateListValue, is_final: bool) -> PlateRead {
         is_final,
         token_hex: TOKEN.into(),
         key_version: 1,
+        enrolled_at_ms: 77,
     }
 }
 

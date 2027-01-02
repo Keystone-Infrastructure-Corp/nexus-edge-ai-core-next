@@ -26,6 +26,8 @@ pub struct PlateSuppression {
     pub plate_token: String,
     pub token_key_version: u32,
     pub list_id: String,
+    /// When the enrolment that its key came under was stored.
+    pub enrolled_at_ms: i64,
     pub created_at_ms: i64,
 }
 
@@ -39,6 +41,7 @@ impl fmt::Debug for PlateSuppression {
             .field("sighting_id", &self.sighting_id)
             .field("token_key_version", &self.token_key_version)
             .field("list_id", &self.list_id)
+            .field("enrolled_at_ms", &self.enrolled_at_ms)
             .field("created_at_ms", &self.created_at_ms)
             .finish_non_exhaustive()
     }
@@ -48,8 +51,9 @@ impl Store {
     pub async fn record_plate_suppression(&self, s: &PlateSuppression) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO plate_suppressions (event_id, camera_id, rule_id, sighting_id,
-                                             plate_token, token_key_version, list_id, created_at_ms)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                                             plate_token, token_key_version, list_id,
+                                             enrolled_at_ms, created_at_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&s.event_id)
         .bind(s.camera_id)
@@ -58,6 +62,7 @@ impl Store {
         .bind(&s.plate_token)
         .bind(s.token_key_version)
         .bind(&s.list_id)
+        .bind(s.enrolled_at_ms)
         .bind(s.created_at_ms)
         .execute(&self.pool)
         .await?;
@@ -89,6 +94,27 @@ impl Store {
                 .await?
                 .rows_affected(),
         )
+    }
+
+    /// Drops the rows of every enrolment but `current`. That is asked after the
+    /// rows are looked at: one that is recorded meanwhile is of an enrolment
+    /// that had not ended, and stays.
+    pub async fn keep_plate_suppressions_of(
+        &self,
+        current: impl FnOnce() -> Option<i64> + Send,
+    ) -> Result<(), StoreError> {
+        let held: Vec<i64> =
+            sqlx::query_scalar("SELECT DISTINCT enrolled_at_ms FROM plate_suppressions")
+                .fetch_all(&self.pool)
+                .await?;
+        let current = current();
+        for ended in held.into_iter().filter(|at| Some(*at) != current) {
+            sqlx::query("DELETE FROM plate_suppressions WHERE enrolled_at_ms = ?")
+                .bind(ended)
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Drops every row. Returns how many.
@@ -125,6 +151,7 @@ mod tests {
             plate_token: "4d".repeat(32),
             token_key_version: 3,
             list_id: "l-1".into(),
+            enrolled_at_ms: 1,
             created_at_ms,
         }
     }

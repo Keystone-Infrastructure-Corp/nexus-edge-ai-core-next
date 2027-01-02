@@ -163,6 +163,7 @@ impl ListPass {
                         is_final: true,
                         token_hex: String::new(),
                         key_version: 0,
+                        enrolled_at_ms: 0,
                     }),
                 }
             })

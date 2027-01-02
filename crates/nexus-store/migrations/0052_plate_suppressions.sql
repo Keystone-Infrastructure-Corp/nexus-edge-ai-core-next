@@ -10,6 +10,9 @@ CREATE TABLE plate_suppressions (
     plate_token            TEXT NOT NULL,
     token_key_version      INTEGER NOT NULL,
     list_id                TEXT NOT NULL,
+    -- When the enrolment it was recorded under was stored: the rows of an ended
+    -- one are deleted, and no other.
+    enrolled_at_ms         INTEGER NOT NULL,
     created_at_ms          INTEGER NOT NULL,
     superseded_by_event_id TEXT
 );

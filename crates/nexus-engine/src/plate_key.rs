@@ -121,6 +121,19 @@ impl PlateKeyStore {
         self.held.lock().key.clone()
     }
 
+    /// [`Self::current`] with the enrolment it came under.
+    pub fn current_of(&self) -> Option<(Arc<PlateKey>, Option<i64>)> {
+        let held = self.held.lock();
+        Some((held.key.clone()?, held.enrolment))
+    }
+
+    /// When the enrolment that keys are taken under was stored; `None` once it
+    /// has ended.
+    pub fn enrolment(&self) -> Option<i64> {
+        let held = self.held.lock();
+        held.enrolment.filter(|_| self.takes_keys())
+    }
+
     /// 0 for no key.
     pub fn version(&self) -> u32 {
         self.version.load(Ordering::SeqCst)

@@ -325,6 +325,8 @@ struct TokenRead {
     key_version: u32,
     /// The [`PlateKeyStore::removals`] the key was read at.
     removals: u64,
+    /// See [`PlateRead::enrolled_at_ms`].
+    enrolled_at_ms: i64,
     token_hex: String,
     exact: [u8; 16],
     folded: [u8; 16],
@@ -336,7 +338,7 @@ impl TrackPlates {
     fn publish(&self, camera_id: CameraId, alpr: &AlprCamera, now: std::time::Instant) {
         // Read in this order, see [`PlateKeyStore::removals`].
         let removals = self.keys.removals();
-        let key = self.keys.current();
+        let key = self.keys.current_of();
         let mut cameras = self.cameras.lock();
         let camera = cameras.entry(camera_id).or_default();
         let mut before = std::mem::take(&mut camera.live);
@@ -349,22 +351,26 @@ impl TrackPlates {
                 .then(|| before.remove(&track.track_id))
                 .flatten()
                 .and_then(|t| t.read);
-            let read = track.text.zip(key.as_ref()).and_then(|(text, key)| {
-                let made = |r: &TokenRead| {
-                    r.text == *text && r.key_version == key.version && r.removals == removals
-                };
-                old.filter(made).or_else(|| {
-                    let (token_hex, exact, folded) = token::list_tokens(key, text)?;
-                    Some(TokenRead {
-                        text: text.clone(),
-                        key_version: key.version,
-                        removals,
-                        token_hex,
-                        exact,
-                        folded,
+            let read = track
+                .text
+                .zip(key.as_ref())
+                .and_then(|(text, (key, enrolment))| {
+                    let made = |r: &TokenRead| {
+                        r.text == *text && r.key_version == key.version && r.removals == removals
+                    };
+                    old.filter(made).or_else(|| {
+                        let (token_hex, exact, folded) = token::list_tokens(key, text)?;
+                        Some(TokenRead {
+                            text: text.clone(),
+                            key_version: key.version,
+                            removals,
+                            enrolled_at_ms: enrolment.unwrap_or_default(),
+                            token_hex,
+                            exact,
+                            folded,
+                        })
                     })
-                })
-            });
+                });
             let plate = TrackPlate {
                 track_id: track.track_id,
                 born: track.born,
@@ -416,6 +422,7 @@ impl TrackPlates {
                     is_final,
                     token_hex: r.token_hex.clone(),
                     key_version: r.key_version,
+                    enrolled_at_ms: r.enrolled_at_ms,
                 }
             }),
         };
@@ -1544,6 +1551,7 @@ pub(crate) mod tests {
         use crate::plate_key::tests::{hmac, seal_public, update};
         let keys = PlateKeyStore::load(dir);
         if with_key {
+            keys.begin_enrolment(crate::plate_list_store::tests::enrolled(1));
             keys.install(&update(1, &hmac(1), &seal_public(1))).unwrap();
         }
         Arc::new(keys)
@@ -3431,6 +3439,9 @@ pub(crate) mod tests {
         assert_eq!(read.token_hex.len(), 64);
         assert_eq!(read.token_hex, rows[0].item.plate_token);
         assert_eq!(read.sighting_id.to_string(), rows[0].item.sighting_id);
+        // And the enrolment its key is of.
+        let enrolled = crate::plate_list_store::tests::enrolled(1);
+        assert_eq!(read.enrolled_at_ms, enrolled.timestamp_millis());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3556,6 +3567,7 @@ pub(crate) mod tests {
                     text,
                     key_version: 1,
                     removals: 0,
+                    enrolled_at_ms: 0,
                     token_hex,
                     exact,
                     folded,

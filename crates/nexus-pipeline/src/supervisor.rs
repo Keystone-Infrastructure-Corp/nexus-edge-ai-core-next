@@ -849,6 +849,7 @@ fn suppression_row(
         plate_token: read.token_hex.clone(),
         token_key_version: read.key_version,
         list_id: read.list_id?.to_string(),
+        enrolled_at_ms: read.enrolled_at_ms,
         created_at_ms: Utc::now().timestamp_millis(),
     })
 }
@@ -2199,6 +2200,7 @@ mod tests {
                 is_final: true,
                 token_hex: "c0ffee00".repeat(8),
                 key_version: 1,
+                enrolled_at_ms: 0,
             }),
             in_view: false,
         });

@@ -99,8 +99,7 @@ impl PlateUplink {
         }
         async move {
             let mut pruned_at = None;
-            // A key held at start vouches for the rows beside it.
-            let mut seen = (0, true);
+            let mut seen = None;
             loop {
                 let pause = match self.keep_up(&store, &keys, &mut pruned_at, &mut seen).await {
                     Ok(clean_at) => {
@@ -121,38 +120,37 @@ impl PlateUplink {
     /// the removal count up to which the spool is clean.
     ///
     /// The frame loop records a suppressed alert without a look at the key, so
-    /// a row can land after the clear of a removal. Hence a clear at every
-    /// change of `seen`, the removal count and whether a key is held, and with
-    /// every prune while none is: no row is then this org's.
+    /// a row can land after the clear of a removal. Hence the rows of ended
+    /// enrolments go at the start, at every change of `seen`, the removal count
+    /// and whether a key is held, and with every prune.
     async fn keep_up(
         &self,
         store: &Store,
         keys: &PlateKeyStore,
         pruned_at: &mut Option<Instant>,
-        seen: &mut (u64, bool),
+        seen: &mut Option<(u64, bool)>,
     ) -> Result<u64, StoreError> {
         let removals = keys.removals();
-        let has_key = keys.current().is_some();
+        let now_seen = Some((removals, keys.current().is_some()));
         // Before the spool is called clean, which lets the next key in.
-        if *seen != (removals, has_key) {
-            store.clear_plate_suppressions().await?;
+        if *seen != now_seen {
+            store
+                .keep_plate_suppressions_of(|| keys.enrolment())
+                .await?;
         }
         if !keys.spool_is_clean() {
             store.plate_spool_clear().await?;
             keys.spool_cleared(removals);
         }
-        *seen = (removals, has_key);
+        *seen = now_seen;
         if pruned_at.is_none_or(|at| at.elapsed() >= PRUNE_EVERY) {
             let now_ms = chrono::Utc::now().timestamp_millis();
             let rows = store.plate_spool_prune(now_ms).await?;
             *pruned_at = Some(Instant::now());
-            let suppressions = if has_key {
-                store.prune_plate_suppressions(now_ms).await
-            } else {
-                store.clear_plate_suppressions().await
-            };
+            let old = store.prune_plate_suppressions(now_ms).await.map(drop);
+            let ended = store.keep_plate_suppressions_of(|| keys.enrolment()).await;
             // Nothing of it is sent, so the uplink goes on.
-            if let Err(e) = suppressions {
+            if let Err(e) = old.and(ended) {
                 warn!(error = %e, "alpr: old suppressed plate alerts not deleted; will retry");
             }
             if rows > 0 {
@@ -295,7 +293,9 @@ pub(crate) mod tests {
     use super::*;
     use crate::alpr_worker::tests::{keys, test_store};
     use crate::plate_crops::tests::{held, unused};
+    use crate::plate_list_store::tests::enrolled;
     use async_trait::async_trait;
+    use chrono::{DateTime, Utc};
     use nexus_cloud_client::{TunnelError, TunnelHandle};
     use nexus_cloud_protocol::v1::{Envelope, EnvelopeBody, PlateSighting, PlateSightingRejection};
     use parking_lot::Mutex;
@@ -325,8 +325,13 @@ pub(crate) mod tests {
         }
     }
 
-    /// Records a suppressed alert with a fake token (SPEC-255).
+    /// Records a suppressed alert of the enrolment of [`keys`].
     pub(crate) async fn suppress(store: &Store, event_id: &str) {
+        suppress_under(store, event_id, enrolled(1)).await;
+    }
+
+    /// Records a suppressed alert with a fake token (SPEC-255).
+    async fn suppress_under(store: &Store, event_id: &str, enrolled_at: DateTime<Utc>) {
         store
             .record_plate_suppression(&nexus_store::PlateSuppression {
                 event_id: event_id.into(),
@@ -336,6 +341,7 @@ pub(crate) mod tests {
                 plate_token: "1".repeat(64),
                 token_key_version: 1,
                 list_id: "l-1".into(),
+                enrolled_at_ms: enrolled_at.timestamp_millis(),
                 created_at_ms: chrono::Utc::now().timestamp_millis(),
             })
             .await
@@ -967,18 +973,47 @@ pub(crate) mod tests {
         rig.pass(Duration::from_secs(65)).await;
         assert_eq!(suppressed(&rig.store).await, [""; 0]);
 
-        // Nor does one outlive the next org's key, which can come sooner.
+        // Nor does one outlive the next org's key, which can come sooner. The
+        // new org's own stays, also if the uplink has not seen the key yet.
         suppress(&rig.store, "later").await;
-        rig.keys.begin_enrolment(chrono::Utc::now());
+        rig.keys.begin_enrolment(enrolled(2));
         rig.keys
             .install(&update(1, &hmac(2), &seal_public(2)))
             .unwrap();
+        suppress_under(&rig.store, "new", enrolled(2)).await;
         rig.pass(Duration::from_secs(5)).await;
-        assert_eq!(suppressed(&rig.store).await, [""; 0]);
-        // The new org's own stay.
-        suppress(&rig.store, "new").await;
+        assert_eq!(suppressed(&rig.store).await, ["new"]);
         rig.pass(Duration::from_secs(65)).await;
         assert_eq!(suppressed(&rig.store).await, ["new"]);
+    }
+
+    /// The first key of an enrolment, and a suppression under it before the
+    /// uplink looks again.
+    #[tokio::test(start_paused = true)]
+    async fn a_suppression_right_after_the_first_key_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, clock) = spooled(dir.path(), 0).await;
+        let rig = Rig::start((store, clock), keys(dir.path(), false));
+        rig.keys.begin_enrolment(enrolled(1));
+        rig.pass(Duration::from_secs(1)).await;
+        rig.keys
+            .install(&update(1, &hmac(1), &seal_public(1)))
+            .unwrap();
+        suppress(&rig.store, "first").await;
+        rig.pass(Duration::from_secs(65)).await;
+        assert_eq!(suppressed(&rig.store).await, ["first"]);
+    }
+
+    /// An engine without this table moved the box to another org meanwhile.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_with_the_next_orgs_key_clears_what_the_last_one_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, clock) = spooled(dir.path(), 0).await;
+        suppress_under(&store, "last", enrolled(0)).await;
+        suppress(&store, "this").await;
+        let rig = Rig::start((store, clock), keys(dir.path(), true));
+        rig.pass(Duration::from_secs(1)).await;
+        assert_eq!(suppressed(&rig.store).await, ["this"]);
     }
 
     // ── SPEC-254: what an ack does to a held plate crop ──
