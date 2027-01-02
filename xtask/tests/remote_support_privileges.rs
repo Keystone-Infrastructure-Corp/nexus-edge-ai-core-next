@@ -90,10 +90,10 @@ fn support_login_gets_exactly_one_sudo_grant() {
 /// only where somebody visited.
 #[test]
 fn grant_ships_in_the_release_and_installs_on_both_paths() {
-    let release_yml = read(".github/workflows/release.yml");
+    let build_yml = read(".github/workflows/build-tarball.yml");
     assert!(
-        release_yml.contains(r#""$R/etc-templates/sudoers.d/nexus-diag""#),
-        "release.yml no longer stages deploy/sudoers.d/nexus-diag into the tarball; \
+        build_yml.contains(r#""$R/etc-templates/sudoers.d/nexus-diag""#),
+        "build-tarball.yml no longer stages deploy/sudoers.d/nexus-diag into the tarball; \
          both install paths read it from there and would silently skip the grant"
     );
 
@@ -174,17 +174,17 @@ fn diag_wrapper_is_shipped_installed_and_refreshed() {
         "deploy/nexus-diag is missing"
     );
 
-    let release_yml = read(".github/workflows/release.yml");
+    let build_yml = read(".github/workflows/build-tarball.yml");
     assert!(
-        release_yml.contains("cp deploy/nexus-diag"),
-        ".github/workflows/release.yml no longer stages deploy/nexus-diag into the \
+        build_yml.contains("cp deploy/nexus-diag"),
+        ".github/workflows/build-tarball.yml no longer stages deploy/nexus-diag into the \
          release tarball — the installer and the OTA refresh both look for \
          scripts/nexus-diag and would silently skip it, leaving the sudoers grant \
          pointing at a file that does not exist"
     );
     assert!(
-        release_yml.contains("\"$R/scripts/nexus-diag\""),
-        "release.yml must also mark scripts/nexus-diag executable"
+        build_yml.contains("\"$R/scripts/nexus-diag\""),
+        "build-tarball.yml must also mark scripts/nexus-diag executable"
     );
 
     let applier = read("deploy/nexus-apply-release");

@@ -27,8 +27,8 @@ fn read(rel: &str) -> String {
 
 /// Both paths that put a build on a channel must move the pointer.
 ///
-/// `release.yml` publishes straight to a channel; `promote-release-channel.yml`
-/// moves an already-published build onto the next one, and is the reviewed way
+/// `release.yml` publishes straight to a channel, through `build-tarball.yml`;
+/// `promote-release-channel.yml` moves an already-published build onto the next one, and is the reviewed way
 /// a soaked build reaches `stable` (ADR-071). The cloud registration in the
 /// promotion workflow only moves enrolled cores — if it does not also re-point
 /// the pointer, the promoted build never reaches a single new install and
@@ -36,7 +36,7 @@ fn read(rel: &str) -> String {
 #[test]
 fn every_workflow_that_sets_a_channel_repoints_the_pointer() {
     for wf in [
-        ".github/workflows/release.yml",
+        ".github/workflows/build-tarball.yml",
         ".github/workflows/promote-release-channel.yml",
     ] {
         let body = read(wf);
@@ -64,7 +64,7 @@ fn bootstrap_and_workflows_agree_on_the_pointer_asset() {
     );
 
     for wf in [
-        ".github/workflows/release.yml",
+        ".github/workflows/build-tarball.yml",
         ".github/workflows/promote-release-channel.yml",
     ] {
         let body = read(wf);
@@ -84,7 +84,7 @@ fn bootstrap_and_workflows_agree_on_the_pointer_asset() {
 #[test]
 fn the_channel_pointer_carries_bootstrap_itself() {
     for wf in [
-        ".github/workflows/release.yml",
+        ".github/workflows/build-tarball.yml",
         ".github/workflows/promote-release-channel.yml",
     ] {
         let body = read(wf);
@@ -220,4 +220,45 @@ fn documented_install_urls_do_not_depend_on_a_channel_pointer() {
          --channel, not by where the script was downloaded from.",
         offenders.join("\n  ")
     );
+}
+
+/// A test build runs a branch's own code, so it must hold no write scope and no
+/// secret, and every step that signs or publishes must need a channel, which
+/// `candidate.yml` never passes.
+#[test]
+fn a_candidate_build_can_neither_publish_nor_sign() {
+    let candidate = read(".github/workflows/candidate.yml");
+    assert_eq!(
+        candidate.matches("permissions:").count(),
+        1,
+        "one workflow-wide permissions block, with no job override"
+    );
+    assert!(candidate.contains("\npermissions:\n  contents: read\n\njobs:\n"));
+    assert!(!candidate.contains("channel:"));
+    assert!(!candidate.contains("secrets:"));
+    assert_eq!(
+        candidate.matches("secrets.").count(),
+        candidate.matches("secrets.GITHUB_TOKEN").count()
+    );
+
+    let build = read(".github/workflows/build-tarball.yml");
+    assert!(!build.contains("permissions:"));
+    let steps: Vec<&str> = build
+        .split("\n      - ")
+        .filter(|step| {
+            step.contains("secrets.NEXUS_RELEASE_SIGNING_KEY")
+                || step.lines().any(|l| {
+                    l.trim_start().starts_with("gh release upload")
+                        || l.trim_start().starts_with("|| gh release create")
+                })
+        })
+        .collect();
+    assert_eq!(steps.len(), 3, "sign, attach, re-point");
+    for step in steps {
+        assert!(
+            step.contains("\n        if: ${{ inputs.channel != '' }}\n"),
+            "publishing step runs without a channel: {}",
+            step.lines().next().unwrap()
+        );
+    }
 }

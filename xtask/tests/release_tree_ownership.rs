@@ -77,11 +77,11 @@ fn prune_takes_back_release_trees_without_following_symlinks() {
 
 #[test]
 fn release_tarball_is_packed_as_root_and_verified() {
-    let wf = read(".github/workflows/release.yml");
+    let wf = read(".github/workflows/build-tarball.yml");
     let pack = wf
         .lines()
         .find(|l| l.contains(r#"tar "#) && l.contains(r#""${name}.tar.gz" "$topdir""#))
-        .expect("release.yml must pack ${name}.tar.gz from $topdir");
+        .expect("build-tarball.yml must pack ${name}.tar.gz from $topdir");
     for flag in ["--owner=0", "--group=0", "--numeric-owner"] {
         assert!(
             pack.contains(flag),
@@ -90,17 +90,17 @@ fn release_tarball_is_packed_as_root_and_verified() {
     }
     assert!(
         wf.contains("- name: verify tarball owners and metadata"),
-        "release.yml must fail the release on a non-root entry or macOS metadata"
+        "build-tarball.yml must fail the release on a non-root entry or macOS metadata"
     );
 }
 
 #[test]
 fn tts_payload_drops_macos_metadata() {
-    let wf = read(".github/workflows/release.yml");
+    let wf = read(".github/workflows/build-tarball.yml");
     let line = wf
         .lines()
         .find(|l| l.contains("models/tts.tar") && l.contains("-xf"))
-        .expect("release.yml must extract models/tts.tar");
+        .expect("build-tarball.yml must extract models/tts.tar");
     for pat in [
         "--exclude='._*'",
         "--exclude='.DS_Store'",
