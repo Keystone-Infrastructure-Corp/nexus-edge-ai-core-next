@@ -1450,21 +1450,34 @@ pub(crate) fn heartbeat_caps(
 /// [`heartbeat_caps`] and `alpr`, which says the plate pipeline runs: both
 /// plate models loaded and not a Hailo profile (SPEC-252), and with it
 /// `alpr_live`, which says the core can spool live sightings (SPEC-253).
-fn heartbeat_caps_with_alpr(
+/// `detector_small_v1` says this core can run the small detector at its
+/// default shape (SPEC-289).
+fn heartbeat_caps_with_runtime(
     hd_transport: Option<nexus_types::HdTransport>,
     talkdown_hw_volume: bool,
     talkdown_tts: bool,
     alpr: bool,
+    detector_small: bool,
 ) -> Vec<String> {
     let mut caps = heartbeat_caps(hd_transport, talkdown_hw_volume, talkdown_tts);
     if alpr {
         caps.extend(["alpr".to_string(), "alpr_live".to_string()]);
     }
+    caps.extend(detector_small.then(|| "detector_small_v1".to_string()));
     caps
 }
 
 /// Whether the plate pipeline runs (SPEC-252); fixed at engine start.
 static ALPR_AVAILABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this core can run the small detector at its default shape
+/// (SPEC-289); fixed at engine start.
+static DETECTOR_SMALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Record what the inference router says; call once it is built.
+pub fn set_detector_small(can_run: bool) {
+    DETECTOR_SMALL.store(can_run, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// Start of this engine image, forced first thing in `main` (which runs again
 /// after the console's self-`execv`, so a restart resets it and a tunnel
@@ -1585,11 +1598,12 @@ async fn pump_heartbeats<H: TunnelHandle>(
             body: EnvelopeBody::Heartbeat(HeartbeatPayload {
                 edge_ts_unix_ms: Some(now_unix_ms()),
                 name,
-                caps: Some(heartbeat_caps_with_alpr(
+                caps: Some(heartbeat_caps_with_runtime(
                     webrtc.can_publish(hd_transport).then_some(hd_transport),
                     talkdown_hw_volume,
                     crate::talkdown::tts::AVAILABLE.load(std::sync::atomic::Ordering::Relaxed),
                     ALPR_AVAILABLE.load(std::sync::atomic::Ordering::Relaxed),
+                    DETECTOR_SMALL.load(std::sync::atomic::Ordering::Relaxed),
                 )),
                 online_cameras,
                 plate_key_version: heartbeat_plate_key_version(
@@ -3068,8 +3082,12 @@ mod health_tests {
     /// SPEC-252 — `alpr` only while the plate pipeline runs.
     #[test]
     fn alpr_is_advertised_only_when_the_plate_pipeline_runs() {
-        assert!(heartbeat_caps_with_alpr(None, false, false, true).contains(&"alpr".to_string()));
-        assert!(!heartbeat_caps_with_alpr(None, false, false, false).contains(&"alpr".to_string()));
+        assert!(heartbeat_caps_with_runtime(None, false, false, true, false)
+            .contains(&"alpr".to_string()));
+        assert!(
+            !heartbeat_caps_with_runtime(None, false, false, false, false)
+                .contains(&"alpr".to_string())
+        );
     }
 
     /// SPEC-253 — `alpr_live` exactly when `alpr`: the cloud allows live
@@ -3077,9 +3095,18 @@ mod health_tests {
     #[test]
     fn alpr_live_is_advertised_exactly_when_alpr_is() {
         for alpr in [true, false] {
-            let caps = heartbeat_caps_with_alpr(None, false, false, alpr);
+            let caps = heartbeat_caps_with_runtime(None, false, false, alpr, false);
             let has = |tag: &str| caps.contains(&tag.to_string());
             assert_eq!((has("alpr"), has("alpr_live")), (alpr, alpr));
+        }
+    }
+
+    /// SPEC-289 — `detector_small_v1` only from a core that can run it.
+    #[test]
+    fn detector_small_is_advertised_only_when_the_core_can_run_it() {
+        for small in [true, false] {
+            let caps = heartbeat_caps_with_runtime(None, false, false, false, small);
+            assert_eq!(caps.contains(&"detector_small_v1".to_string()), small);
         }
     }
 

@@ -837,6 +837,7 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
         )
         .context("building inference router")?,
     );
+    cloud_tunnel::set_detector_small(router.can_run_small());
     let pool = router.default_pool();
     log_inference_summary(&cfg.inference, pool.is_some(), &router);
 

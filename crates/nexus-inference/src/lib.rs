@@ -26,6 +26,7 @@ pub mod ensemble;
 pub mod execution_providers;
 pub mod health;
 pub mod nms;
+mod npu_small;
 pub mod pool;
 pub mod router;
 #[cfg(feature = "ort")]

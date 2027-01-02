@@ -578,6 +578,18 @@ impl InferenceRouter {
     pub fn refuse_unrunnable_size(&self, model: &ModelConfig) -> Result<(), String> {
         refuse_unrunnable_size(&derive_inference_cfg(&self.host, model))
     }
+
+    /// SPEC-289 — whether this core can run the small closed-vocabulary
+    /// detector at its default shape.
+    pub fn can_run_small(&self) -> bool {
+        self.refuse_unrunnable_size(&ModelConfig {
+            kind: "yolo".to_owned(),
+            size: DetectorSize::S,
+            members: Vec::new(),
+            ..self.host.model.clone()
+        })
+        .is_ok()
+    }
 }
 
 fn to_nano(model: &mut ModelConfig) {
@@ -615,16 +627,22 @@ fn refuse_unrunnable_size(cfg: &InferenceConfig) -> Result<(), String> {
             m.kind
         ));
     }
-    if let Some(ep) = cfg
-        .ep_priority
-        .iter()
-        .map(|ep| ep.trim().to_ascii_lowercase())
-        .find(|ep| ep == "hailo" || ep == "npu")
-    {
-        return Err(format!(
-            "detector size `s` is refused: this core runs the `{ep}` backend, and the small \
-             detector ships only for ONNX Runtime on the CPU or GPU"
-        ));
+    let runs_on = |name: &str| {
+        cfg.ep_priority
+            .iter()
+            .any(|ep| ep.trim().eq_ignore_ascii_case(name))
+    };
+    if runs_on("hailo") {
+        return Err(
+            "detector size `s` is refused: this core runs the `hailo` backend, which has no \
+             small detector build"
+                .to_owned(),
+        );
+    }
+    if runs_on("npu") {
+        if let Some(why) = crate::npu_small::refusal(m.input_width, m.input_height) {
+            return Err(why);
+        }
     }
     let file = closed_vocab_onnx(m.size, m.input_width, m.input_height);
     match &m.pack_path {
@@ -1449,8 +1467,9 @@ mod tests {
         );
     }
 
-    /// Hailo and NPU hosts have no small build: refused with the reason,
-    /// even when the ONNX file is present.
+    /// A Hailo host has no small build, and an NPU one only where it passed
+    /// (`npu_small`): refused with the reason, even when the ONNX file is
+    /// present.
     #[test]
     fn small_size_is_refused_on_hailo_and_npu() {
         let pack = tempfile::tempdir().unwrap();
@@ -1464,6 +1483,26 @@ mod tests {
                 Ok(())
             );
         }
+    }
+
+    /// SPEC-289 — the heartbeat tag's answer: the size runs at the core's
+    /// own default shape, whatever detector kind the core defaults to.
+    #[test]
+    fn can_run_small_needs_the_file_for_the_default_shape_and_a_cleared_backend() {
+        let pack = tempfile::tempdir().unwrap();
+        let can = |ep: &str, kind: &str| {
+            let mut host = yolo_host(pack.path(), ep);
+            host.model.kind = kind.into();
+            (host.model.input_width, host.model.input_height) = (1024, 576);
+            InferenceRouter::build(&host, &[]).unwrap().can_run_small()
+        };
+        std::fs::write(pack.path().join("yolo26s_512x288.onnx"), b"").unwrap();
+        assert!(!can("openvino", "yolo"), "no file at the default shape");
+        std::fs::write(pack.path().join("yolo26s_1024x576.onnx"), b"").unwrap();
+        assert!(can("openvino", "yolo"));
+        assert!(can("openvino", "mock"));
+        assert!(!can("npu", "yolo"));
+        assert!(!can("hailo", "yolo"));
     }
 
     /// `size` means a closed-vocabulary size: it is refused on another kind,

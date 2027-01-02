@@ -62,6 +62,8 @@ use serde::Deserialize;
 
 #[cfg(feature = "ort")]
 mod alpr_replay;
+#[cfg(any(feature = "ort", test))]
+mod detector_compare;
 mod detector_eval;
 mod span_cardinality;
 
@@ -85,6 +87,10 @@ enum Cmd {
     /// Precision and recall of the detector over a labelled frame set
     /// (SPEC-226). See xtask/README.md.
     DetectorEval(detector_eval::Args),
+    /// The detector on an accelerator against the CPU over the same frames,
+    /// and its speed there (SPEC-289). See xtask/README.md.
+    #[cfg(feature = "ort")]
+    DetectorCompare(detector_compare::Args),
     /// Replay folders of frames through the detector, the tracker and the
     /// plate pipeline; one CSV row per pass (SPEC-252). Test-only.
     #[cfg(feature = "ort")]
@@ -117,6 +123,8 @@ fn main() -> Result<()> {
     match cli.cmd {
         Cmd::CheckModels(args) => check_models(args),
         Cmd::DetectorEval(args) => detector_eval::run(args),
+        #[cfg(feature = "ort")]
+        Cmd::DetectorCompare(args) => detector_compare::run(args),
         #[cfg(feature = "ort")]
         Cmd::AlprReplay(args) => alpr_replay::run(args),
         Cmd::CheckSpanCardinality => {
