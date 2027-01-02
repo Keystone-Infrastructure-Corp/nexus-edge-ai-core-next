@@ -26,7 +26,7 @@ pub mod seal;
 pub mod sighting;
 pub mod token;
 
-pub use camera::{AlprCamera, SightingEvent, TrackOutcome, TrackSighting};
+pub use camera::{AlprCamera, PlateTrack, SightingEvent, TrackOutcome, TrackSighting};
 pub use consensus::consensus;
 pub use readiness::ReadinessCounts;
 pub use sighting::{SealedSighting, SightingMeta};
