@@ -1052,7 +1052,7 @@ pub(crate) mod tests {
         assert!(logs.contains("plate list"), "nothing was captured: {logs}");
         let port = server.base.rsplit(':').next().unwrap();
         for out in [&logs, &errors] {
-            for secret in [
+            let secrets = [
                 "localhost",
                 port,
                 "the-path",
@@ -1061,9 +1061,9 @@ pub(crate) mod tests {
                 &"5".repeat(64),
                 &hex::encode(Sha256::digest(&good)),
                 &hex::encode(Sha256::digest(&bad)),
-            ] {
-                assert!(!out.contains(secret), "{secret} is in: {out}");
-            }
+            ];
+            // By place: a failure must not print what it guards.
+            assert_eq!(secrets.iter().position(|s| out.contains(*s)), None);
         }
     }
 }
