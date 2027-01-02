@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Generate Hailo-8 HEF artifacts for the closed-vocab yolo26n detector.
+"""Generate Hailo-8 HEF artifacts for the closed-vocab yolo26 detector.
+
+`--size n` (nano, the default) or `--size s` (small, SPEC-290).
 
 Three native-16:9 shapes ship: 512x288, 1024x576, 1536x864
 (exact 16:9 ∩ stride-32, W=512k / H=288k — see
 `docs/edge-core/M_NATIVE_ASPECT.md`). Source-of-truth ONNX files at
 each shape MUST already exist under `models/` \u2014 generate them first with:
 
-    python tools/models/gen_yolo26n.py --all-static
+    python tools/models/gen_yolo26n.py --all-static [--size s]
 
 None of the rectangular shapes have a public Hailo Model Zoo prebuilt
 (the Zoo only ships square 640), so every shape is compiled locally
@@ -18,6 +20,7 @@ Outputs:
     models/yolo26n_512x288_hailo.hef
     models/yolo26n_1024x576_hailo.hef
     models/yolo26n_1536x864_hailo.hef
+    (yolo26s_* with --size s)
 
 Each invocation patches the matching `artifacts[].sha256` entry in
 `models/models-manifest.json` and removes the `requires_compile`
@@ -27,6 +30,7 @@ flag once the HEF is on disk.
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from pathlib import Path
 
@@ -40,7 +44,6 @@ from gen_hailo_common import (
     sha256_file,
 )
 
-MODEL_ID = "yolo26n"
 # Native 16:9 ladder: exact 16:9 ∩ stride-32 (W=512k, H=288k).
 STATIC_SHAPES = ((512, 288), (1024, 576), (1536, 864))
 ALLS_DIR = Path(__file__).resolve().parent / "alls"
@@ -58,24 +61,60 @@ def parse_shape(text: str) -> tuple[int, int]:
         )
 
 
-def hef_path_for(w: int, h: int) -> Path:
-    return MODELS_DIR / f"yolo26n_{w}x{h}_hailo.hef"
+def hef_path_for(size: str, w: int, h: int) -> Path:
+    return MODELS_DIR / f"yolo26{size}_{w}x{h}_hailo.hef"
 
 
-def onnx_path_for(w: int, h: int) -> Path:
-    return MODELS_DIR / f"yolo26n_{w}x{h}.onnx"
+def onnx_path_for(size: str, w: int, h: int) -> Path:
+    return MODELS_DIR / f"yolo26{size}_{w}x{h}.onnx"
 
 
-def build_one(w: int, h: int) -> int:
-    hef_out = hef_path_for(w, h)
+def class_layers(hn: dict) -> list[str]:
+    """The parsed network's three class outputs (80 channels), finest grid first.
+
+    DFC numbers its layers itself, so another size may not get nano's names.
+    """
+
+    found = []
+    for layer in hn["layers"].values():
+        if layer["type"] != "output_layer":
+            continue
+        _, grid_h, _, channels = layer["input_shapes"][0]
+        if channels == 80:
+            found.append((grid_h, layer["input"][0].split("/")[-1]))
+    if len(found) != 3:
+        raise ValueError(f"expected three 80-class outputs, found {found}")
+    return [name for _, name in sorted(found, reverse=True)]
+
+
+def alls_text(hn: dict) -> str:
+    """`yolo26n.alls` with its class-range clamp on this network's layers (BUG-221)."""
+
+    names = class_layers(hn)
+    print(f"[gen_yolo26n_hailo] class output layers: {', '.join(names)}")
+    left = iter(names)
+    text, count = re.subn(
+        r"^quantization_param\(\w+,",
+        lambda _: f"quantization_param({next(left)},",
+        (ALLS_DIR / "yolo26n.alls").read_text(),
+        count=3,
+        flags=re.MULTILINE,
+    )
+    if count != 3:
+        raise ValueError(f"yolo26n.alls clamps {count} layers, expected 3")
+    return text
+
+
+def build_one(size: str, w: int, h: int) -> int:
+    hef_out = hef_path_for(size, w, h)
 
     # No rectangular shape has a public Model Zoo prebuilt — compile every
     # shape from the local ONNX via the DFC.
-    onnx = onnx_path_for(w, h)
+    onnx = onnx_path_for(size, w, h)
     if not onnx.exists():
         print(
             f"[gen_yolo26n_hailo] FATAL: {onnx} missing. Run "
-            f"`python tools/models/gen_yolo26n.py --static --shape {w}x{h}` first."
+            f"`python tools/models/gen_yolo26n.py --size {size} --static --shape {w}x{h}` first."
         )
         return 1
     require_hailo_sdk()
@@ -85,23 +124,30 @@ def build_one(w: int, h: int) -> int:
     # end-node names for the multi-output (no on-chip NMS) head that
     # nexus-hailo-backend's RawYolo26 decoder expects. The upstream recipe
     # is square-640; we pass `--resolution WxH` if hailomz supports it,
-    # otherwise fall through to the DFC path below.
-    recipe_rc = compile_with_hailomz(
-        "yolo26n",
-        hef_out,
-        extra_args=[
-            "--ckpt",
-            str(onnx),
-            "--resolution",
-            f"{w}x{h}",
-            "--output-name",
-            hef_out.name,
-        ],
+    # otherwise fall through to the DFC path below. That recipe has no class
+    # clamp, so small always takes the DFC path.
+    recipe_rc = (
+        127
+        if size != "n"
+        else compile_with_hailomz(
+            "yolo26n",
+            hef_out,
+            extra_args=[
+                "--ckpt",
+                str(onnx),
+                "--resolution",
+                f"{w}x{h}",
+                "--output-name",
+                hef_out.name,
+            ],
+        )
     )
     if recipe_rc == 0:
         print(f"[gen_yolo26n_hailo] hailomz compile succeeded for {w}x{h}")
     else:
-        if recipe_rc == 127:
+        if size != "n":
+            print("[gen_yolo26n_hailo] compiling small with the DFC SDK")
+        elif recipe_rc == 127:
             print(
                 "[gen_yolo26n_hailo] hailomz CLI not on PATH; falling back to DFC SDK"
             )
@@ -114,13 +160,14 @@ def build_one(w: int, h: int) -> int:
             onnx,
             hef_out,
             calibration_dir=calib,
-            alls_script=ALLS_DIR / "yolo26n.alls",
+            alls_for=alls_text,
             # Six end nodes mirror hailo_model_zoo's official yolo26.yaml
             # parser config: cv2.X.2/Conv (box pre-DFL, c=64) and
             # cv3.X.2/Conv (class pre-sigmoid, c=80) leaf convs at each
             # FPN scale. Chip post-processes DFL into c=4 boxes and emits
             # 6 raw tensors matching the public yolo26n_640.hef layout
             # that nexus-hailo-backend's RawYolo26 decoder consumes.
+            # Read from the small ONNX at all three shapes too: same names.
             end_node_names=[
                 "/model.23/one2one_cv2.0/one2one_cv2.0.2/Conv",
                 "/model.23/one2one_cv2.1/one2one_cv2.1.2/Conv",
@@ -138,12 +185,18 @@ def build_one(w: int, h: int) -> int:
         return 1
     sha = sha256_file(hef_out)
     print(f"[gen_yolo26n_hailo] sha256 {sha}  ({hef_out.stat().st_size / (1024 * 1024):.2f} MB)")
-    clear_pending_compile(MODEL_ID, hef_out.name, sha)
+    clear_pending_compile(f"yolo26{size}", hef_out.name, sha)
     return 0
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Compile yolo26n HEFs for Hailo-8")
+    parser = argparse.ArgumentParser(description="Compile yolo26 HEFs for Hailo-8")
+    parser.add_argument(
+        "--size",
+        choices=("n", "s"),
+        default="n",
+        help="Detector size: n (nano, default) or s (small).",
+    )
     parser.add_argument(
         "--shape",
         type=parse_shape,
@@ -152,7 +205,7 @@ def main() -> int:
     parser.add_argument(
         "--all",
         action="store_true",
-        help="Compile all four shapes: "
+        help="Compile every shape: "
         + ", ".join(f"{w}x{h}" for w, h in STATIC_SHAPES),
     )
     args = parser.parse_args()
@@ -161,7 +214,7 @@ def main() -> int:
 
     shapes = [args.shape] if args.shape else list(STATIC_SHAPES)
     for w, h in shapes:
-        rc = build_one(w, h)
+        rc = build_one(args.size, w, h)
         if rc != 0:
             return rc
     return 0

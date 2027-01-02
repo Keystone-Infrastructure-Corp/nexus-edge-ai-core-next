@@ -232,10 +232,11 @@ fail_soft = true
 # Default order for Intel-based boxes (iGPU/dGPU). An NVIDIA box leads with
 # tensorrt; an Intel NPU box inserts "npu" between openvino and cpu. coreml is dev-only.
 # `"hailo"` is recognized by `build_detector_for_yolo` (M_HAILO_EP): if it
-# appears in this list AND a `yolo26n.hef` artifact exists in the model
-# pack, the Hailo-8 path is taken via nexus-hailo-backend / libhailort.so.
-# Hailo is not an ORT EP — it's a parallel runtime. Listing it here is
-# safe on non-Hailo boxes (the binary falls through to the next EP).
+# appears in this list AND `yolo26n_<W>x<H>_hailo.hef` (`yolo26s_…` for size
+# `s`) is in the model pack, the Hailo-8 path is taken via
+# nexus-hailo-backend / libhailort.so. Hailo is not an ORT EP — it's a parallel
+# runtime. Listing it on a non-Hailo box is safe: nano falls through to the next
+# EP. Size `s` never does; nano replaces it and `/health` says so.
 ep_priority = ["openvino", "cpu"]
 # ORT intra-op thread-pool size, PER SESSION. Commented out == auto.
 #

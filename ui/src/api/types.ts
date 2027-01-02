@@ -83,6 +83,7 @@ export interface ModelOverride {
   preset?: string;
   input_width?: number;
   input_height?: number;
+  size?: "n" | "s";
   score_threshold?: number;
   top_k?: number | null;
   [k: string]: unknown;
@@ -522,6 +523,9 @@ export interface ModelPromptsCatalog {
   /// and so what sizes its analysis frame.
   default_input_width: number;
   default_input_height: number;
+  /// The detector size a `yolo` override must carry on this core (a Hailo
+  /// chip runs one size for every camera); absent when a camera may choose.
+  camera_size?: "n" | "s";
   /// Stable-ordered list (the array form is preferred for dropdown
   /// rendering — see `by_kind` for keyed lookup).
   kinds: ModelPromptsEntry[];
