@@ -345,6 +345,8 @@ export interface InferenceModelView {
   input_height: number;
   score_threshold: number;
   pack_path?: string;
+  /** In `current`, the size that runs: nano when the core could not run small. */
+  size: "n" | "s";
 }
 
 export interface InferenceModelOut {
@@ -367,6 +369,8 @@ export interface InferenceModelPatch {
   score_threshold?: number;
   /** Empty string clears any persisted pack_path. */
   pack_path?: string;
+  /** Left out, the stored size is kept. */
+  size?: "n" | "s";
 }
 
 export function getInferenceModel() {

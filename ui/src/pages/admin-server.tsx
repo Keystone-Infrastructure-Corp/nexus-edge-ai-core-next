@@ -54,6 +54,7 @@ import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { formatBytes, formatPct } from "@/lib/format";
 import {
+  DETECTOR_SIZE_NAME,
   defaultShapeForKind,
   describeShape,
   type ModelShape,
@@ -228,12 +229,15 @@ export function AdminServerPage() {
   type ModelDraft = {
     kind: string;
     preset: string;
+    /** Null until the operator picks one, so no other save sends a size. */
+    size: "n" | "s" | null;
     score_threshold: string;
     pack_path: string;
   };
   const emptyModelDraft: ModelDraft = {
     kind: "",
     preset: "",
+    size: null,
     score_threshold: "",
     pack_path: "",
   };
@@ -249,6 +253,7 @@ export function AdminServerPage() {
       setModelDraft({
         kind: src.kind,
         preset: src.preset,
+        size: null,
         score_threshold: String(src.score_threshold),
         pack_path: src.pack_path ?? "",
       });
@@ -277,11 +282,12 @@ export function AdminServerPage() {
 
   const modelMutation = useMutation({
     mutationFn: (patch: InferenceModelPatch) => putInferenceModel(patch),
-    onSuccess: (res) => {
+    onSuccess: async (res) => {
       toast.success(
         `Model saved: kind=${res.pending.kind} preset=${res.pending.preset}. Restart engine to apply.`,
       );
-      qc.invalidateQueries({ queryKey: ["admin", "server", "inference"] });
+      await qc.invalidateQueries({ queryKey: ["admin", "server", "inference"] });
+      setModelDraft((d) => ({ ...d, size: null }));
     },
     onError: (e: unknown) => {
       const msg = e instanceof Error ? e.message : String(e);
@@ -818,6 +824,12 @@ export function AdminServerPage() {
               )
             }
           />
+          {modelQuery.data?.current.kind === "yolo" ? (
+            <Row
+              k="Active model size"
+              v={DETECTOR_SIZE_NAME[modelQuery.data.current.size]}
+            />
+          ) : null}
           <Row
             k="Active score threshold"
             v={
@@ -857,11 +869,20 @@ export function AdminServerPage() {
                   {modelQuery.data.pending.input_width}×
                   {modelQuery.data.pending.input_height}
                 </code>{" "}
-                (score≥
+                (
+                {modelQuery.data.pending.kind === "yolo"
+                  ? `${DETECTOR_SIZE_NAME[modelQuery.data.pending.size]}, `
+                  : ""}
+                score≥
                 <code className="font-mono">
                   {modelQuery.data.pending.score_threshold.toFixed(2)}
                 </code>
                 ) after the next restart.
+                {modelQuery.data.pending.size === "s"
+                  && modelQuery.data.current.kind === "yolo"
+                  && modelQuery.data.current.size === "n"
+                  ? " If this stays after a restart, the core could not start Small."
+                  : ""}
               </p>
             </div>
           ) : null}
@@ -913,6 +934,9 @@ export function AdminServerPage() {
                 pack_path: modelDraft.pack_path.trim() === ""
                   ? ""
                   : modelDraft.pack_path.trim(),
+                ...(modelDraft.kind === "yolo" && modelDraft.size
+                  ? { size: modelDraft.size }
+                  : {}),
               });
             }}
           >
@@ -987,6 +1011,39 @@ export function AdminServerPage() {
                 pack actually ships are listed here.
               </p>
             </div>
+            {modelDraft.kind === "yolo" ? (
+              <div className="flex flex-col gap-1 sm:col-span-2">
+                <Label htmlFor="model-size">Model size</Label>
+                <select
+                  id="model-size"
+                  aria-describedby="model-size-help"
+                  className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+                  value={
+                    modelDraft.size
+                    ?? (modelQuery.data?.pending ?? modelQuery.data?.current)?.size
+                    ?? "n"
+                  }
+                  onChange={(e) =>
+                    setModelDraft({
+                      ...modelDraft,
+                      size: e.target.value === "s" ? "s" : "n",
+                    })
+                  }
+                  disabled={modelQuery.isLoading || modelMutation.isPending}
+                  data-testid="model-size-input"
+                >
+                  <option value="n">{DETECTOR_SIZE_NAME.n}</option>
+                  <option value="s">{DETECTOR_SIZE_NAME.s}</option>
+                </select>
+                <p id="model-size-help" className="text-xs text-muted-foreground">
+                  Small needs more processing per frame than Nano: about 9 ms
+                  against 5 ms at 512 × 288 on the reference Intel box, 31 ms
+                  against 14 ms at 1024 × 576 and 97 ms against 34 ms at
+                  1536 × 864. A core that cannot run Small refuses it and says
+                  why.
+                </p>
+              </div>
+            ) : null}
             <div className="flex flex-col gap-1">
               <Label htmlFor="model-score">Score threshold (0..=1)</Label>
               <Input
