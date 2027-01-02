@@ -48,9 +48,10 @@ struct Held {
     /// When the enrolment the store is on was stored. New at each enrolment,
     /// also where the core's id stays the same.
     enrolment: Option<i64>,
-    /// The [`PlateKeyStore::removals`] at which the plate spool was last free
-    /// of a previous org's rows. A key is taken only while that is now, so a
-    /// key file at start also says that the spool is this org's.
+    /// The [`PlateKeyStore::removals`] at which the plate spool and the record
+    /// of suppressed alerts were last free of a previous org's rows. A key is
+    /// taken only while that is now, so a key file at start also says that both
+    /// are this org's.
     spool_clean_at: u64,
 }
 
@@ -138,7 +139,8 @@ impl PlateKeyStore {
         self.held.lock().spool_clean_at == self.removals()
     }
 
-    /// The spool was cleared after `removals` was read.
+    /// The spool and the suppressed alerts were cleared after `removals` was
+    /// read.
     pub fn spool_cleared(&self, removals: u64) {
         self.held.lock().spool_clean_at = removals;
     }

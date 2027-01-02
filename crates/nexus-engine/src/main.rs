@@ -1198,8 +1198,12 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
             plate_keys.begin_enrolment(e.enrolled_at);
             plate_lists.begin_enrolment(e.enrolled_at);
         }
-        // A list still on disk is one of an org this core has left.
+        // A key or list still on disk is one of an org this core has left.
+        // Without the key, the uplink clears what was stored under it.
         Ok(None) => {
+            if let Err(e) = plate_keys.remove() {
+                warn!(error = %e.kind(), "alpr: leftover plate key file not deleted");
+            }
             if let Err(e) = plate_lists.remove() {
                 warn!(error = %e.kind(), "alpr: leftover plate list file not deleted");
             }

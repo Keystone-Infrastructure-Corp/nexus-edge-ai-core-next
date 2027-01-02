@@ -1,7 +1,9 @@
 //! SPEC-253: the plate uplink. Sends the plate spool to the cloud in batches,
 //! one in flight at a time, and deletes what the cloud answered for. As the
 //! only sender, and a task that always runs, it also clears the spool of a
-//! previous org's rows and prunes it, connected or not, before it sends.
+//! previous org's rows and prunes it, connected or not, before it sends. It
+//! does both for the record of suppressed alerts (SPEC-255) too, which it never
+//! sends.
 //!
 //! It sends only while the cloud advertises `plate_sighting_batch` and the
 //! tunnel is up. What the cloud answers for a final also settles the images
@@ -97,8 +99,10 @@ impl PlateUplink {
         }
         async move {
             let mut pruned_at = None;
+            // A key held at start vouches for the rows beside it.
+            let mut seen = (0, true);
             loop {
-                let pause = match self.keep_up(&store, &keys, &mut pruned_at).await {
+                let pause = match self.keep_up(&store, &keys, &mut pruned_at, &mut seen).await {
                     Ok(clean_at) => {
                         self.send_one(&store, &outbox, &keys, &crops, clean_at)
                             .await
@@ -113,24 +117,44 @@ impl PlateUplink {
         }
     }
 
-    /// Clears and prunes the spool when due. Returns the removal count up to
-    /// which the spool is clean.
+    /// Clears and prunes the spool and the suppressed alerts when due. Returns
+    /// the removal count up to which the spool is clean.
+    ///
+    /// The frame loop records a suppressed alert without a look at the key, so
+    /// a row can land after the clear of a removal. Hence a clear at every
+    /// change of `seen`, the removal count and whether a key is held, and with
+    /// every prune while none is: no row is then this org's.
     async fn keep_up(
         &self,
         store: &Store,
         keys: &PlateKeyStore,
         pruned_at: &mut Option<Instant>,
+        seen: &mut (u64, bool),
     ) -> Result<u64, StoreError> {
         let removals = keys.removals();
+        let has_key = keys.current().is_some();
+        // Before the spool is called clean, which lets the next key in.
+        if *seen != (removals, has_key) {
+            store.clear_plate_suppressions().await?;
+        }
         if !keys.spool_is_clean() {
             store.plate_spool_clear().await?;
             keys.spool_cleared(removals);
         }
+        *seen = (removals, has_key);
         if pruned_at.is_none_or(|at| at.elapsed() >= PRUNE_EVERY) {
-            let rows = store
-                .plate_spool_prune(chrono::Utc::now().timestamp_millis())
-                .await?;
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let rows = store.plate_spool_prune(now_ms).await?;
             *pruned_at = Some(Instant::now());
+            let suppressions = if has_key {
+                store.prune_plate_suppressions(now_ms).await
+            } else {
+                store.clear_plate_suppressions().await
+            };
+            // Nothing of it is sent, so the uplink goes on.
+            if let Err(e) = suppressions {
+                warn!(error = %e, "alpr: old suppressed plate alerts not deleted; will retry");
+            }
             if rows > 0 {
                 let total = self.spool_dropped.fetch_add(rows, Ordering::Relaxed) + rows;
                 warn!(rows, total, "alpr: plate spool rows dropped by age or cap");
@@ -300,6 +324,36 @@ pub(crate) mod tests {
             ts: "2026-01-01T00:00:01Z".into(),
         }
     }
+
+    /// Records a suppressed alert with a fake token (SPEC-255).
+    pub(crate) async fn suppress(store: &Store, event_id: &str) {
+        store
+            .record_plate_suppression(&nexus_store::PlateSuppression {
+                event_id: event_id.into(),
+                camera_id: 1,
+                rule_id: "r-1".into(),
+                sighting_id: "s-1".into(),
+                plate_token: "1".repeat(64),
+                token_key_version: 1,
+                list_id: "l-1".into(),
+                created_at_ms: chrono::Utc::now().timestamp_millis(),
+            })
+            .await
+            .unwrap();
+    }
+
+    /// The event ids of the suppressed alerts on record.
+    pub(crate) async fn suppressed(store: &Store) -> Vec<String> {
+        sqlx::query_scalar("SELECT event_id FROM plate_suppressions ORDER BY event_id")
+            .fetch_all(store.pool())
+            .await
+            .unwrap()
+    }
+
+    /// Every delete of a suppressed alert's row fails.
+    pub(crate) const BREAK_SUPPRESSION_DELETES: &str =
+        "CREATE TRIGGER broken BEFORE DELETE ON plate_suppressions
+         BEGIN SELECT RAISE(FAIL, 'broken'); END";
 
     /// One batch as the cloud got it.
     #[derive(Clone)]
@@ -816,6 +870,114 @@ pub(crate) mod tests {
         rig.pass(Duration::from_secs(5)).await;
         assert_eq!(rig.cloud.sent().len(), 0);
         assert_eq!(rig.left().await, []);
+    }
+
+    // ── SPEC-255: the record of suppressed alerts ──
+
+    use crate::cloud_enroll::remove_plate_data;
+    use crate::plate_key::tests::{hmac, seal_public, update};
+    use crate::plate_list_store::PlateListStore;
+
+    #[tokio::test(start_paused = true)]
+    async fn with_a_key_only_the_suppressions_past_30_days_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, clock) = spooled(dir.path(), 0).await;
+        suppress(&store, "old").await;
+        sql(&store, "UPDATE plate_suppressions SET created_at_ms = 0").await;
+        suppress(&store, "new").await;
+        let rig = Rig::start((store, clock), keys(dir.path(), true));
+        rig.pass(Duration::from_secs(65)).await;
+        assert_eq!(suppressed(&rig.store).await, ["new"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn suppressions_that_cannot_be_pruned_do_not_stop_the_uplink() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, clock) = spooled(dir.path(), 1).await;
+        suppress(&store, "old").await;
+        sql(&store, "UPDATE plate_suppressions SET created_at_ms = 0").await;
+        sql(&store, BREAK_SUPPRESSION_DELETES).await;
+        let rig = Rig::start((store, clock), keys(dir.path(), true));
+        rig.go_online();
+        assert_eq!(rig.batch(1).await.ids(), ["s000"]);
+    }
+
+    /// The box left its org while the engine was down, or an engine without
+    /// this table removed the key.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_without_a_key_clears_the_suppressions() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, clock) = spooled(dir.path(), 0).await;
+        suppress(&store, "e-1").await;
+        let rig = Rig::start((store, clock), keys(dir.path(), false));
+        rig.pass(Duration::from_secs(1)).await;
+        assert_eq!(suppressed(&rig.store).await, [""; 0]);
+    }
+
+    /// The removal could not clear the table. Until it is clear no key is
+    /// taken, which would vouch for the rows after the next start.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_clear_of_the_suppressions_is_made_good_also_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let rig = Rig::offline(dir.path(), 0).await;
+        rig.pass(Duration::from_secs(1)).await;
+        suppress(&rig.store, "e-1").await;
+        sql(&rig.store, BREAK_SUPPRESSION_DELETES).await;
+        let lists = PlateListStore::new(dir.path());
+        remove_plate_data(&rig.store, &rig.keys, &lists)
+            .await
+            .unwrap_err();
+        rig.keys.begin_enrolment(chrono::Utc::now());
+        let key = update(1, &hmac(2), &seal_public(2));
+        rig.keys.install(&key).unwrap_err();
+        rig.pass(Duration::from_secs(35)).await;
+        rig.keys.install(&key).unwrap_err();
+        rig.task.abort();
+        rig.store.pool().close().await;
+        drop(rig);
+
+        let rig = Rig::start(
+            spooled(dir.path(), 0).await,
+            Arc::new(PlateKeyStore::load(dir.path())),
+        );
+        rig.pass(Duration::from_secs(1)).await;
+        assert_eq!(suppressed(&rig.store).await, ["e-1"]);
+        rig.keys.install(&key).unwrap_err();
+        sql(&rig.store, MEND_DELETES).await;
+        rig.pass(Duration::from_secs(35)).await;
+        assert_eq!(suppressed(&rig.store).await, [""; 0]);
+        rig.keys.install(&key).unwrap();
+    }
+
+    /// The frame loop does not look at the key when it records one.
+    #[tokio::test(start_paused = true)]
+    async fn a_suppression_recorded_after_the_removal_goes_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let rig = Rig::offline(dir.path(), 0).await;
+        rig.pass(Duration::from_secs(1)).await;
+        suppress(&rig.store, "before").await;
+        let lists = PlateListStore::new(dir.path());
+        remove_plate_data(&rig.store, &rig.keys, &lists)
+            .await
+            .unwrap();
+        assert_eq!(suppressed(&rig.store).await, [""; 0]);
+        rig.pass(Duration::from_secs(5)).await;
+        suppress(&rig.store, "late").await;
+        rig.pass(Duration::from_secs(65)).await;
+        assert_eq!(suppressed(&rig.store).await, [""; 0]);
+
+        // Nor does one outlive the next org's key, which can come sooner.
+        suppress(&rig.store, "later").await;
+        rig.keys.begin_enrolment(chrono::Utc::now());
+        rig.keys
+            .install(&update(1, &hmac(2), &seal_public(2)))
+            .unwrap();
+        rig.pass(Duration::from_secs(5)).await;
+        assert_eq!(suppressed(&rig.store).await, [""; 0]);
+        // The new org's own stay.
+        suppress(&rig.store, "new").await;
+        rig.pass(Duration::from_secs(65)).await;
+        assert_eq!(suppressed(&rig.store).await, ["new"]);
     }
 
     // ── SPEC-254: what an ack does to a held plate crop ──

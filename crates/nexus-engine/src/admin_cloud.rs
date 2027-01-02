@@ -422,7 +422,7 @@ mod tests {
     /// SPEC-253: sends `request` to an engine that holds a plate key and a
     /// spooled sighting. The key the plate worker and the tunnel share, the
     /// key file and the spool must all be gone after it, and the plate lists
-    /// (SPEC-255) with them.
+    /// and the suppressed alerts (SPEC-255) with them.
     async fn removes_the_plate_key_and_the_spool(request: Request<Body>, expected: StatusCode) {
         use crate::plate_key::tests::{hmac, seal_public, update};
         let (state, store, dir, _reg, _bus) = crate::api::tests::build_test_state(None).await;
@@ -432,6 +432,7 @@ mod tests {
             .plate_spool_upsert(&crate::plate_uplink::tests::item("s-1", 1))
             .await
             .unwrap();
+        crate::plate_uplink::tests::suppress(&store, "e-1").await;
         let lists = Arc::clone(&state.plate_lists);
         crate::plate_list_store::tests::put_file(
             dir.path(),
@@ -452,6 +453,8 @@ mod tests {
         assert!(lists.current().is_none(), "the lists are still in memory");
         assert!(!dir.path().join("plate-list.json").exists());
         assert_eq!(store.plate_spool_oldest(10).await.unwrap(), Vec::new());
+        let left = crate::plate_uplink::tests::suppressed(&store).await;
+        assert_eq!(left, [""; 0]);
     }
 
     #[tokio::test]

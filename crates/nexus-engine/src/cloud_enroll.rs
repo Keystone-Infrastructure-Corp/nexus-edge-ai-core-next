@@ -358,9 +358,11 @@ pub async fn perform_enrollment(
     Ok(persisted)
 }
 
-/// Removes the org's plate key and spooled sightings (SPEC-253) and its plate
-/// lists (SPEC-255). The key goes first: a sighting the plate worker still
-/// writes meanwhile is then cleared with the rest, or refused by the worker.
+/// Removes the org's plate key and spooled sightings (SPEC-253), its plate
+/// lists and the record of suppressed alerts (SPEC-255). The key goes first: a
+/// sighting the plate worker still writes meanwhile is then cleared with the
+/// rest, or refused by the worker. The uplink clears what the frame loop still
+/// records of suppressed alerts, and what could not be cleared here.
 ///
 /// Every step runs, also after one failed; the first error is returned.
 pub async fn remove_plate_data(
@@ -375,10 +377,15 @@ pub async fn remove_plate_data(
         .plate_spool_clear()
         .await
         .context("clear the plate spool");
-    if spool.is_ok() {
+    let suppressions = store
+        .clear_plate_suppressions()
+        .await
+        .context("clear the suppressed plate alerts");
+    let cleared = spool.and(suppressions);
+    if cleared.is_ok() {
         plate_keys.spool_cleared(removals);
     }
-    key.and(lists).and(spool.map(drop))
+    key.and(lists).and(cleared.map(drop))
 }
 
 /// The certificate of this box's current enrollment, with proof that the box
@@ -525,6 +532,7 @@ mod restart_tests {
 #[cfg(test)]
 pub(crate) mod previous_enrollment_tests {
     use super::*;
+    use crate::plate_uplink::tests::{suppress, suppressed};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -558,7 +566,8 @@ pub(crate) mod previous_enrollment_tests {
         cloud
     }
 
-    /// Installs a plate key and spools one sighting (SPEC-253).
+    /// Installs a plate key, spools one sighting (SPEC-253) and records one
+    /// suppressed alert (SPEC-255).
     async fn hold_plate_data(store: &Store, keys: &PlateKeyStore) {
         use crate::plate_key::tests::{hmac, seal_public, update};
         // As the tunnel does when it starts on the stored enrollment.
@@ -568,6 +577,7 @@ pub(crate) mod previous_enrollment_tests {
             .plate_spool_upsert(&crate::plate_uplink::tests::item("s-1", 1))
             .await
             .unwrap();
+        suppress(store, "e-1").await;
     }
 
     /// SPEC-253: a box that enrolls again may belong to another org. A refused
@@ -603,11 +613,13 @@ pub(crate) mod previous_enrollment_tests {
         enroll(refusing.uri()).await.unwrap_err();
         assert_eq!(keys.version(), 1);
         assert_eq!(store.plate_spool_oldest(10).await.unwrap().len(), 1);
+        assert_eq!(suppressed(&store).await, ["e-1"]);
 
         enroll(accepting.uri()).await.unwrap();
         assert!(keys.current().is_none());
         assert!(!tmp.path().join("plate-key.json").exists());
         assert_eq!(store.plate_spool_oldest(10).await.unwrap(), Vec::new());
+        assert_eq!(suppressed(&store).await, [""; 0]);
     }
 
     /// SPEC-253: no new enrollment is stored beside a key file that is still
@@ -672,6 +684,35 @@ pub(crate) mod previous_enrollment_tests {
                 assert_eq!(tmp.path().join(file).exists(), file == blocked);
             }
             assert_eq!(store.plate_spool_oldest(10).await.unwrap(), Vec::new());
+            assert_eq!(suppressed(&store).await, [""; 0]);
+        }
+    }
+
+    /// SPEC-255: a table that could not be cleared does not keep the other
+    /// one's rows, and no key is taken before both are clear.
+    #[tokio::test]
+    async fn a_failed_clear_does_not_stop_the_other_and_no_key_is_taken() {
+        use crate::plate_uplink::tests::{BREAK_DELETES, BREAK_SUPPRESSION_DELETES};
+        for (broken, what, spooled, suppressions) in [
+            (BREAK_DELETES, "plate spool", 1, 0),
+            (BREAK_SUPPRESSION_DELETES, "suppressed plate alerts", 0, 1),
+        ] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let store = open_store(tmp.path()).await;
+            let keys = PlateKeyStore::load(tmp.path());
+            let lists = PlateListStore::new(tmp.path());
+            hold_plate_data(&store, &keys).await;
+            sqlx::query(broken).execute(store.pool()).await.unwrap();
+
+            let err = remove_plate_data(&store, &keys, &lists).await.unwrap_err();
+            assert!(format!("{err:#}").contains(what), "{err:#}");
+            assert_eq!(
+                store.plate_spool_oldest(10).await.unwrap().len(),
+                spooled,
+                "{what}"
+            );
+            assert_eq!(suppressed(&store).await.len(), suppressions, "{what}");
+            assert!(!keys.spool_is_clean(), "{what}");
         }
     }
 
