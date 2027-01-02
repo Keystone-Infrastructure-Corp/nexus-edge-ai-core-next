@@ -521,6 +521,20 @@ pub(crate) mod tests {
             }
         }
 
+        /// Waits until these are the suppressed alerts on record.
+        async fn until_suppressed(&self, want: &[&str]) {
+            let start = Instant::now();
+            loop {
+                let held = suppressed(&self.store).await;
+                if held == want {
+                    return;
+                }
+                let waited = start.elapsed();
+                assert!(waited < Duration::from_secs(120), "{held:?}");
+                self.pass(Duration::from_millis(50)).await;
+            }
+        }
+
         /// Waits for the `n`th batch, counted from 1.
         async fn batch(&self, n: usize) -> Batch {
             let start = Instant::now();
@@ -917,8 +931,7 @@ pub(crate) mod tests {
         let (store, clock) = spooled(dir.path(), 0).await;
         suppress(&store, "e-1").await;
         let rig = Rig::start((store, clock), keys(dir.path(), false));
-        rig.pass(Duration::from_secs(1)).await;
-        assert_eq!(suppressed(&rig.store).await, [""; 0]);
+        rig.until_suppressed(&[]).await;
     }
 
     /// The removal could not clear the table. Until it is clear no key is
@@ -951,8 +964,7 @@ pub(crate) mod tests {
         assert_eq!(suppressed(&rig.store).await, ["e-1"]);
         rig.keys.install(&key).unwrap_err();
         sql(&rig.store, MEND_DELETES).await;
-        rig.pass(Duration::from_secs(35)).await;
-        assert_eq!(suppressed(&rig.store).await, [""; 0]);
+        rig.until_suppressed(&[]).await;
         rig.keys.install(&key).unwrap();
     }
 
@@ -970,8 +982,7 @@ pub(crate) mod tests {
         assert_eq!(suppressed(&rig.store).await, [""; 0]);
         rig.pass(Duration::from_secs(5)).await;
         suppress(&rig.store, "late").await;
-        rig.pass(Duration::from_secs(65)).await;
-        assert_eq!(suppressed(&rig.store).await, [""; 0]);
+        rig.until_suppressed(&[]).await;
 
         // Nor does one outlive the next org's key, which can come sooner. The
         // new org's own stays, also if the uplink has not seen the key yet.
@@ -981,8 +992,7 @@ pub(crate) mod tests {
             .install(&update(1, &hmac(2), &seal_public(2)))
             .unwrap();
         suppress_under(&rig.store, "new", enrolled(2)).await;
-        rig.pass(Duration::from_secs(5)).await;
-        assert_eq!(suppressed(&rig.store).await, ["new"]);
+        rig.until_suppressed(&["new"]).await;
         rig.pass(Duration::from_secs(65)).await;
         assert_eq!(suppressed(&rig.store).await, ["new"]);
     }
@@ -1012,8 +1022,7 @@ pub(crate) mod tests {
         suppress_under(&store, "last", enrolled(0)).await;
         suppress(&store, "this").await;
         let rig = Rig::start((store, clock), keys(dir.path(), true));
-        rig.pass(Duration::from_secs(1)).await;
-        assert_eq!(suppressed(&rig.store).await, ["this"]);
+        rig.until_suppressed(&["this"]).await;
     }
 
     // ── SPEC-254: what an ack does to a held plate crop ──

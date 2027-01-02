@@ -1318,8 +1318,11 @@ pub(crate) mod tests {
                     stack.push(entry.unwrap().path());
                 }
             } else {
-                let bytes = std::fs::read(&path).unwrap();
-                files.push((path, bytes));
+                match std::fs::read(&path) {
+                    Ok(bytes) => files.push((path, bytes)),
+                    // The store is open and can drop a file of its own.
+                    Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound),
+                }
             }
         }
         files
