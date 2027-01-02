@@ -5,6 +5,8 @@
 //! To record it again after a deliberate change to rule evaluation, run with
 //! `UPDATE_GOLDEN=1`.
 
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
@@ -241,4 +243,31 @@ fn rules_that_do_not_read_plate_list_decide_as_before() {
         std::fs::write(path, &got).unwrap();
     }
     assert_eq!(got, std::fs::read_to_string(path).unwrap());
+}
+
+/// The three keys sit between `confidence` and `rule_name`.
+fn without_plate_keys(line: &str) -> String {
+    match (line.find(",\"plate_list"), line.find(",\"rule_name\"")) {
+        (Some(from), Some(to)) => format!("{}{}\n", &line[..from], &line[to..]),
+        _ => format!("{line}\n"),
+    }
+}
+
+/// A plate state on any vehicle changes what an event says, never whether or
+/// when one is raised.
+#[test]
+fn a_plate_state_does_not_move_a_rule_that_does_not_read_it() {
+    use nexus_rules::PlateListValue::{Allow, Pending, Unlisted, Unreadable, Watch};
+    let events = run(|rng, o| {
+        if o.label.starts_with("vehicle") {
+            let value = [Pending, Allow, Watch, Unlisted, Unreadable][rng.below(5) as usize];
+            let list = uuid::Uuid::from_u128(u128::from(rng.below(3)));
+            nexus_rules::stamp_plate_list(o, value, Some(list), rng.below(2) == 0);
+        }
+    });
+    assert!(events.contains("\"plate_list\":\"allow\",\"plate_list_id\":\""));
+    assert!(!events.contains("pending"));
+    let events: String = events.lines().map(without_plate_keys).collect();
+    assert!(!events.contains("plate_list"));
+    assert_eq!(digest(&events), include_str!("golden/unmarked_rules.txt"));
 }
