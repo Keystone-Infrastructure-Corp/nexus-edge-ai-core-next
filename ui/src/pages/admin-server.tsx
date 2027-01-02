@@ -42,7 +42,11 @@ import {
   putWatermarks,
   restartEngine,
 } from "@/api/admin";
-import type { InferenceModelPatch, PostCloudEnrollReq } from "@/api/admin";
+import type {
+  InferenceModelOut,
+  InferenceModelPatch,
+  PostCloudEnrollReq,
+} from "@/api/admin";
 import type { UiBindUpdate } from "@/api/admin";
 import { authApi } from "@/api/auth";
 import { getStorage } from "@/api/storage";
@@ -226,6 +230,9 @@ export function AdminServerPage() {
     queryFn: () => getInferenceModel(),
   });
 
+  const storedSize =
+    (modelQuery.data?.pending ?? modelQuery.data?.current)?.size ?? "n";
+
   type ModelDraft = {
     kind: string;
     preset: string;
@@ -284,7 +291,16 @@ export function AdminServerPage() {
     mutationFn: (patch: InferenceModelPatch) => putInferenceModel(patch),
     onSuccess: async (res) => {
       toast.success(
-        `Model saved: kind=${res.pending.kind} preset=${res.pending.preset}. Restart engine to apply.`,
+        `Model saved: kind=${res.pending.kind} preset=${res.pending.preset}${
+          res.pending.kind === "yolo"
+            ? ` size=${DETECTOR_SIZE_NAME[res.pending.size]}`
+            : ""
+        }. Restart engine to apply.`,
+      );
+      // Shown even when the read below fails.
+      qc.setQueryData<InferenceModelOut>(
+        ["admin", "server", "inference"],
+        (old) => old && { ...old, current: res.current, pending: res.pending },
       );
       await qc.invalidateQueries({ queryKey: ["admin", "server", "inference"] });
       setModelDraft((d) => ({ ...d, size: null }));
@@ -1018,17 +1034,14 @@ export function AdminServerPage() {
                   id="model-size"
                   aria-describedby="model-size-help"
                   className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
-                  value={
-                    modelDraft.size
-                    ?? (modelQuery.data?.pending ?? modelQuery.data?.current)?.size
-                    ?? "n"
-                  }
-                  onChange={(e) =>
+                  value={modelDraft.size ?? storedSize}
+                  onChange={(e) => {
+                    const next = e.target.value === "s" ? "s" : "n";
                     setModelDraft({
                       ...modelDraft,
-                      size: e.target.value === "s" ? "s" : "n",
-                    })
-                  }
+                      size: next === storedSize ? null : next,
+                    });
+                  }}
                   disabled={modelQuery.isLoading || modelMutation.isPending}
                   data-testid="model-size-input"
                 >
