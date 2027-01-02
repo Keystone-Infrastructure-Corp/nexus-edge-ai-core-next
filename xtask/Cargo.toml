@@ -28,6 +28,7 @@ chrono = { workspace = true, optional = true }
 # `alpr-replay`, behind the `ort` feature below.
 nexus-alpr = { workspace = true, optional = true }
 nexus-tracker = { workspace = true, optional = true }
+nexus-rules = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
@@ -43,6 +44,7 @@ ort = [
     "dep:chrono",
     "nexus-alpr/ep-cpu",
     "dep:nexus-tracker",
+    "dep:nexus-rules",
 ]
 # `detector-compare` on an Intel NPU or GPU.
 openvino = ["ort", "nexus-inference/ep-openvino"]

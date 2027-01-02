@@ -9,14 +9,22 @@
 //!
 //! The output holds plate text, so `--frames` and `--out` are refused inside
 //! any git work tree. The terminal gets counts and paths only.
+//!
+//! Beside each camera runs a live [`PlateListGate`] with no list, so every
+//! read is `Unlisted`: the row also says how the gate would have ended the
+//! vehicle's wait for its plate, and on what text.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
 use nexus_alpr::{AlprCamera, PlateLocaliser, PlateRecogniser, PlateText};
-use nexus_types::{Detection, Frame};
+use nexus_rules::{
+    PlateListGate, PlateListValue, PlateRead, TrackFinal, TrackPlateState, PLATE_LIST_KEY,
+};
+use nexus_types::{Detection, Frame, TrackedObject};
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct Args {
@@ -32,7 +40,8 @@ pub(crate) struct Args {
     /// Frame rate the passes were recorded at.
     #[arg(long)]
     fps: f64,
-    /// CSV written here: `pass_id,text,confidence,attempts,frames`.
+    /// CSV written here: `pass_id,text,confidence,attempts,frames` and the
+    /// four list-decision columns.
     #[arg(long)]
     out: PathBuf,
 }
@@ -60,6 +69,128 @@ struct Row {
     confidence: f32,
     attempts: u32,
     frames: usize,
+    decision: Decision,
+}
+
+/// How the plate-list gate ended a vehicle's wait.
+#[derive(Debug)]
+struct Decision {
+    /// `read`, `hold_expired` or `track_end`, best first.
+    kind: &'static str,
+    /// The consensus text at that moment; only with `read`.
+    text: Option<PlateText>,
+    /// Whole ms from the track's threshold frame to the end of its hold.
+    ms: Option<u128>,
+}
+
+const KINDS: [&str; 3] = ["read", "hold_expired", "track_end"];
+
+impl Decision {
+    fn track_end(ms: Option<u128>) -> Self {
+        Self {
+            kind: "track_end",
+            text: None,
+            ms,
+        }
+    }
+}
+
+/// One pass's gate and what it decided for each vehicle track.
+struct ListPass {
+    gate: PlateListGate,
+    /// Each track's threshold frame and consensus text, as of its last frame.
+    seen: HashMap<u64, (Option<Instant>, Option<PlateText>)>,
+    /// In time order, at most one per track id.
+    decided: Vec<(u64, Decision)>,
+}
+
+impl ListPass {
+    fn new() -> Self {
+        Self {
+            gate: PlateListGate::new(true),
+            seen: HashMap::new(),
+            decided: Vec::new(),
+        }
+    }
+
+    fn record(&mut self, id: u64, kind: &'static str, at: Instant) {
+        if self.decided.iter().any(|(i, _)| *i == id) {
+            return;
+        }
+        let (threshold, text) = self.seen.get(&id).cloned().unwrap_or_default();
+        self.decided.push((
+            id,
+            Decision {
+                kind,
+                text: text.filter(|_| kind == "read"),
+                ms: threshold.map(|t| at.saturating_duration_since(t).as_millis()),
+            },
+        ));
+    }
+
+    fn finals(&mut self, finals: Vec<TrackFinal>, at: Instant) {
+        for f in finals {
+            self.record(
+                f.track_id,
+                if f.read.is_some() {
+                    "read"
+                } else {
+                    "track_end"
+                },
+                at,
+            );
+        }
+    }
+
+    /// One frame, after the camera saw it. In the engine the frame's own read
+    /// is seen on the next frame; here it is seen on the same one.
+    fn frame(&mut self, camera: &AlprCamera, tracked: &[TrackedObject], at: Instant) {
+        let states: Vec<_> = camera
+            .plate_tracks()
+            .map(|p| {
+                self.seen
+                    .insert(p.track_id, (p.threshold_at, p.text.cloned()));
+                TrackPlateState {
+                    track_id: p.track_id,
+                    born: p.born,
+                    threshold_at: p.threshold_at,
+                    // No list: any text is read and on no list.
+                    read: p.text.map(|_| PlateRead {
+                        value: PlateListValue::Unlisted,
+                        possible: false,
+                        list_id: None,
+                        sighting_id: p.sighting_id,
+                        is_final: true,
+                        token_hex: String::new(),
+                        key_version: 0,
+                    }),
+                }
+            })
+            .collect();
+        let mut stamped = tracked.to_vec();
+        let finals = self.gate.stamp(&states, &mut stamped, at, at);
+        for o in &stamped {
+            let value = o.attributes.get(PLATE_LIST_KEY).and_then(|v| v.as_str());
+            match value.and_then(PlateListValue::parse) {
+                Some(PlateListValue::Unlisted) => self.record(o.track_id, "read", at),
+                Some(PlateListValue::Unreadable) => self.record(o.track_id, "hold_expired", at),
+                _ => {}
+            }
+        }
+        self.finals(finals, at);
+    }
+
+    /// The pass is over: the best decision of its tracks.
+    fn finish(mut self, at: Instant) -> Decision {
+        let finals = self.gate.finish_all(&[]);
+        self.finals(finals, at);
+        let rank = |d: &Decision| KINDS.iter().position(|k| *k == d.kind);
+        self.decided
+            .into_iter()
+            .map(|(_, d)| d)
+            .min_by_key(rank)
+            .unwrap_or_else(|| Decision::track_end(None))
+    }
 }
 
 pub(crate) fn run(args: Args) -> Result<()> {
@@ -177,17 +308,20 @@ fn replay(
         let mut camera = AlprCamera::new(localiser.clone(), recogniser.clone());
         let start = Instant::now();
         let at = |i: usize| start + dt.mul_f64(i as f64);
+        let mut list = ListPass::new();
         let mut outcomes = Vec::new();
         let mut last = None;
         for (i, path) in pass.frames.iter().enumerate() {
             let frame = load_frame(path, i as u64, at(i))?;
             let tracked = tracker.update(detect(&frame)?, frame.captured_mono);
             outcomes.extend(camera.on_frame(&frame, &tracked, frame.captured_mono));
+            list.frame(&camera, &tracked, frame.captured_mono);
             last = Some(frame);
         }
         // A track ends on the first frame it is missing from.
         if let Some(frame) = &last {
             outcomes.extend(camera.on_frame(frame, &[], at(pass.frames.len())));
+            list.frame(&camera, &[], at(pass.frames.len()));
         }
         let best = outcomes
             .iter()
@@ -199,6 +333,7 @@ fn replay(
             confidence: best.map_or(0.0, |o| o.confidence),
             attempts: outcomes.iter().map(|o| o.attempts).sum(),
             frames: pass.frames.len(),
+            decision: list.finish(at(pass.frames.len())),
         });
     }
     Ok(rows)
@@ -227,7 +362,8 @@ fn load_frame(path: &Path, frame_id: u64, captured_mono: Instant) -> Result<Fram
     })
 }
 
-/// `pass_id,text,confidence,attempts,frames`, with a header line.
+/// `pass_id,text,confidence,attempts,frames,decision_kind,decision_text,decision_ms,final_text`,
+/// with a header line.
 fn write_csv(path: &Path, rows: &[Row]) -> Result<()> {
     let field = |s: &str| {
         if s.contains([',', '"', '\n', '\r']) {
@@ -236,17 +372,24 @@ fn write_csv(path: &Path, rows: &[Row]) -> Result<()> {
             s.to_string()
         }
     };
-    let mut out = String::from("pass_id,text,confidence,attempts,frames\n");
+    let mut out = String::from(
+        "pass_id,text,confidence,attempts,frames,decision_kind,decision_text,decision_ms,final_text\n",
+    );
     for r in rows {
         // The one place a read leaves memory: this file, never the terminal.
         let text = r.text.as_ref().map_or("", PlateText::expose);
+        let decided = r.decision.text.as_ref().map_or("", PlateText::expose);
         out += &format!(
-            "{},{},{:.4},{},{}\n",
+            "{},{},{:.4},{},{},{},{},{},{}\n",
             field(&r.pass_id),
             field(text),
             r.confidence,
             r.attempts,
-            r.frames
+            r.frames,
+            r.decision.kind,
+            field(decided),
+            r.decision.ms.map_or(String::new(), |m| m.to_string()),
+            field(text)
         );
     }
     std::fs::write(path, out).with_context(|| format!("write {}", path.display()))
@@ -368,8 +511,8 @@ mod tests {
         assert!(find_passes(tmp.path()).is_err());
     }
 
-    /// One plate 200 px wide in every vehicle crop.
-    struct Localiser;
+    /// One plate, this many px wide, in every vehicle crop.
+    struct Localiser(f32);
 
     impl PlateLocaliser for Localiser {
         fn locate(&self, _rgb: &[u8], _w: u32, _h: u32) -> Result<Vec<PlateBox>, AlprError> {
@@ -377,7 +520,7 @@ mod tests {
                 bbox: BBox {
                     x1: 100.0,
                     y1: 50.0,
-                    x2: 300.0,
+                    x2: 100.0 + self.0,
                     y2: 110.0,
                 },
                 confidence: 0.9,
@@ -410,7 +553,7 @@ mod tests {
             }
         }
         let recogniser = Arc::new(Recogniser(AtomicU32::new(0)));
-        let localiser: Arc<dyn PlateLocaliser> = Arc::new(Localiser);
+        let localiser: Arc<dyn PlateLocaliser> = Arc::new(Localiser(200.0));
         let recogniser_dyn: Arc<dyn PlateRecogniser> = recogniser.clone();
         let mut calls = 0;
         let mut detect = |frame: &Frame| {
@@ -432,10 +575,80 @@ mod tests {
         assert_eq!(recogniser.0.load(Ordering::SeqCst), 2);
         assert_eq!(
             std::fs::read_to_string(&out).unwrap(),
-            "pass_id,text,confidence,attempts,frames\n\
-             a,AB12,0.9500,2,12\n\
-             b,,0.0000,0,12\n"
+            "pass_id,text,confidence,attempts,frames,decision_kind,decision_text,decision_ms,final_text\n\
+             a,AB12,0.9500,2,12,read,AB12,0,AB12\n\
+             b,,0.0000,0,12,track_end,,800,\n"
         );
+    }
+
+    /// Replays one made-up pass of `n` frames at `fps` with a recogniser that
+    /// answers `reads` in turn (the last one for ever).
+    fn one_pass(reads: &[&'static str], plate_px: f32, n: usize, fps: f64) -> Row {
+        struct Scripted(Vec<&'static str>, AtomicU32);
+        impl PlateRecogniser for Scripted {
+            fn read(&self, _rgb: &[u8], _w: u32, _h: u32) -> Result<RawRead, AlprError> {
+                let i = self.1.fetch_add(1, Ordering::SeqCst) as usize;
+                let text = self.0[i.min(self.0.len() - 1)];
+                Ok(RawRead {
+                    chars: text.chars().map(|c| (c, 0.95)).collect(),
+                })
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("p")).unwrap();
+        for i in 0..n {
+            write_frame(&tmp.path().join(format!("p/{i}.png")), true);
+        }
+        let localiser: Arc<dyn PlateLocaliser> = Arc::new(Localiser(plate_px));
+        let recogniser: Arc<dyn PlateRecogniser> =
+            Arc::new(Scripted(reads.to_vec(), AtomicU32::new(0)));
+        let mut detect = |_: &Frame| {
+            Ok(vec![Detection {
+                label: "vehicle.car".into(),
+                confidence: 0.9,
+                bbox: VEHICLE,
+                attributes: Default::default(),
+            }])
+        };
+        let passes = find_passes(tmp.path()).unwrap();
+        replay(&passes, &localiser, &recogniser, &mut detect, fps)
+            .unwrap()
+            .remove(0)
+    }
+
+    #[test]
+    fn alpr_replay_decision_text_is_the_read_when_the_hold_ended_not_the_final() {
+        // The first read decides; the later ones change the answer.
+        let row = one_pass(&["AB12", "AB13", "AB13", "AB13", "AB13"], 200.0, 12, 10.0);
+        let d = &row.decision;
+        assert_eq!(d.kind, "read");
+        assert_eq!(d.text.as_ref().map(PlateText::expose), Some("AB12"));
+        assert_ne!(
+            row.text.as_ref().map(PlateText::expose),
+            d.text.as_ref().map(PlateText::expose)
+        );
+    }
+
+    #[test]
+    fn alpr_replay_a_plate_never_wide_enough_expires_its_hold_with_no_ms() {
+        // A plate too narrow to read, one frame a second: the 10 s wait runs out in view.
+        let row = one_pass(&["AB12"], 60.0, 20, 1.0);
+        assert_eq!(row.decision.kind, "hold_expired");
+        assert!(row.decision.text.is_none() && row.decision.ms.is_none());
+    }
+
+    #[test]
+    fn alpr_replay_a_pass_with_no_vehicle_ends_with_the_track() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("p")).unwrap();
+        write_frame(&tmp.path().join("p/0.png"), true);
+        let localiser: Arc<dyn PlateLocaliser> = Arc::new(Localiser(200.0));
+        let recogniser: Arc<dyn PlateRecogniser> = Arc::new(Recogniser(AtomicU32::new(0)));
+        let passes = find_passes(tmp.path()).unwrap();
+        let rows = replay(&passes, &localiser, &recogniser, &mut |_| Ok(vec![]), 10.0).unwrap();
+        let d = &rows[0].decision;
+        assert_eq!(d.kind, "track_end");
+        assert!(d.text.is_none() && d.ms.is_none());
     }
 
     #[test]
@@ -448,11 +661,12 @@ mod tests {
             confidence: 0.0,
             attempts: 0,
             frames: 1,
+            decision: Decision::track_end(None),
         };
         write_csv(&out, &[row]).unwrap();
         assert_eq!(
             std::fs::read_to_string(&out).unwrap(),
-            "pass_id,text,confidence,attempts,frames\n\"x,\"\"y\"\"\",,0.0000,0,1\n"
+            "pass_id,text,confidence,attempts,frames,decision_kind,decision_text,decision_ms,final_text\n\"x,\"\"y\"\"\",,0.0000,0,1,track_end,,,\n"
         );
     }
 }
