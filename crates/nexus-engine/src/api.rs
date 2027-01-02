@@ -19863,6 +19863,38 @@ pub(crate) mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
     }
 
+    /// SPEC-290 — a Hailo core says which size a camera must have; elsewhere a
+    /// camera may choose, and the field is absent.
+    #[tokio::test]
+    async fn the_settings_reply_names_the_size_a_hailo_core_needs() {
+        let pack = tempfile::tempdir().unwrap();
+        std::fs::write(pack.path().join("yolo26s_512x288_hailo.hef"), b"").unwrap();
+        let small = nexus_config::ModelConfig {
+            pack_path: Some(pack.path().to_path_buf()),
+            size: nexus_config::DetectorSize::S,
+            ..yolo_core(512)
+        };
+        for (ep, want) in [
+            ("hailo", serde_json::json!("s")),
+            ("cpu", serde_json::Value::Null),
+        ] {
+            let (mut state, _store, _dir, _reg, _bus) = build_test_state(None).await;
+            let inference = nexus_config::InferenceConfig {
+                backend: nexus_config::InferenceBackendKind::InProcess,
+                ep_priority: vec![ep.into()],
+                model: small.clone(),
+                ..Default::default()
+            };
+            state.inference_router =
+                Arc::new(nexus_inference::InferenceRouter::build(&inference, &[]).expect("router"));
+            let app = super::router(state);
+            let (status, body) =
+                cold_call(&app, Method::GET, "/api/v1/admin/server/all", None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["inference"]["camera_size"], want, "{ep}: {body}");
+        }
+    }
+
     /// SPEC-288 — boot takes the saved model as it is, so a small size saved
     /// without a model pack could never start.
     #[tokio::test]

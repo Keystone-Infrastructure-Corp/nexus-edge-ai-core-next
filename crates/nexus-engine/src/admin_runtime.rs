@@ -1043,6 +1043,10 @@ pub struct InferenceModelOut {
     /// build. The UI uses this for the kind dropdown so we
     /// don't drift away from `models_catalog::KNOWN_KINDS`.
     pub available_kinds: &'static [&'static str],
+    /// SPEC-290 — see `ModelPromptsCatalog::camera_size`. It can differ from
+    /// `current.size`, which is nano while the small file does not open.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub camera_size: Option<nexus_config::DetectorSize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1090,6 +1094,7 @@ async fn compute_inference_model_out(s: &ApiState) -> InferenceModelOut {
         current,
         pending,
         available_kinds: crate::models_catalog::KNOWN_KINDS,
+        camera_size: s.inference_router.camera_size(),
     }
 }
 
@@ -2522,6 +2527,7 @@ mod tests {
                 },
                 pending: None,
                 available_kinds: crate::models_catalog::KNOWN_KINDS,
+                camera_size: None,
             },
             identity: IdentityOut { display_name: None },
         };
