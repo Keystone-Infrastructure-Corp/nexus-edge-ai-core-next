@@ -86,3 +86,9 @@ export function describeShape(s: ModelShape): string {
       return `${s.tier} — ${s.w} × ${s.h}`;
   }
 }
+
+/** The YOLO26 detector sizes. Same names as the cloud console. */
+export const DETECTOR_SIZE_NAME: Record<"n" | "s", string> = {
+  n: "Nano (YOLO26n)",
+  s: "Small (YOLO26s)",
+};
