@@ -250,6 +250,9 @@ pub struct EpochChange {
 pub enum RecordingCommand {
     Evidence(Evidence),
     Alert(Alert),
+    /// Link these events to the clip, if there is one. They are records, not
+    /// activity: they open no clip and keep none open (SPEC-255).
+    Link(Vec<String>),
     StreamEpochChanged(EpochChange),
     /// The camera's `recording_policy`, or its saved revision, changed:
     /// switch without a restart.
@@ -546,6 +549,7 @@ impl Controller {
         let error = match request.command {
             RecordingCommand::Evidence(evidence) => self.evidence(evidence).await,
             RecordingCommand::Alert(alert) => self.alert(alert).await,
+            RecordingCommand::Link(event_ids) => self.attach(event_ids).await,
             RecordingCommand::StreamEpochChanged(change) => {
                 self.epoch_changed(change).await;
                 None
@@ -909,27 +913,8 @@ impl Controller {
                 .map_or(UNVERIFIED, |s| s.alert(alert.captured_mono, now));
             error = self.drive(intent, now, wall).await;
         }
-        // Linked only to a clip that opened; a refusal is on the receipt.
-        match self.clip {
-            Some(handle) => self.link(handle, &alert.event_ids).await,
-            None => {
-                error = error.or_else(|| self.last_open_error.clone());
-                // An open is due again: the clip it opens links these.
-                if self.pending_open {
-                    self.pending_links.extend(alert.event_ids);
-                    let excess = self.pending_links.len().saturating_sub(PENDING_LINKS_MAX);
-                    if excess > 0 {
-                        warn!(
-                            target: LOG_TARGET,
-                            camera_id = self.cfg.camera_id,
-                            dropped = excess,
-                            "too many alert events wait for a clip to open; the oldest stay unlinked"
-                        );
-                        self.pending_links.drain(..excess);
-                    }
-                }
-            }
-        }
+        let unlinked = self.attach(alert.event_ids).await;
+        error = error.or(unlinked);
         self.flush_deferred_close().await;
         if self.observed {
             // The writer's own decision, traced now; evidence captured
@@ -939,6 +924,29 @@ impl Controller {
             self.trace(now, wall).await;
         }
         error
+    }
+
+    /// Linked only to a clip that opened; a refusal is on the receipt.
+    async fn attach(&mut self, event_ids: Vec<String>) -> Option<RecordingError> {
+        if let Some(handle) = self.clip {
+            self.link(handle, &event_ids).await;
+            return None;
+        }
+        // An open is due again: the clip it opens links these.
+        if self.pending_open {
+            self.pending_links.extend(event_ids);
+            let excess = self.pending_links.len().saturating_sub(PENDING_LINKS_MAX);
+            if excess > 0 {
+                warn!(
+                    target: LOG_TARGET,
+                    camera_id = self.cfg.camera_id,
+                    dropped = excess,
+                    "too many alert events wait for a clip to open; the oldest stay unlinked"
+                );
+                self.pending_links.drain(..excess);
+            }
+        }
+        self.last_open_error.clone()
     }
 
     async fn epoch_changed(&mut self, change: EpochChange) {

@@ -81,7 +81,7 @@ pub use recorder::{
     MAX_CLIP_DURATION_MS,
 };
 pub use sink_router::{
-    AlertClipScheduleGate, NoopAlertClipScheduleGate, NoopSinkRouter, SinkRouter,
+    AlertClipScheduleGate, NoopAlertClipScheduleGate, NoopSinkRouter, SinkRouter, CLOUD_SINK_PREFIX,
 };
 pub use source::{supervisor_frame_for, RTSP_SOURCE_FRAME_HEIGHT, RTSP_SOURCE_FRAME_WIDTH};
 pub use source::{FailingSource, FrameSource, FrameSourceError, VirtualSource};

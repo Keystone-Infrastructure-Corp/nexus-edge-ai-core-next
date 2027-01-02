@@ -306,7 +306,13 @@ the layout the replay tool reads. `score` joins the replay tool's reads CSV to `
 prints the exact share by day and by night, the confident wrong share over eligible passes and the
 difference in points from the Slice 0 line of `<data>/scorings.csv`; it takes its confidence
 threshold from `<data>/frozen.json`. A `--part test` scoring appends one line to `scorings.csv`
-(marked `replay` in the localiser column) and a second one needs `--reason`. The data folder is
+(marked `replay` in the localiser column) and a second one needs `--reason`. The replay tool also
+runs a plate-list gate with an empty list beside each pass and appends `decision_kind`
+(`read`, `hold_expired` or `track_end`), `decision_text`, `decision_ms` and `final_text` to
+`reads.csv`; with them `score` adds the wrong-read share at a list decision (the P-05 number, at
+most 2 %), the shares that ended without a read or whose decision text differs from the final one,
+and the largest `decision_ms` with the share at or under 2,000. Such a `--part test` scoring is
+marked `slice-4-exit` and has its own once-only rule; an older `reads.csv` scores as before. The data folder is
 private and lives outside the repository, and so does every path given:
 
 ```bash

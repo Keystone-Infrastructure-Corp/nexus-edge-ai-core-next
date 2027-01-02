@@ -46,6 +46,10 @@ use nexus_cloud_client::entitlements::EntitlementCache;
 use nexus_cloud_client::outbox::caps;
 use nexus_cloud_client::{build_alert_envelope, AlertProjection, TunnelOutbox};
 use nexus_cloud_protocol::v1::VerificationState;
+use nexus_pipeline::CLOUD_SINK_PREFIX;
+use nexus_rules::{
+    PlateListValue, PLATE_LIST_ID_KEY, PLATE_LIST_KEY, PLATE_LIST_LATE_KEY, PLATE_LIST_POSSIBLE_KEY,
+};
 use nexus_sinks::dispatcher::{DeliveryPolicy, DeliveryVerdict};
 use nexus_sinks::{AlertSink, SinkError, SinkId};
 use nexus_store::{OutboxRow, Store, SuppressionReason};
@@ -57,9 +61,6 @@ use crate::plate_links::PlateLinks;
 const CLOUD_SINK_KIND: &str = "cloud";
 /// `<name>` half of the reserved cloud sink id.
 const CLOUD_SINK_NAME: &str = "console";
-/// Sink-id prefix (`"cloud:"`) that [`CloudAwarePolicy`] uses to recognise
-/// cloud-destined outbox rows.
-pub const CLOUD_SINK_PREFIX: &str = "cloud:";
 
 /// How long `deliver()` waits for the cloud's `alert_ack` before treating
 /// the delivery as unconfirmed (→ `SinkError::Transient`, retried from the
@@ -177,6 +178,9 @@ const fn severity_to_u64(s: Severity) -> u64 {
 ///   the cloud UI does not render these fields (it links evidence via
 ///   entity sightings). A real alert-thumbnail feature is a deliberate
 ///   future scope spanning edge capture + cloud rendering.
+/// * The four `plate_list*` fields are what the rule evaluator put in the
+///   context (SPEC-255). A value the wire does not know is left out: it must
+///   not cost the alert.
 #[must_use]
 pub fn project_alert(event: &AlertEvent) -> AlertProjection {
     // Verify-opt-in rules stamp `context["verify"]=true` so the cloud VLM
@@ -191,6 +195,8 @@ pub fn project_alert(event: &AlertEvent) -> AlertProjection {
     } else {
         Some(VerificationState::Verified)
     };
+    let text = |key| event.context.get(key).and_then(serde_json::Value::as_str);
+    let is_true = |key| event.context.get(key)?.as_bool()?.then_some(true);
     AlertProjection {
         edge_event_id: event.event_id.to_string(),
         ts: event.captured_at,
@@ -211,6 +217,15 @@ pub fn project_alert(event: &AlertEvent) -> AlertProjection {
         alerted: None,
         // Set by `deliver` too, from the plate worker's links.
         plate_sighting_id: None,
+        plate_list: text(PLATE_LIST_KEY)
+            .and_then(PlateListValue::parse)
+            .filter(|v| *v != PlateListValue::Pending)
+            .map(|v| v.as_str().into()),
+        plate_list_id: text(PLATE_LIST_ID_KEY)
+            .and_then(|id| id.parse::<uuid::Uuid>().ok())
+            .map(|id| id.to_string()),
+        plate_list_possible: is_true(PLATE_LIST_POSSIBLE_KEY),
+        plate_list_late: is_true(PLATE_LIST_LATE_KEY),
         verification_state,
         trace_id: Some(event.trace_id.clone()).filter(|t| !t.is_empty()),
     }
@@ -372,6 +387,14 @@ impl AlertSink for CloudConsoleAlertSink {
                         .sighting_id(event.camera_id, track, event.captured_at)
                 })
                 .map(|id| id.to_string());
+        }
+        // SPEC-255: here for the same reason. An older cloud refuses the whole
+        // alert for a field it does not know.
+        if !self.outbox.supports(caps::PLATE_LIST_SYNC) {
+            projection.plate_list = None;
+            projection.plate_list_id = None;
+            projection.plate_list_possible = None;
+            projection.plate_list_late = None;
         }
         let (envelope, envelope_id) = build_alert_envelope(projection);
         // Register the pending-ack waiter BEFORE sending so a fast ack can't
@@ -961,11 +984,13 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn the_tag_is_read_after_the_snapshot_upload() {
+    async fn the_tags_are_read_after_the_snapshot_upload() {
         let dir = tempfile::tempdir().unwrap();
         let (links, _) = one_link();
-        let mut delivery = Delivery::new(links, &[ALERT_PLATE_SIGHTING_ID]);
-        let event = vehicle_event(7, 1, secs(6));
+        let mut delivery = Delivery::new(links, &[ALERT_PLATE_SIGHTING_ID, PLATE_LIST_SYNC]);
+        let event = listed_event(serde_json::json!({
+            "plate_list": "watch", "plate_list_id": LIST, "plate_list_possible": true,
+        }));
         std::fs::write(dir.path().join(format!("{}.jpg", event.event_id)), b"x").unwrap();
         delivery.sink.snapshots_dir = dir.path().to_path_buf();
         *delivery.sink.uploader_slot.write() = Some(Arc::new(ReconnectingUploader(
@@ -974,6 +999,168 @@ pub(crate) mod tests {
         )));
         let sent = delivery.send(&event).await;
         assert!(matches!(&sent.body, EnvelopeBody::Alert(p) if p.snapshot_blob_url.is_some()));
-        assert_eq!(plate_sighting_id(&sent), None);
+        assert_eq!(
+            added(&sent),
+            serde_json::json!({
+                "snapshot_blob_url": "https://acct.blob.core.windows.net/snapshots/x.jpg",
+            })
+        );
+    }
+
+    // ── SPEC-255: what the plate lists said of the alert's vehicle ──
+
+    use caps::PLATE_LIST_SYNC;
+
+    const LIST: &str = "0b9f6d2e-3c41-4a58-9d27-6f1e8a7c5b30";
+
+    /// Camera 7's track 1, which [`one_link`] has a sighting of, with
+    /// `context` beside what every event has.
+    fn listed_event(context: serde_json::Value) -> AlertEvent {
+        let mut event = vehicle_event(7, 1, secs(6));
+        event
+            .context
+            .extend(context.as_object().expect("an object").clone());
+        event
+    }
+
+    /// The payload's JSON without the keys every vehicle alert has, which must
+    /// all be there.
+    fn added(envelope: &Envelope) -> serde_json::Value {
+        let mut json = serde_json::to_value(envelope).unwrap();
+        let payload = json["payload"].as_object_mut().unwrap();
+        for key in [
+            "bbox",
+            "camera_id",
+            "confidence",
+            "edge_event_id",
+            "edge_rule_id",
+            "matched_label",
+            "severity",
+            "ts",
+            "verification_state",
+        ] {
+            assert!(payload.remove(key).is_some(), "{key}");
+        }
+        json["payload"].take()
+    }
+
+    #[tokio::test]
+    async fn an_alert_says_what_the_plate_lists_said() {
+        let delivery = Delivery::new(Arc::default(), &[PLATE_LIST_SYNC]);
+        for context in [
+            serde_json::json!({}),
+            serde_json::json!({"plate_list": "unlisted"}),
+            serde_json::json!({"plate_list": "unreadable"}),
+            serde_json::json!({"plate_list": "allow", "plate_list_id": LIST}),
+            serde_json::json!({
+                "plate_list": "watch", "plate_list_id": LIST, "plate_list_possible": true,
+            }),
+        ] {
+            let sent = delivery.send(&listed_event(context.clone())).await;
+            assert_eq!(added(&sent), context);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_late_alert_says_so_and_keeps_the_core_s_own_keys_on_the_core() {
+        let delivery = Delivery::new(Arc::default(), &[PLATE_LIST_SYNC]);
+        let event = listed_event(serde_json::json!({
+            "plate_list": "unlisted",
+            "plate_list_late": true,
+            "plate_list_supersedes": "0b9f6d2e-3c41-4a58-9d27-6f1e8a7c5b31",
+        }));
+        assert_eq!(
+            added(&delivery.send(&event).await),
+            serde_json::json!({"plate_list": "unlisted", "plate_list_late": true})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_plate_list_value_the_wire_does_not_know_is_left_out() {
+        let delivery = Delivery::new(Arc::default(), &[PLATE_LIST_SYNC]);
+        for (context, want) in [
+            (
+                serde_json::json!({"plate_list": "pending"}),
+                serde_json::json!({}),
+            ),
+            (
+                serde_json::json!({"plate_list": "ALLOW", "plate_list_id": "a list"}),
+                serde_json::json!({}),
+            ),
+            (
+                serde_json::json!({
+                    "plate_list": ["allow"], "plate_list_id": 7,
+                    "plate_list_possible": "true", "plate_list_late": 1,
+                }),
+                serde_json::json!({}),
+            ),
+            (
+                serde_json::json!({
+                    "plate_list": null, "plate_list_id": null,
+                    "plate_list_possible": false, "plate_list_late": false,
+                }),
+                serde_json::json!({}),
+            ),
+            // One bad value does not cost the others.
+            (
+                serde_json::json!({
+                    "plate_list": "watch", "plate_list_id": {}, "plate_list_possible": true,
+                }),
+                serde_json::json!({"plate_list": "watch", "plate_list_possible": true}),
+            ),
+        ] {
+            let sent = delivery.send(&listed_event(context.clone())).await;
+            assert_eq!(added(&sent), want, "{context}");
+        }
+    }
+
+    /// An older cloud refuses the whole alert for a field it does not know.
+    #[tokio::test]
+    async fn without_the_tag_no_plate_list_field_is_sent() {
+        let (links, id) = one_link();
+        let delivery = Delivery::new(links, &[ALERT_PLATE_SIGHTING_ID]);
+        let event = listed_event(serde_json::json!({
+            "plate_list": "watch", "plate_list_id": LIST,
+            "plate_list_possible": true, "plate_list_late": true,
+        }));
+        assert_eq!(
+            added(&delivery.send(&event).await),
+            serde_json::json!({"plate_sighting_id": id})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_suppressed_alert_is_sent_as_not_alerted_and_without_its_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let (links, id) = one_link();
+        let mut delivery = Delivery::new(links, &[ALERT_PLATE_SIGHTING_ID, PLATE_LIST_SYNC]);
+        let event = listed_event(serde_json::json!({
+            "plate_list_suppressed": true, "plate_list": "allow", "plate_list_id": LIST,
+        }));
+        let store = crate::alpr_worker::tests::test_store(dir.path()).await;
+        sqlx::query("INSERT INTO cameras (id, name, url, config_json) VALUES (7, 'c', '', '{}')")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        store
+            .record_event_and_enqueue_classified(&event, &["cloud:console"], false)
+            .await
+            .unwrap();
+        delivery.sink.store = Some(store);
+        std::fs::write(dir.path().join(format!("{}.jpg", event.event_id)), b"x").unwrap();
+        delivery.sink.snapshots_dir = dir.path().to_path_buf();
+        let seen = Arc::new(Mutex::new(None));
+        *delivery.sink.uploader_slot.write() =
+            Some(Arc::new(RecordingUploader { seen: seen.clone() }));
+        assert_eq!(
+            added(&delivery.send(&event).await),
+            serde_json::json!({
+                "alerted": false,
+                "plate_list": "allow",
+                "plate_list_id": LIST,
+                "plate_sighting_id": id,
+            })
+        );
+        assert_eq!(*seen.lock().unwrap(), None);
     }
 }

@@ -9,6 +9,13 @@ replay tool reads. `score` joins the replay tool's reads CSV (`pass_id,text,conf
     python tools/models/plate_replay.py score --data <data> --part dev|test --reads <reads.csv>
         --report <path> [--reason <text>]
 
+With the list-decision columns in the reads file (`decision_kind,decision_text,decision_ms,final_text`)
+`score` also reports, over eligible passes, the wrong share at a list decision (a `read` whose
+`decision_text` is not the label), the share that ended `hold_expired` or `track_end`, the share
+whose `decision_text` differs from `final_text`, the largest `decision_ms` and the share of passes
+with one at or under 2,000. A reads file without them scores as before. Such a test scoring is
+recorded as "slice-4-exit" instead of "replay", with its own once-only rule.
+
 A read counts as confident when its text is not empty and its confidence is at least the
 `min_confidence` of `<data>/frozen.json`. The difference in points is taken from the last Slice 0
 line of `<data>/scorings.csv`. A test scoring appends one line to `scorings.csv`, marked `replay`
@@ -26,6 +33,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plate-labeler"))
 MARK = "replay"
+MARK4 = "slice-4-exit"
+LIST = ("decision_kind", "decision_text", "decision_ms", "final_text")
 
 
 def frames(data, rows, fps, out):
@@ -60,15 +69,33 @@ def frames(data, rows, fps, out):
     return total
 
 
+def list_decision(eligible, reads):
+    """The four list-decision numbers over the eligible passes. A pass with no row in `reads` ended `track_end`."""
+    import plate_eval as pe
+    import plates
+
+    end = ("", "", "", "")
+    d = [(r, reads[r["pass_id"]][2] if r["pass_id"] in reads else end) for r in eligible]
+    ms = [int(m) for _, (_, _, m, _) in d if m != ""]
+    n = len(d)
+    return {"wrong": pe.rate(sum(k == "read" and plates.normalize(t) != plates.normalize(r["plate"])
+                                 for r, (k, t, _, _) in d), n),
+            "unreadable": pe.rate(sum(k != "read" for _, (k, _, _, _) in d), n),
+            "differs": pe.rate(sum(plates.normalize(t) != plates.normalize(f) for _, (_, t, _, f) in d), n),
+            "max_ms": max(ms, default=None),
+            "within_2s": pe.rate(sum(m <= 2000 for m in ms), len(ms))}
+
+
 def score(rows, reads, min_conf):
-    """Report of the pass rows of one part against `reads`, a dict pass_id -> (text, confidence)."""
+    """Report of the pass rows of one part against `reads`, a dict pass_id -> (text, confidence, list columns
+    or None when the file has none)."""
     import plate_eval as pe
     import plates
 
     eligible = [r for r in rows if r.get("readable") == "1" and plates.normalize(r.get("plate"))]
     outcomes = []
     for row in eligible:
-        text, conf = reads.get(row["pass_id"], ("", 0.0))
+        text, conf = reads.get(row["pass_id"], ("", 0.0))[:2]
         if not text or conf < min_conf:
             outcome = "no_read"
         else:
@@ -80,9 +107,12 @@ def score(rows, reads, min_conf):
         return {"exact": pe.rate(sum(o == "exact" for _, o in group), n),
                 "wrong": pe.rate(sum(o == "wrong" for _, o in group), n)}
 
-    return {"eligible": len(eligible), "all": rates(outcomes),
-            "day": rates([o for o in outcomes if o[0] == "day"]),
-            "night": rates([o for o in outcomes if o[0] == "night"])}
+    report = {"eligible": len(eligible), "all": rates(outcomes),
+              "day": rates([o for o in outcomes if o[0] == "day"]),
+              "night": rates([o for o in outcomes if o[0] == "night"])}
+    if any(v[2] is not None for v in reads.values()):
+        report["list_decision"] = list_decision(eligible, reads)
+    return report
 
 
 def read_reads(path):
@@ -91,7 +121,8 @@ def read_reads(path):
         for r in csv.DictReader(f):
             if r["pass_id"] in reads:
                 raise SystemExit(f"pass {r['pass_id']} appears twice in the reads file")
-            reads[r["pass_id"]] = (r["text"], float(r["confidence"]))
+            listed = tuple(r[c] for c in LIST) if all(c in r for c in LIST) else None
+            reads[r["pass_id"]] = (r["text"], float(r["confidence"]), listed)
     return reads
 
 
@@ -144,10 +175,12 @@ def main(argv=None):
     frozen = json.loads(frozen_path.read_text())
     scorings = data / "scorings.csv"
     old = plates.read_rows(scorings)[1]
-    if args.part == "test" and any(r["localiser_sha256"] == MARK for r in old) and not args.reason:
+    reads = read_reads(reads_path)
+    mark = MARK4 if any(v[2] is not None for v in reads.values()) else MARK
+    if args.part == "test" and any(r["localiser_sha256"] == mark for r in old) and not args.reason:
         raise SystemExit("refusing: a replay test scoring is already recorded; give --reason to record another")
-    slice0 = [r for r in old if r["localiser_sha256"] != MARK]
-    report = score(rows, read_reads(reads_path), frozen["min_confidence"])
+    slice0 = [r for r in old if r["localiser_sha256"] not in (MARK, MARK4)]
+    report = score(rows, reads, frozen["min_confidence"])
     report["points_vs_slice0"] = points(report, slice0[-1]) if slice0 else None
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     report.update(part=args.part, min_confidence=frozen["min_confidence"], date=now)
@@ -156,6 +189,15 @@ def main(argv=None):
         print(line(f"exact {key}", report[key]["exact"]))
     print(line("confident wrong (eligible passes)", report["all"]["wrong"]))
     print(f"difference from Slice 0, points: {report['points_vs_slice0']}")
+    if "list_decision" not in report:
+        print("the list-decision numbers are not in the reads file")
+    else:
+        ld = report["list_decision"]
+        print(line("wrong read at a list decision (eligible passes)", ld["wrong"]))
+        print(line("ended hold_expired or track_end", ld["unreadable"]))
+        print(line("decision text differs from final text", ld["differs"]))
+        print(f"largest decision_ms: {ld['max_ms']}")
+        print(line("decided within 2000 ms", ld["within_2s"]))
 
     if args.part == "test":
         def exact(k):
@@ -170,7 +212,7 @@ def main(argv=None):
             w = csv.writer(f)
             if new:
                 w.writerow(SCORINGS)
-            w.writerow([now, MARK, reads_sha, args.reason or "", frozen["threshold_px"], frozen["min_confidence"],
+            w.writerow([now, mark, reads_sha, args.reason or "", frozen["threshold_px"], frozen["min_confidence"],
                         frozen["fps"], report["eligible"], exact("all"), exact("day"), exact("night"), report_path])
 
 

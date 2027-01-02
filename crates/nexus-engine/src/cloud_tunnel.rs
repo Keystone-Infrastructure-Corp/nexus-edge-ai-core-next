@@ -149,6 +149,7 @@ pub fn spawn_tunnel(
     watermark: StorageWatermarkHandle,
     alpr: crate::alpr_worker::AlprHandle,
     plate_key: Arc<crate::plate_key::PlateKeyStore>,
+    plate_lists: Arc<crate::plate_list_store::PlateListStore>,
     plate_uplink: Arc<crate::plate_uplink::PlateUplink>,
     field_crops: Arc<crate::field_crops::FieldCrops>,
 ) -> (oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
@@ -184,6 +185,7 @@ pub fn spawn_tunnel(
             &store,
             &enrollment_changed,
             &plate_key,
+            &plate_lists,
             &mut rx,
             ENROLLMENT_POLL_INTERVAL,
         )
@@ -237,6 +239,7 @@ pub fn spawn_tunnel(
             liveness,
             watermark,
             plate_key,
+            plate_lists,
             plate_uplink,
             rx,
         )
@@ -649,6 +652,7 @@ async fn run(
     liveness: Arc<crate::cloud_liveness::TunnelLiveness>,
     watermark: StorageWatermarkHandle,
     plate_key: Arc<crate::plate_key::PlateKeyStore>,
+    plate_lists: Arc<crate::plate_list_store::PlateListStore>,
     plate_uplink: Arc<crate::plate_uplink::PlateUplink>,
     mut shutdown: oneshot::Receiver<()>,
 ) {
@@ -718,6 +722,7 @@ async fn run(
                     &webrtc,
                     &cloud_outbox,
                     &plate_key,
+                    &plate_lists,
                 );
                 let dispatch = pump_rpc_dispatch(
                     &*conn,
@@ -733,6 +738,7 @@ async fn run(
                     &remote_shell,
                     &liveness,
                     &plate_key,
+                    &plate_lists,
                     &plate_uplink,
                 );
                 let storage_events = pump_storage_events(&*conn, &watermark);
@@ -914,6 +920,7 @@ async fn pump_rpc_dispatch<H: TunnelHandle>(
     remote_shell: &Arc<crate::remote_shell::RemoteShellManager>,
     liveness: &crate::cloud_liveness::TunnelLiveness,
     plate_key: &crate::plate_key::PlateKeyStore,
+    plate_lists: &Arc<crate::plate_list_store::PlateListStore>,
     plate_uplink: &crate::plate_uplink::PlateUplink,
 ) {
     let Some(mut rx) = inbound else {
@@ -1170,6 +1177,13 @@ async fn pump_rpc_dispatch<H: TunnelHandle>(
                 Ok(()) => info!(core_id = %core_id, version = p.key_version, "plate key installed"),
                 Err(e) => warn!(core_id = %core_id, error = %e, "plate key update refused"),
             },
+            // Never log the payload: its URL is a credential. A cloud whose
+            // enrolment has ended has no say in the lists any more.
+            EnvelopeBody::PlateListSync(p) => {
+                if plate_key.takes_keys() {
+                    tokio::spawn(plate_lists.apply(p));
+                }
+            }
             EnvelopeBody::PlateSightingBatchAck(ack) => {
                 let matched = env
                     .meta
@@ -1449,7 +1463,8 @@ pub(crate) fn heartbeat_caps(
 
 /// [`heartbeat_caps`] and `alpr`, which says the plate pipeline runs: both
 /// plate models loaded and not a Hailo profile (SPEC-252), and with it
-/// `alpr_live`, which says the core can spool live sightings (SPEC-253).
+/// `alpr_live`, which says the core can spool live sightings (SPEC-253), and
+/// `plate_list_sync`, which says it takes plate lists (SPEC-255).
 /// `detector_small_v1` says this core can run the small detector at its
 /// default shape (SPEC-289).
 fn heartbeat_caps_with_runtime(
@@ -1461,7 +1476,8 @@ fn heartbeat_caps_with_runtime(
 ) -> Vec<String> {
     let mut caps = heartbeat_caps(hd_transport, talkdown_hw_volume, talkdown_tts);
     if alpr {
-        caps.extend(["alpr".to_string(), "alpr_live".to_string()]);
+        let plate_list_sync = nexus_cloud_client::outbox::caps::PLATE_LIST_SYNC;
+        caps.extend(["alpr", "alpr_live", plate_list_sync].map(String::from));
     }
     caps.extend(detector_small.then(|| "detector_small_v1".to_string()));
     caps
@@ -1515,6 +1531,7 @@ async fn pump_heartbeats<H: TunnelHandle>(
     webrtc: &crate::webrtc_bridge::WebRtcBridge,
     outbox: &nexus_cloud_client::TunnelOutbox,
     plate_key: &crate::plate_key::PlateKeyStore,
+    plate_lists: &crate::plate_list_store::PlateListStore,
 ) {
     // Reaching this function at all means the WSS handshake and the mTLS
     // client-certificate check both succeeded.
@@ -1611,6 +1628,13 @@ async fn pump_heartbeats<H: TunnelHandle>(
                     &alpr_modes,
                     plate_key,
                 ),
+                // SPEC-255: only to a cloud that reads it, in this session;
+                // `Some(0)` asks for the list. Nothing once the tunnel's
+                // enrolment has ended.
+                plate_list_version: (outbox
+                    .supports(nexus_cloud_client::outbox::caps::PLATE_LIST_SYNC)
+                    && plate_key.takes_keys())
+                .then(|| plate_lists.version()),
                 queued_alerts,
                 release,
                 health,
@@ -3091,13 +3115,14 @@ mod health_tests {
     }
 
     /// SPEC-253 — `alpr_live` exactly when `alpr`: the cloud allows live
-    /// only on a core that reports it.
+    /// only on a core that reports it. SPEC-255 — `plate_list_sync` with it.
     #[test]
-    fn alpr_live_is_advertised_exactly_when_alpr_is() {
+    fn alpr_live_and_plate_list_sync_are_advertised_exactly_when_alpr_is() {
         for alpr in [true, false] {
             let caps = heartbeat_caps_with_runtime(None, false, false, alpr, false);
             let has = |tag: &str| caps.contains(&tag.to_string());
             assert_eq!((has("alpr"), has("alpr_live")), (alpr, alpr));
+            assert_eq!(has("plate_list_sync"), alpr);
         }
     }
 
@@ -4646,6 +4671,12 @@ mod heartbeat_ack_tests {
         crate::plate_key::PlateKeyStore::load(std::path::Path::new("/nonexistent-state-dir"))
     }
 
+    fn no_plate_lists() -> Arc<crate::plate_list_store::PlateListStore> {
+        Arc::new(crate::plate_list_store::PlateListStore::new(
+            std::path::Path::new("/nonexistent-state-dir"),
+        ))
+    }
+
     fn no_plate_uplink() -> crate::plate_uplink::PlateUplink {
         crate::plate_uplink::PlateUplink::default()
     }
@@ -4707,6 +4738,7 @@ mod heartbeat_ack_tests {
             webrtc,
             &TunnelOutbox::new(),
             &no_plate_key(),
+            &no_plate_lists(),
         )
         .await;
         let sent = tunnel.sent.lock();
@@ -4747,6 +4779,7 @@ mod heartbeat_ack_tests {
             &crate::webrtc_bridge::WebRtcBridge::disabled(),
             &TunnelOutbox::new(),
             &no_plate_key(),
+            &no_plate_lists(),
         )
         .await;
         let sent = tunnel.sent.lock();
@@ -4783,6 +4816,7 @@ mod heartbeat_ack_tests {
             &crate::webrtc_bridge::WebRtcBridge::disabled(),
             &TunnelOutbox::new(),
             &no_plate_key(),
+            &no_plate_lists(),
         )
         .await;
         let sent = tunnel.sent.lock();
@@ -4843,6 +4877,7 @@ mod heartbeat_ack_tests {
             &crate::webrtc_bridge::WebRtcBridge::disabled(),
             &TunnelOutbox::new(),
             &no_plate_key(),
+            &no_plate_lists(),
         )
         .await;
         let sent = tunnel.sent.lock();
@@ -5132,6 +5167,7 @@ mod heartbeat_ack_tests {
 
         let outbox = TunnelOutbox::new();
         let plate_key = no_plate_key();
+        let plate_lists = no_plate_lists();
         let pump = pump_heartbeats(
             &tunnel,
             "core-1",
@@ -5142,6 +5178,7 @@ mod heartbeat_ack_tests {
             &webrtc,
             &outbox,
             &plate_key,
+            &plate_lists,
         );
         tokio::pin!(pump);
         // Poll for the condition rather than paying a fixed wait: the pump
@@ -5242,6 +5279,7 @@ mod heartbeat_ack_tests {
 
             let outbox = TunnelOutbox::new();
             let plate_key = no_plate_key();
+            let plate_lists = no_plate_lists();
             let pump = pump_heartbeats(
                 &tunnel,
                 "core-1",
@@ -5252,6 +5290,7 @@ mod heartbeat_ack_tests {
                 &webrtc,
                 &outbox,
                 &plate_key,
+                &plate_lists,
             );
             tokio::pin!(pump);
             let sent = tokio::time::timeout(Duration::from_secs(5), async {
@@ -5372,6 +5411,7 @@ mod heartbeat_ack_tests {
             &remote_shell,
             &liveness,
             &no_plate_key(),
+            &no_plate_lists(),
             &no_plate_uplink(),
         )
         .await;
@@ -5444,6 +5484,7 @@ mod heartbeat_ack_tests {
                 &remote_shell,
                 &TunnelLiveness::new(),
                 &no_plate_key(),
+                &no_plate_lists(),
                 &no_plate_uplink(),
             )
             .await;
@@ -5595,6 +5636,7 @@ mod heartbeat_ack_tests {
             &remote_shell,
             liveness,
             &no_plate_key(),
+            &no_plate_lists(),
             &no_plate_uplink(),
         )
         .await;
@@ -6160,6 +6202,194 @@ mod heartbeat_ack_tests {
         assert_eq!(heartbeat_plate_key_version(true, &[Live], &plate_key), None);
     }
 
+    /// The `plate_list_version` of the next heartbeat over `outbox`.
+    async fn next_plate_list_version(
+        outbox: &TunnelOutbox,
+        plate_key: &crate::plate_key::PlateKeyStore,
+        plate_lists: &crate::plate_list_store::PlateListStore,
+    ) -> Option<u64> {
+        let (store, dir) = test_store().await;
+        let health = EngineHealth::with_real_recorder(
+            false,
+            Arc::new(nexus_pipeline::StubClipRecorder::new(
+                store.clone(),
+                dir.path().join("clips"),
+            )),
+            store.clone(),
+            live_view_manager(),
+            crate::reconciler::HandleMap::default(),
+        );
+        let tunnel = FirstEnvelopeTunnel::default();
+        pump_heartbeats(
+            &tunnel,
+            "core-1",
+            store,
+            &TunnelLiveness::new(),
+            &FrameStatsRegistry::new(),
+            &health,
+            &crate::webrtc_bridge::WebRtcBridge::disabled(),
+            outbox,
+            plate_key,
+            plate_lists,
+        )
+        .await;
+        let sent = tunnel.sent.lock();
+        match &sent[0].body {
+            EnvelopeBody::Heartbeat(h) => h.plate_list_version,
+            other => panic!("expected a heartbeat, got {other:?}"),
+        }
+    }
+
+    /// SPEC-255 — `plate_list_version` goes only to a cloud that advertised
+    /// the tag in this session, and 0 asks it for the list.
+    #[tokio::test]
+    async fn the_heartbeat_reports_the_plate_list_version_only_to_a_cloud_that_reads_it() {
+        use crate::plate_list_store::tests::{enrolled, list, put_file};
+        let dir = tempfile::tempdir().unwrap();
+        let keys = crate::plate_key::PlateKeyStore::load(dir.path());
+        let none = crate::plate_list_store::PlateListStore::new(dir.path());
+        none.begin_enrolment(enrolled(1));
+        put_file(dir.path(), enrolled(1), &list(7, 2));
+        let held = crate::plate_list_store::PlateListStore::new(dir.path());
+        held.begin_enrolment(enrolled(1));
+
+        let outbox = TunnelOutbox::new();
+        let tag = ["plate_list_sync".to_string()];
+        outbox.set_handle(Some(Arc::new(HalfOpenTunnel::default())));
+        outbox.update_caps(Some(&["plate_sighting_batch".to_string()]));
+        assert_eq!(next_plate_list_version(&outbox, &keys, &held).await, None);
+        outbox.update_caps(Some(&tag));
+        assert_eq!(
+            next_plate_list_version(&outbox, &keys, &none).await,
+            Some(0)
+        );
+        assert_eq!(
+            next_plate_list_version(&outbox, &keys, &held).await,
+            Some(7)
+        );
+        // The next session can be with a gateway that rejects the field.
+        outbox.set_handle(None);
+        outbox.set_handle(Some(Arc::new(HalfOpenTunnel::default())));
+        assert_eq!(next_plate_list_version(&outbox, &keys, &held).await, None);
+        // The tunnel outlives the enrolment, whose cloud gets nothing more.
+        outbox.update_caps(Some(&tag));
+        keys.remove().unwrap();
+        assert_eq!(next_plate_list_version(&outbox, &keys, &held).await, None);
+    }
+
+    /// Runs the dispatch on `rx` with these plate stores.
+    async fn dispatch_plates(
+        rx: mpsc::Receiver<Envelope>,
+        outbox: &Arc<TunnelOutbox>,
+        plate_key: &crate::plate_key::PlateKeyStore,
+        plate_lists: &Arc<crate::plate_list_store::PlateListStore>,
+    ) {
+        let (store, _dir) = test_store().await;
+        let remote_shell = Arc::new(crate::remote_shell::RemoteShellManager::new(
+            Arc::new(crate::remote_shell::RemoteAccess::new(
+                nexus_config::RemoteAccessConfig::default(),
+                false,
+            )),
+            nexus_cloud_client::tunnel::TunnelClient::new(
+                "wss://cloud.invalid/v1/tunnel",
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
+            None,
+            Arc::clone(outbox),
+        ));
+        pump_rpc_dispatch(
+            &HalfOpenTunnel::default(),
+            Some(rx),
+            None,
+            "core-1",
+            outbox,
+            &Arc::new(nexus_cloud_client::entitlements::EntitlementCache::new()),
+            &Arc::new(crate::cloud_alert_sink::PendingAckRegistry::new()),
+            &store,
+            &live_view_manager(),
+            &crate::webrtc_bridge::WebRtcBridge::disabled(),
+            &remote_shell,
+            &TunnelLiveness::new(),
+            plate_key,
+            plate_lists,
+            &no_plate_uplink(),
+        )
+        .await;
+    }
+
+    fn capabilities_ack(tag: &str) -> Envelope {
+        use nexus_cloud_protocol::v1::HeartbeatAckPayload;
+        test_envelope(EnvelopeBody::HeartbeatAck(HeartbeatAckPayload {
+            cert_rotate: None,
+            cloud_capabilities: Some(vec![tag.into()]),
+            server_ts: Utc::now().to_rfc3339(),
+            talkdown_auto_allowed: None,
+        }))
+    }
+
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("never came: {what}"));
+    }
+
+    /// SPEC-255 — the dispatch goes on while a plate list downloads.
+    #[tokio::test]
+    async fn a_heartbeat_ack_is_handled_while_a_plate_list_downloads() {
+        use crate::plate_list_store::tests::{enrolled, held_open, list, message};
+        let (server, asked, go) = held_open();
+        let dir = tempfile::tempdir().unwrap();
+        let keys = crate::plate_key::PlateKeyStore::load(dir.path());
+        let lists = crate::plate_list_store::PlateListStore::trusting(dir.path(), &server);
+        lists.begin_enrolment(enrolled(1));
+        let outbox = Arc::new(TunnelOutbox::new());
+        let (tx, rx) = mpsc::channel(4);
+        let sync = message(format!("{}/3", server.base), &list(3, 2), 3);
+        let test = async {
+            tx.send(test_envelope(EnvelopeBody::PlateListSync(sync)))
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(10), asked.notified())
+                .await
+                .expect("the download starts");
+            tx.send(capabilities_ack("seen-meanwhile")).await.unwrap();
+            until("the ack", || outbox.supports("seen-meanwhile")).await;
+            assert_eq!(lists.version(), 0);
+            go.notify_one();
+            until("the list", || lists.version() == 3).await;
+            drop(tx);
+        };
+        tokio::join!(dispatch_plates(rx, &outbox, &keys, &lists), test);
+    }
+
+    /// SPEC-255 — the tunnel outlives the enrolment it runs on, and its cloud
+    /// would send the old org's list again.
+    #[tokio::test]
+    async fn a_plate_list_of_an_ended_enrolment_is_ignored() {
+        use crate::plate_list_store::tests::{enrolled, held_open, list, message};
+        let (server, asked, _go) = held_open();
+        let dir = tempfile::tempdir().unwrap();
+        let keys = crate::plate_key::PlateKeyStore::load(dir.path());
+        let lists = crate::plate_list_store::PlateListStore::trusting(dir.path(), &server);
+        lists.begin_enrolment(enrolled(1));
+        keys.remove().unwrap();
+        let (tx, rx) = mpsc::channel(4);
+        let sync = message(format!("{}/3", server.base), &list(3, 2), 3);
+        tx.send(test_envelope(EnvelopeBody::PlateListSync(sync)))
+            .await
+            .unwrap();
+        drop(tx);
+        dispatch_plates(rx, &Arc::new(TunnelOutbox::new()), &keys, &lists).await;
+        let wait = Duration::from_millis(500);
+        assert!(tokio::time::timeout(wait, asked.notified()).await.is_err());
+    }
+
     #[derive(Clone, Default)]
     struct LogBuffer(Arc<parking_lot::Mutex<Vec<u8>>>);
 
@@ -6245,6 +6475,7 @@ mod heartbeat_ack_tests {
             &remote_shell,
             &TunnelLiveness::new(),
             &plate_key,
+            &no_plate_lists(),
             &no_plate_uplink(),
         )
         .await;
@@ -6341,6 +6572,7 @@ mod heartbeat_ack_tests {
             &remote_shell,
             &TunnelLiveness::new(),
             &no_plate_key(),
+            &no_plate_lists(),
             &uplink,
         )
         .await;
@@ -6369,11 +6601,13 @@ mod heartbeat_ack_tests {
 /// restart — that CLI is a separate process writing the same SQLite store,
 /// so it has no way to signal this process's `Notify` (BUG-201).
 ///
-/// With the row, `plate_key` takes keys again: they are this org's.
+/// With the row, `plate_key` takes keys again, and `plate_lists` lists: they
+/// are this org's.
 async fn wait_for_enrollment(
     store: &Store,
     enrollment_changed: &Notify,
     plate_key: &crate::plate_key::PlateKeyStore,
+    plate_lists: &crate::plate_list_store::PlateListStore,
     rx: &mut oneshot::Receiver<()>,
     poll_interval: Duration,
 ) -> Option<CloudEnrollment> {
@@ -6384,6 +6618,7 @@ async fn wait_for_enrollment(
         let row = store.get_cloud_enrollment().await;
         if let Ok(Some(e)) = &row {
             plate_key.begin_enrolment(e.enrolled_at);
+            plate_lists.begin_enrolment(e.enrolled_at);
         }
         drop(changing);
         match row {
@@ -6533,11 +6768,13 @@ mod enrollment_wait_tests {
         let keys = Arc::new(crate::plate_key::PlateKeyStore::load(_tmp.path()));
         keys.remove().unwrap();
         let waiter_keys = Arc::clone(&keys);
+        let waiter_lists = crate::plate_list_store::PlateListStore::new(_tmp.path());
         let waiter = tokio::spawn(async move {
             wait_for_enrollment(
                 &waiter_store,
                 &waiter_notify,
                 &waiter_keys,
+                &waiter_lists,
                 &mut rx,
                 Duration::from_millis(25),
             )
@@ -6581,7 +6818,10 @@ mod enrollment_wait_tests {
         let notify = Notify::new();
         let (_tx, mut rx) = oneshot::channel::<()>();
         let poll = Duration::from_millis(25);
-        let mut waiter = std::pin::pin!(wait_for_enrollment(&store, &notify, &keys, &mut rx, poll));
+        let lists = crate::plate_list_store::PlateListStore::new(tmp.path());
+        let mut waiter = std::pin::pin!(wait_for_enrollment(
+            &store, &notify, &keys, &lists, &mut rx, poll
+        ));
         let wait = Duration::from_millis(500);
         let un_enrolment = keys.changing.lock().await;
         keys.remove().unwrap();
@@ -6590,6 +6830,32 @@ mod enrollment_wait_tests {
         drop(un_enrolment);
         assert!(tokio::time::timeout(wait, &mut waiter).await.is_err());
         assert!(!keys.takes_keys());
+    }
+
+    /// SPEC-255: with the row, the plate lists of its enrolment are in force,
+    /// and those of another one are gone.
+    #[tokio::test]
+    async fn the_wait_starts_the_plate_lists_on_the_enrolment_it_finds() {
+        use crate::plate_list_store::tests::{list, put_file};
+        for (stored_later, version) in [(0, 4), (1, 0)] {
+            let (store, tmp) = fresh_store().await;
+            store
+                .set_cloud_enrollment(&sample_enrollment())
+                .await
+                .unwrap();
+            let row = store.get_cloud_enrollment().await.unwrap().unwrap();
+            let file_of = row.enrolled_at - chrono::TimeDelta::milliseconds(stored_later);
+            put_file(tmp.path(), file_of, &list(4, 2));
+            let keys = crate::plate_key::PlateKeyStore::load(tmp.path());
+            let lists = crate::plate_list_store::PlateListStore::new(tmp.path());
+            let (_tx, mut rx) = oneshot::channel::<()>();
+            let poll = Duration::from_millis(25);
+            wait_for_enrollment(&store, &Notify::new(), &keys, &lists, &mut rx, poll)
+                .await
+                .expect("the row is there");
+            assert_eq!(lists.version(), version);
+            assert_eq!(tmp.path().join("plate-list.json").exists(), version > 0);
+        }
     }
 
     /// The shutdown arm must still win while unenrolled: a task parked on
@@ -6607,11 +6873,13 @@ mod enrollment_wait_tests {
         let keys = Arc::new(crate::plate_key::PlateKeyStore::load(_tmp.path()));
         keys.remove().unwrap();
         let waiter_keys = Arc::clone(&keys);
+        let waiter_lists = crate::plate_list_store::PlateListStore::new(_tmp.path());
         let waiter = tokio::spawn(async move {
             wait_for_enrollment(
                 &waiter_store,
                 &waiter_notify,
                 &waiter_keys,
+                &waiter_lists,
                 &mut rx,
                 Duration::from_secs(3600),
             )

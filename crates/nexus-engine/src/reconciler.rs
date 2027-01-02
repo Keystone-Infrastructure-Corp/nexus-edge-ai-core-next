@@ -47,7 +47,7 @@ use futures::StreamExt;
 use nexus_bus::{topic, Bus, BusExt};
 use nexus_config::TrackerConfig;
 use nexus_config::{
-    AnnotatorConfig, CameraBehavior, CameraConfig, ClipsConfig, EffectiveTiling,
+    AlprMode, AnnotatorConfig, CameraBehavior, CameraConfig, ClipsConfig, EffectiveTiling,
     StaticObjectConfig, ZoneConfig,
 };
 use nexus_inference::InferenceRouter;
@@ -884,6 +884,31 @@ async fn reconcile(args: &ReconcilerArgs) -> anyhow::Result<()> {
 /// bounded by this, waits for them and finalizes any clip still registered;
 /// a camera not drained within it stays stopping.
 const SUPERVISOR_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// How long [`stop_live_cameras`] holds up the engine's shutdown.
+const LIVE_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// SPEC-255: asks the supervisors of cameras that read plates to stop on their
+/// own, and waits for all of them together, before shutdown aborts every one.
+/// An abort would lose the alert of a vehicle that still waits for its plate.
+pub async fn stop_live_cameras(handles: &HandleMap) {
+    let live: Vec<_> = handles
+        .lock()
+        .values()
+        .filter(|entry| entry.key.behavior.alpr_mode == AlprMode::Live)
+        .map(|entry| entry.stop.clone())
+        .collect();
+    for stop in &live {
+        stop.send_replace(true);
+    }
+    let stopped = futures::future::join_all(live.iter().map(|stop| stop.closed()));
+    if tokio::time::timeout(LIVE_STOP_TIMEOUT, stopped)
+        .await
+        .is_err()
+    {
+        warn!("shutdown: a camera that reads plates did not stop within 1s; aborting it");
+    }
+}
 
 /// Whether the camera's supervisor has ended, the recorder work it left is
 /// done and its camera was torn down. `false` means the camera is still
@@ -5029,8 +5054,17 @@ mod tests {
         args: &ReconcilerArgs,
         detector: Arc<dyn nexus_inference::Detector>,
     ) -> nexus_pipeline::CameraHandle {
+        spawn_cam_with_detector(args, cam(None), detector)
+    }
+
+    fn spawn_cam_with_detector(
+        args: &ReconcilerArgs,
+        cam: CameraConfig,
+        detector: Arc<dyn nexus_inference::Detector>,
+    ) -> nexus_pipeline::CameraHandle {
+        let tiling = cam.behavior.effective_tiling(512, "mock");
         nexus_pipeline::spawn_camera(
-            cam(None),
+            cam,
             detector,
             None,
             Arc::from(nexus_tracker::build_tracker(&args.tracker_cfg)),
@@ -5048,7 +5082,7 @@ mod tests {
             args.static_clear.clone(),
             512,
             288,
-            cam(None).behavior.effective_tiling(512, "mock"),
+            tiling,
             args.sighting_hook.clone(),
             args.sighting_cfg,
             Vec::new(),
@@ -5057,6 +5091,167 @@ mod tests {
             args.sink_router.clone(),
             args.alert_clip_schedule_gate.clone(),
         )
+    }
+
+    /// A vehicle that stays where it is.
+    struct ParkedCar;
+
+    #[async_trait::async_trait]
+    impl nexus_inference::Detector for ParkedCar {
+        async fn detect(
+            &self,
+            _frame: &nexus_types::Frame,
+            _prompts: &[String],
+        ) -> Result<Vec<nexus_types::Detection>, nexus_inference::InferenceError> {
+            Ok(vec![nexus_types::Detection {
+                label: "vehicle.car".into(),
+                confidence: 0.9,
+                bbox: nexus_types::BBox {
+                    x1: 100.0,
+                    y1: 100.0,
+                    x2: 200.0,
+                    y2: 180.0,
+                },
+                attributes: Default::default(),
+            }])
+        }
+
+        fn name(&self) -> &'static str {
+            "parked car"
+        }
+    }
+
+    fn cam_in(id: CameraId, mode: AlprMode) -> CameraConfig {
+        let mut cam = cam_with_id(id);
+        cam.behavior.alpr_mode = mode;
+        cam
+    }
+
+    /// The map entry of a supervisor the test made itself.
+    fn entry_for(
+        args: &ReconcilerArgs,
+        cam: &CameraConfig,
+        task: JoinHandle<()>,
+        stop: tokio::sync::watch::Sender<bool>,
+    ) -> RunningCameraEntry {
+        RunningCameraEntry {
+            task: Arc::new(task),
+            stop: Arc::new(stop),
+            key: EntryKey::wanted(args, cam),
+            sessions: Sessions {
+                main_pending: None,
+                analysis: None,
+            },
+            zone_generation: 0,
+            parking_generation: 0,
+            recording: nexus_pipeline::recording_controller::RecordingControl {
+                tx: tokio::sync::mpsc::channel(1).0,
+                generation: 0,
+            },
+        }
+    }
+
+    /// SPEC-255: the real supervisor of a live camera, whose vehicle still
+    /// waits for its plate when the engine is shut down.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_records_the_alert_of_a_vehicle_that_waits_for_its_plate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let recorder = ScriptedRecorder::new(&[(7, SourceScript::NeverEnds)]);
+        let live = cam_in(7, AlprMode::Live);
+        let mut args = reconciler_args(recorder, dir.path(), std::slice::from_ref(&live)).await;
+        let rule: nexus_config::RuleConfig = serde_json::from_value(serde_json::json!({
+            "id": "gate",
+            "name": "Gate",
+            "when": "object.attributes['plate_list'] != 'allow'",
+            "severity": "low",
+            "min_track_age_ms": 0,
+            "consecutive_frames": 1,
+        }))
+        .expect("rule");
+        args.evaluator = Arc::new(
+            RuleEvaluator::new(&nexus_config::RulesConfig::default(), &[rule]).expect("rules"),
+        );
+        let mut frames = args
+            .bus
+            .subscribe_raw(topic::FRAME_METADATA)
+            .await
+            .expect("subscribe");
+        let handle = spawn_cam_with_detector(&args, live.clone(), Arc::new(ParkedCar));
+        let entry = entry_for(&args, &live, handle.task, handle.stop);
+        args.handles.lock().insert(7, entry);
+        for _ in 0..3 {
+            let seen = tokio::time::timeout(std::time::Duration::from_secs(10), frames.next());
+            let seen = seen.await.expect("a frame").expect("open").expect("frame");
+            assert_eq!(seen["objects"][0]["attributes"]["plate_list"], "pending");
+        }
+        let alerted = || async {
+            let events = args.store.list_recent_events_with_alerted(10, None).await;
+            let alerted = events
+                .expect("events")
+                .into_iter()
+                .map(|(_, alerted)| alerted);
+            alerted.collect::<Vec<_>>()
+        };
+        assert!(alerted().await.is_empty(), "precondition: nothing decided");
+
+        stop_live_cameras(&args.handles).await;
+        abort_all(&args.handles);
+
+        assert_eq!(alerted().await, [true]);
+    }
+
+    /// `main` cannot run in a test, so its order is read from the source, as in
+    /// [`the_boot_path_registers_analysis_sessions`].
+    #[test]
+    fn shutdown_stops_the_live_cameras_before_it_aborts_every_supervisor() {
+        let main_rs = include_str!("main.rs");
+        let at = |needle: &str| {
+            assert_eq!(main_rs.matches(needle).count(), 1, "`{needle}` in main.rs");
+            main_rs.find(needle)
+        };
+        assert!(at("stop_live_cameras(&running).await;") < at("entry.task.abort();"));
+        assert!(at("reconciler_handle.await;") < at("stop_live_cameras(&running).await;"));
+    }
+
+    /// Two that hang cost one wait together, and a camera that does not read
+    /// plates is not asked at all.
+    #[tokio::test]
+    async fn shutdown_waits_one_second_at_most_and_only_for_live_cameras() {
+        use AlprMode::{Live, Off, Shadow};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let recorder = ScriptedRecorder::new(&[]);
+        let args = reconciler_args(recorder, dir.path(), &[]).await;
+        tokio::time::pause();
+        for (modes, waits) in [
+            (
+                vec![Live, Shadow, Off, Live],
+                std::time::Duration::from_secs(1),
+            ),
+            (vec![Shadow, Off], std::time::Duration::ZERO),
+        ] {
+            abort_all(&args.handles);
+            for (id, mode) in (1..).zip(&modes) {
+                let (stop, stop_rx) = tokio::sync::watch::channel(false);
+                let hangs = tokio::spawn(async move {
+                    let _stop_rx = stop_rx;
+                    std::future::pending::<()>().await
+                });
+                let entry = entry_for(&args, &cam_in(id, *mode), hangs, stop);
+                args.handles.lock().insert(id, entry);
+            }
+            let start = tokio::time::Instant::now();
+            stop_live_cameras(&args.handles).await;
+            let took = start.elapsed();
+            assert!(
+                took >= waits && took < waits + std::time::Duration::from_millis(50),
+                "{took:?}"
+            );
+            let handles = args.handles.lock();
+            for (id, mode) in (1..).zip(&modes) {
+                assert_eq!(*handles[&id].stop.borrow(), *mode == Live, "{mode:?}");
+                assert!(!handles[&id].task.is_finished(), "left to the abort");
+            }
+        }
     }
 
     /// Parks every `detect` call until the test lets it through, counting

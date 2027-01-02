@@ -20,6 +20,7 @@ from test_plate_eval import PASS_COLUMNS, a_pass, write_clip  # noqa: E402
 from plate_eval import SCORINGS  # noqa: E402
 
 READS = ["pass_id", "text", "confidence", "attempts", "frames"]
+LIST = ["decision_kind", "decision_text", "decision_ms", "final_text"]
 
 
 class Folder(unittest.TestCase):
@@ -40,9 +41,9 @@ class Folder(unittest.TestCase):
     def passes(self, rows):
         self.write("passes.csv", PASS_COLUMNS, rows)
 
-    def reads(self, rows):
+    def reads(self, rows, header=READS):
         base = dict(attempts="1", frames="2")
-        self.write("../reads.csv", READS, [{**base, **r} for r in rows])
+        self.write("../reads.csv", header, [{k: v for k, v in {**base, **r}.items() if k in header} for r in rows])
         return self.root / "reads.csv"
 
     def frozen(self, min_conf=0.5):
@@ -156,6 +157,53 @@ class Scoring(Folder):
         with open(self.data / "scorings.csv", newline="") as f:
             lines = list(csv.DictReader(f))
         self.assertEqual((len(lines), lines[1]["recogniser_config_sha256"]), (2, "reads file regenerated"))
+
+    def listed(self, *rows):
+        """Reads of d1, d2, n1, n2 (eligible) with list-decision columns; `rows` are the four decisions."""
+        ids = ["d1", "d2", "n1", "n2"]
+        return self.reads([{"pass_id": i, "text": "", "confidence": "0", **dict(zip(LIST, r))}
+                           for i, r in zip(ids, rows)], READS + LIST)
+
+    def test_list_decision_numbers_over_eligible_passes(self):
+        import contextlib
+        import io
+
+        self.listed(("read", "AAA111", "1500", ""),        # right, in time
+                    ("read", "BBB999", "2000", "BBB222"),  # wrong at the decision, exactly 2 s
+                    ("hold_expired", "", "9000", "CCC333"),  # late: differs from its final
+                    ("track_end", "", "", ""))             # never reached the threshold
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            r = self.score()["list_decision"]
+        self.assertEqual((r["wrong"]["count"], r["wrong"]["n"]), (1, 4))
+        self.assertEqual(r["unreadable"]["count"], 2)
+        self.assertEqual(r["differs"]["count"], 3)  # decision_text "AAA111" differs from the empty final
+        self.assertEqual((r["max_ms"], r["within_2s"]["count"], r["within_2s"]["n"]), (9000, 2, 3))
+        self.assertNotIn("BBB", buf.getvalue() + (self.root / "r.json").read_text())
+
+    def test_an_old_reads_file_scores_as_before_and_says_the_list_numbers_are_missing(self):
+        import contextlib
+        import io
+
+        self.reads([{"pass_id": "d1", "text": "AAA111", "confidence": "0.9"}])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            r = self.score()
+        self.assertNotIn("list_decision", r)
+        self.assertEqual(r["all"]["exact"]["count"], 1)
+        self.assertEqual(buf.getvalue().count("list-decision numbers are not in the reads file"), 1)
+
+    def test_a_list_decision_test_scoring_is_recorded_as_slice_4_exit_under_its_own_once_only_rule(self):
+        self.reads([{"pass_id": "t1", "text": "EEE555", "confidence": "0.9"}])
+        self.score("test")  # an earlier replay scoring, without the list columns
+        self.reads([{"pass_id": "t1", "text": "EEE555", "confidence": "0.9", "decision_kind": "read",
+                     "decision_text": "EEE555", "decision_ms": "10", "final_text": "EEE555"}], READS + LIST)
+        self.score("test")  # the first Slice 4 exit one is not the second replay one
+        with self.assertRaises(SystemExit):
+            self.score("test")
+        with open(self.data / "scorings.csv", newline="") as f:
+            marks = [r["localiser_sha256"] for r in csv.DictReader(f)]
+        self.assertEqual(marks, ["replay", "slice-4-exit"])
 
     def test_missing_frozen_file_is_an_error(self):
         (self.data / "frozen.json").unlink()

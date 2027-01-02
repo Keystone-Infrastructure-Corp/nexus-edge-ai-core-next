@@ -36,9 +36,14 @@
 //! | `motion.tool_in_proximity_confidence`| annotator (8.1)          | `tool_brandished`                         |
 //! | `motion.removed_anchor_ids`          | annotator (8.1)          | `anchor_removed_any`, `equipment_removed_from_zone` |
 //! | `motion.carrying_anchor_label`       | annotator (8.1)          | `equipment_removed_from_zone`             |
+//! | `plate_list`              | plate list gate (vehicles only)     | `vehicle_not_allowed`, `vehicle_on_watch_list` |
 //! | `camera.id`               | engine context                      | `specific_camera`                         |
 //! | `now.hour`                | engine context                      | `after_hours` (compile-only, time-flaky)  |
 //! | `now.day_of_week`         | engine context                      | `weekend_activity` (compile-only)         |
+//!
+//! Note on `plate_list`: a rule that reads it waits for the vehicle's plate. A
+//! missing attribute reads as null, so `!= 'allow'` needs the label clause or
+//! it is true for every person.
 //!
 //! Note on `static-object filter` interaction: when
 //! `cameras[*].parking_lot_mode = true` the supervisor drops parked
@@ -219,6 +224,21 @@ const RULE_CORPUS: &[RuleSpec] = &[
         when: "object.label == 'person' && \
                object.attributes['motion.near_static_vehicle_id'] != ''",
         severity: "low",
+    },
+    // --- SPEC-255 plate lists: these two wait for the plate -------------
+    RuleSpec {
+        id: "vehicle_not_allowed",
+        name: "Vehicle that is on no allow list",
+        when: "object.label.startsWith('vehicle') && \
+               object.attributes['plate_list'] != 'allow'",
+        severity: "medium",
+    },
+    RuleSpec {
+        id: "vehicle_on_watch_list",
+        name: "Vehicle on a watch list",
+        when: "object.label.startsWith('vehicle') && \
+               object.attributes['plate_list'] == 'watch'",
+        severity: "critical",
     },
 ];
 
@@ -891,6 +911,62 @@ fn fixtures() -> Vec<Fixture> {
                     .build()
             },
         },
+        // --- SPEC-255 plate lists ------------------------------------------
+        Fixture {
+            name: "vehicle_not_allowed: unlisted vehicle matches",
+            rule_id: "vehicle_not_allowed",
+            camera_id: 1,
+            expected: true,
+            object: || {
+                ObjectBuilder::new("vehicle.car")
+                    .attr("plate_list", json!("unlisted"))
+                    .build()
+            },
+        },
+        Fixture {
+            name: "vehicle_not_allowed: unreadable plate matches",
+            rule_id: "vehicle_not_allowed",
+            camera_id: 1,
+            expected: true,
+            object: || {
+                ObjectBuilder::new("vehicle.car")
+                    .attr("plate_list", json!("unreadable"))
+                    .build()
+            },
+        },
+        Fixture {
+            name: "vehicle_not_allowed: allowed vehicle rejected",
+            rule_id: "vehicle_not_allowed",
+            camera_id: 1,
+            expected: false,
+            object: || {
+                ObjectBuilder::new("vehicle.car")
+                    .attr("plate_list", json!("allow"))
+                    .build()
+            },
+        },
+        Fixture {
+            name: "vehicle_on_watch_list: watched vehicle matches",
+            rule_id: "vehicle_on_watch_list",
+            camera_id: 1,
+            expected: true,
+            object: || {
+                ObjectBuilder::new("vehicle.car")
+                    .attr("plate_list", json!("watch"))
+                    .build()
+            },
+        },
+        Fixture {
+            name: "vehicle_on_watch_list: unreadable plate rejected",
+            rule_id: "vehicle_on_watch_list",
+            camera_id: 1,
+            expected: false,
+            object: || {
+                ObjectBuilder::new("vehicle.car")
+                    .attr("plate_list", json!("unreadable"))
+                    .build()
+            },
+        },
     ]
 }
 
@@ -1025,5 +1101,69 @@ fn rule_corpus_has_no_duplicate_ids() {
             "duplicate rule id in corpus: {}",
             spec.id
         );
+    }
+}
+
+/// SPEC-255: a rule that does not read `plate_list` raises the same events,
+/// frame by frame, whatever plate state the objects carry.
+#[test]
+fn a_rule_that_does_not_read_plate_list_is_not_delayed_by_it() {
+    use nexus_rules::PlateListValue::{Allow, Pending, Unlisted, Unreadable, Watch};
+    let rules: Vec<RuleConfig> = corpus_to_rule_configs()
+        .into_iter()
+        .filter(|r| !r.predicate.when.contains("plate_list"))
+        .collect();
+    assert_eq!(rules.len(), RULE_CORPUS.len() - 2);
+    let start = std::time::Instant::now();
+    let wall = chrono::Utc::now();
+    let events = |stamp: Option<nexus_rules::PlateListValue>| {
+        let cfg = RulesConfig {
+            backend: RulesBackendKind::Cel,
+            ..Default::default()
+        };
+        let ev = RuleEvaluator::new(&cfg, &rules).unwrap();
+        let mut out = Vec::new();
+        for (i, fx) in fixtures().iter().enumerate() {
+            let mut o = (fx.object)();
+            o.attributes.remove("plate_list");
+            o.detection_bbox = Some(o.bbox);
+            if let Some(value) = stamp {
+                let list = Some(uuid::Uuid::from_u128(5));
+                nexus_rules::stamp_plate_list(&mut o, value, list, value == Watch);
+            }
+            for n in 0..3 {
+                let frame = i as u64 * 3 + n;
+                let at = std::time::Duration::from_millis(frame * 100);
+                let trace = String::new();
+                let found = ev.evaluate(
+                    fx.camera_id,
+                    frame,
+                    wall + at,
+                    start + at,
+                    &trace,
+                    640,
+                    360,
+                    &[],
+                    std::slice::from_ref(&o),
+                );
+                for e in found {
+                    let mut e = serde_json::to_value(e).unwrap();
+                    e.as_object_mut().unwrap().remove("event_id");
+                    let context = e["context"].as_object_mut().unwrap();
+                    let value = context.remove("plate_list");
+                    let want = stamp.filter(|v| *v != Pending).map(|v| json!(v.as_str()));
+                    assert_eq!(value, want);
+                    context.remove("plate_list_id");
+                    context.remove("plate_list_possible");
+                    out.push(e);
+                }
+            }
+        }
+        out
+    };
+    let plain = events(None);
+    assert!(plain.len() > 60, "{}", plain.len());
+    for value in [Pending, Allow, Watch, Unlisted, Unreadable] {
+        assert_eq!(events(Some(value)), plain, "{value:?}");
     }
 }

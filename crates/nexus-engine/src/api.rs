@@ -346,6 +346,8 @@ pub struct ApiState {
     /// SPEC-253 — the org's plate key, removed by the enrolment handlers in
     /// `crate::admin_cloud`.
     pub plate_keys: Arc<crate::plate_key::PlateKeyStore>,
+    /// SPEC-255 — the org's plate lists, removed with the plate key.
+    pub plate_lists: Arc<crate::plate_list_store::PlateListStore>,
 }
 
 pub fn router(state: ApiState) -> Router {
@@ -2696,6 +2698,8 @@ async fn get_rules_schema(State(s): State<ApiState>) -> Json<RulesSchemaResp> {
             "motion.zone_state",
             "motion.zone_ids",
             "group.size",
+            "plate_list",
+            "plate_list_possible",
         ],
     })
 }
@@ -6919,6 +6923,7 @@ pub(crate) mod tests {
             // for "no persisted map yet".
             state_dir: dir.path().to_path_buf(),
             plate_keys: Arc::new(crate::plate_key::PlateKeyStore::load(dir.path())),
+            plate_lists: Arc::new(crate::plate_list_store::PlateListStore::new(dir.path())),
             // No supervisors running under the unit-test app, so
             // the clear registry is just a satisfied dependency —
             // bumping it is a no-op without a polling consumer.
@@ -7504,6 +7509,24 @@ pub(crate) mod tests {
             r.extensions_mut().insert(ConnectInfo(remote_peer()));
             let res = app.clone().oneshot(r).await.unwrap();
             assert_eq!(res.status(), StatusCode::OK, "GET {uri}");
+        }
+    }
+
+    /// SPEC-255: the editor learns the two plate list keys from the route.
+    #[tokio::test]
+    async fn rules_schema_lists_the_plate_list_keys() {
+        let (app, _store, _dir) = build_test_router(None).await;
+        let mut r = Request::builder()
+            .uri("/api/v1/rules/schema")
+            .body(Body::empty())
+            .unwrap();
+        r.extensions_mut().insert(ConnectInfo(remote_peer()));
+        let res = app.oneshot(r).await.unwrap();
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let keys = v["attribute_keys"].as_array().unwrap();
+        for k in ["plate_list", "plate_list_possible"] {
+            assert!(keys.iter().any(|x| x == k), "{k}");
         }
     }
 

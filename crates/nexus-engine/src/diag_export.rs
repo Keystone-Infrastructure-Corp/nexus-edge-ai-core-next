@@ -857,9 +857,10 @@ mod tests {
     }
 
     /// SPEC-253 P-14: neither the plate key nor the plate spool leaves the
-    /// box in the bundle, the optional database copy included.
+    /// box in the bundle, the optional database copy included. Nor do the
+    /// plate lists (SPEC-255).
     #[tokio::test]
-    async fn the_bundle_holds_neither_the_plate_key_nor_the_spool() {
+    async fn the_bundle_holds_no_plate_key_spool_or_list() {
         use crate::plate_key::tests::{hmac, seal_public, update};
         use base64::Engine as _;
         use std::io::Read as _;
@@ -869,6 +870,12 @@ mod tests {
             .install(&update(1, &hmac(1), &seal_public(1)))
             .unwrap();
         assert!(state.state_dir.join("plate-key.json").exists());
+        let list = crate::plate_list_store::tests::list(3, 1);
+        crate::plate_list_store::tests::put_file(
+            &state.state_dir,
+            crate::plate_list_store::tests::enrolled(1),
+            &list,
+        );
         let item = nexus_cloud_protocol::v1::PlateSighting {
             plate_token: "1a".repeat(32),
             plate_token_folded: "2b".repeat(32),
@@ -892,11 +899,13 @@ mod tests {
             item.plate_token.into_bytes(),
             item.plate_token_folded.into_bytes(),
             item.plate_text_sealed_b64.into_bytes(),
+            crate::plate_list_store::tests::TOKEN.into(),
         ];
         for entry in tar::Archive::new(&bundle[..]).entries().unwrap() {
             let mut entry = entry.unwrap();
             let name = entry.path().unwrap().display().to_string();
             assert!(!name.contains("plate-key"), "{name} is in the bundle");
+            assert!(!name.contains("plate-list"), "{name} is in the bundle");
             let mut body = Vec::new();
             entry.read_to_end(&mut body).unwrap();
             for (n, secret) in secrets.iter().enumerate() {

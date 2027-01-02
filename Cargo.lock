@@ -6011,6 +6011,7 @@ dependencies = [
  "nexus-alpr",
  "nexus-config",
  "nexus-inference",
+ "nexus-rules",
  "nexus-tracker",
  "nexus-types",
  "serde",

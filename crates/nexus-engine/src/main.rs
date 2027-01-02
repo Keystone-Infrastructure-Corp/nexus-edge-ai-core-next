@@ -63,6 +63,7 @@ mod ov_prewarm;
 mod plate_crops;
 mod plate_key;
 mod plate_links;
+mod plate_list_store;
 mod plate_uplink;
 mod proc_metrics;
 mod reconciler;
@@ -1188,12 +1189,29 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
     // roster, the heartbeat and the camera stats read. SPEC-253 — it spools
     // the sightings of live cameras, under the plate key the tunnel installs.
     let plate_keys = Arc::new(plate_key::PlateKeyStore::load(&state_dir));
+    // SPEC-255 — the org's plate lists, which the tunnel keeps current.
+    let plate_lists = Arc::new(plate_list_store::PlateListStore::new(&state_dir));
     // Before the worker and the uplink start: without a key, the uplink clears
     // the spool, whose rows are then a previous org's.
     match store.get_cloud_enrollment().await {
-        Ok(Some(e)) => plate_keys.begin_enrolment(e.enrolled_at),
-        Ok(None) => {}
-        Err(e) => warn!(error = %e, "alpr: enrolment unreadable; plate key not checked against it"),
+        Ok(Some(e)) => {
+            plate_keys.begin_enrolment(e.enrolled_at);
+            plate_lists.begin_enrolment(e.enrolled_at);
+        }
+        // A key or list still on disk is one of an org this core has left.
+        // Without the key, the uplink clears what was stored under it.
+        Ok(None) => {
+            if let Err(e) = plate_keys.remove() {
+                warn!(error = %e.kind(), "alpr: leftover plate key file not deleted");
+            }
+            if let Err(e) = plate_lists.remove() {
+                warn!(error = %e.kind(), "alpr: leftover plate list file not deleted");
+            }
+        }
+        // The tunnel reads the row again and begins the enrolment with it.
+        Err(e) => {
+            warn!(error = %e, "alpr: enrolment unreadable; plate key not checked against it, no plate list held");
+        }
     }
     let (models, recogniser_model) = plate_models(cfg.inference.model.pack_path.as_deref()).unzip();
     // SPEC-253 — sends field crops once the tunnel installs its issuer.
@@ -1214,6 +1232,7 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
             links: plate_links.clone(),
             crops: plate_crops.clone(),
         },
+        plate_lists.clone(),
         Some(field_crops.clone()),
     );
     match alpr_handle.available() {
@@ -1871,6 +1890,7 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
         },
         alpr_handle.clone(),
         plate_keys.clone(),
+        plate_lists.clone(),
         plate_uplink,
         field_crops,
     );
@@ -2085,6 +2105,7 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
         talkdown: talkdown::session::TalkdownSessions::with_library(talkdown_library),
         alpr_handle: alpr_handle.clone(),
         plate_keys,
+        plate_lists,
     };
 
     // M-Admin Phase 1B — start the registry eviction sweep. Holds
@@ -2493,8 +2514,9 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
     safety_handle.abort();
     // Every bounded wait below shares the unit's `TimeoutStopSec=30s`; past it
     // systemd SIGKILLs mid-teardown (#360). Budget: 5 s for these background
-    // tasks together (one shared deadline, not 5 s each), 15 s recorder drain,
-    // 4 s teardown pool, 3 s detector threads = 27 s.
+    // tasks together (one shared deadline, not 5 s each), 1 s for the live
+    // cameras, 15 s recorder drain, 4 s teardown pool, 3 s detector threads
+    // = 28 s.
     //
     // Signals go out to every task together, then all ten handles are
     // awaited concurrently against the one shared deadline. Signalling and
@@ -2544,6 +2566,7 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
     state_hashes_handle.abort();
     talkdown_library_handle.abort();
     model_catalog_handle.abort();
+    reconciler::stop_live_cameras(&running).await;
     // Abort every per-camera supervisor. `drain()` empties the map
     // under one lock acquisition; the reconciler has ended above, so
     // nothing will re-populate it.

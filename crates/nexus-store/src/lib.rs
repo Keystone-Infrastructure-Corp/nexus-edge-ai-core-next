@@ -19,6 +19,7 @@ pub mod metrics;
 pub mod motion;
 pub mod outbox;
 pub mod plate_spool;
+pub mod plate_suppressions;
 pub mod recording_activity;
 pub mod recording_delivery;
 pub mod sessions;
@@ -39,6 +40,7 @@ pub use motion::{
     StorageBackendRow, UploadSelection,
 };
 pub use outbox::{OutboxRow, OutboxSinkCounts, OutboxStatus, SuppressionReason};
+pub use plate_suppressions::PlateSuppression;
 pub use recording_activity::{RecordingActivityEpisode, RecordingActivityMinute};
 pub use recording_delivery::{
     CameraDelivery, DeliveryCounters, DeliveryQueue, DeliveryWindow, InFlight, PartitionTotals,
@@ -283,6 +285,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0051_pending_clip_deletion",
         include_str!("../migrations/0051_pending_clip_deletion.sql"),
+    ),
+    (
+        "0052_plate_suppressions",
+        include_str!("../migrations/0052_plate_suppressions.sql"),
     ),
 ];
 

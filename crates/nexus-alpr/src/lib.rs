@@ -18,6 +18,7 @@ use nexus_types::BBox;
 pub mod camera;
 pub mod consensus;
 pub mod gates;
+pub mod lists;
 pub mod manifest;
 pub mod ort_models;
 pub mod readiness;
@@ -25,7 +26,7 @@ pub mod seal;
 pub mod sighting;
 pub mod token;
 
-pub use camera::{AlprCamera, SightingEvent, TrackOutcome, TrackSighting};
+pub use camera::{AlprCamera, PlateTrack, SightingEvent, TrackOutcome, TrackSighting};
 pub use consensus::consensus;
 pub use readiness::ReadinessCounts;
 pub use sighting::{SealedSighting, SightingMeta};
@@ -41,7 +42,8 @@ pub const MIN_CONSENSUS_CONFIDENCE: f32 = 0.9;
 pub const MIN_READS_TO_FINISH: usize = 2;
 /// Frames a track must have been seen before it is worked on.
 pub const STABLE_AGE_FRAMES: u32 = 5;
-/// Recogniser calls one track (with the tracks merged into it) may spend.
+/// Recogniser calls one track (with the tracks merged into it) may spend. A
+/// take-over that is confirmed has as many of its own.
 pub const MAX_ATTEMPTS: u32 = 12;
 /// Longest wait between two attempts on one track.
 pub const BACKOFF_MAX: Duration = Duration::from_secs(30);
@@ -71,6 +73,10 @@ pub enum AlprError {
     /// a normalized read. The reason is a fixed string, never key or text.
     #[error("seal failed: {0}")]
     Seal(&'static str),
+    /// The plate list file was refused, whole. Names the rule that failed and
+    /// where, never what the file holds.
+    #[error("plate list refused: {0}")]
+    PlateList(String),
 }
 
 /// The org's plate key: the HMAC key for plate tokens and the public key

@@ -8,7 +8,10 @@
 import { snippetCompletion } from "@codemirror/autocomplete";
 import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
+import { CompletionContext } from "@codemirror/autocomplete";
 import { describe, expect, it } from "vitest";
+
+import { makeCelCompletionSource } from "@/lib/cel-completion";
 
 import {
   ATTRIBUTE_KEYS,
@@ -96,5 +99,29 @@ describe("templates", () => {
     const s = snippet(label);
     expect(s).toBeDefined();
     expect(insert(s!)).toBe(text);
+  });
+});
+
+// SPEC-255: the rule help publishes the plate list hold. The engine side is
+// the plate list state the rule engine reads.
+describe("plate_list", () => {
+  // `object.attributes[` reads the `motion` catalog, so the keys live there.
+  const key = (name: string) => ATTRIBUTE_KEYS.motion.find((k) => k.name === name);
+
+  it("lists its five states and publishes the hold", () => {
+    const k = key("plate_list");
+    expect(k?.type).toBe("string");
+    expect(k?.enumValues).toEqual(["pending", "allow", "watch", "unlisted", "unreadable"]);
+    expect(k?.doc).toContain("2 s");
+    expect(k?.doc).toContain("12 s");
+    expect(key("plate_list_possible")?.type).toBe("bool");
+  });
+
+  it("completes inside the brackets with no dot in the key", async () => {
+    const doc = "object.attributes['pl";
+    const state = EditorState.create({ doc });
+    const res = await makeCelCompletionSource()(new CompletionContext(state, doc.length, true));
+    const o = res?.options.find((x) => x.label === "plate_list");
+    expect(o?.apply).toBe("plate_list']");
   });
 });

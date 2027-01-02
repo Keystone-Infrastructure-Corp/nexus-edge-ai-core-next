@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use nexus_reid::{crop_and_resize, frame_to_rgb_borrowed_or_owned};
@@ -83,6 +83,22 @@ pub struct TrackSighting {
     pub seen_at: DateTime<Utc>,
 }
 
+/// What one live track itself showed of its plate, without what it took over
+/// from an earlier track: that may have been another vehicle. Its `Debug`
+/// does not print the text.
+#[derive(Debug, Clone, Copy)]
+pub struct PlateTrack<'a> {
+    pub track_id: TrackId,
+    /// The monotonic time this track id began.
+    pub born: Instant,
+    /// The monotonic time of its first frame with a plate at least
+    /// [`MIN_PLATE_PX`] wide.
+    pub threshold_at: Option<Instant>,
+    pub sighting_id: uuid::Uuid,
+    /// The passing consensus of its own reads.
+    pub text: Option<&'a PlateText>,
+}
+
 /// The state of one track, carried over to a track that takes it over.
 struct TrackState {
     /// The ring key: tracks merged into one sighting share it.
@@ -97,9 +113,17 @@ struct TrackState {
     stable: bool,
     /// Cumulative recogniser calls; the attempt cap reads it.
     attempts: u32,
+    /// The `attempts` that a confirmed take-over does not count towards the cap.
+    spent_before: u32,
     /// `attempts` as of the last outcome.
     reported: u32,
     reads: Vec<crate::RawRead>,
+    /// See [`PlateTrack`]. These four start anew with each track id.
+    born: Instant,
+    threshold_at: Option<Instant>,
+    /// Where this track id's own reads start in `reads`.
+    own_from: usize,
+    own_text: Option<PlateText>,
     done: bool,
     /// Frames of the current wait; 0 before the first failed attempt.
     wait_frames: u64,
@@ -123,6 +147,14 @@ struct TrackState {
     plate: Option<PlateSeen>,
     /// The sighting this track reports, from its first passing consensus.
     report: Option<Report>,
+}
+
+impl TrackState {
+    /// The passing consensus of this track id's own reads.
+    fn own_consensus(&self) -> Option<PlateText> {
+        let (text, confidence) = consensus(self.reads.get(self.own_from..)?)?;
+        (confidence >= MIN_CONSENSUS_CONFIDENCE).then_some(text)
+    }
 }
 
 /// Where a plate was read, in the analysis frame.
@@ -196,6 +228,7 @@ pub struct AlprCamera {
     frame_no: u64,
     next_sighting: u64,
     events: Vec<SightingEvent>,
+    confirm_take_overs: bool,
 }
 
 impl AlprCamera {
@@ -209,6 +242,7 @@ impl AlprCamera {
             frame_no: 0,
             next_sighting: 0,
             events: Vec::new(),
+            confirm_take_overs: false,
         }
     }
 
@@ -270,10 +304,29 @@ impl AlprCamera {
             if !self.live.contains_key(&t.track_id) {
                 let mut state = self
                     .take_over(bbox, &coasting)
-                    .unwrap_or_else(|| self.fresh(bbox, frame.captured_at));
+                    .unwrap_or_else(|| self.fresh(bbox, frame.captured_at, now));
                 // This track id's birth: frames before this one may have been
                 // dropped, and a state taken over had another id's.
                 state.since = frame.captured_at - chrono::TimeDelta::milliseconds(t.age_ms as i64);
+                state.born = now
+                    .checked_sub(Duration::from_millis(t.age_ms))
+                    .unwrap_or(now);
+                if self.confirm_take_overs {
+                    // A rule waits for this read: none of the old waits. Each
+                    // take-over drops the reads before the last one's own.
+                    state.reads.drain(..state.own_from);
+                    state.spent_before = state.attempts;
+                    state.done = false;
+                    state.wait_frames = 0;
+                    state.next_frame = 0;
+                    state.gate_next = 0;
+                    state.gate_check = None;
+                }
+                // What was taken over may be another vehicle's, also under the
+                // same id: a tracker counts the frames it missed, not the time.
+                state.threshold_at = None;
+                state.own_from = state.reads.len();
+                state.own_text = None;
                 self.live.insert(t.track_id, state);
             }
             let (frame_no, localiser, recogniser) =
@@ -292,11 +345,13 @@ impl AlprCamera {
                     bbox,
                     frame_no,
                     now,
+                    confirm: self.confirm_take_overs,
                 };
                 let reads = state.reads.len();
                 // A failed crop or model run skips this frame for the track.
                 let _ = job.run(state, localiser, recogniser);
                 if state.reads.len() > reads {
+                    state.own_text = state.own_consensus();
                     report_read(state, t.track_id, &mut self.ended, &mut self.events, now);
                 }
             }
@@ -334,6 +389,24 @@ impl AlprCamera {
         })
     }
 
+    /// Each live track's birth, threshold frame and text.
+    pub fn plate_tracks(&self) -> impl Iterator<Item = PlateTrack<'_>> {
+        self.live.iter().map(|(id, state)| PlateTrack {
+            track_id: *id,
+            born: state.born,
+            threshold_at: state.threshold_at,
+            sighting_id: state.sighting_id,
+            text: state.own_text.as_ref(),
+        })
+    }
+
+    /// Whether a track that takes over a state is read again at once, so that it
+    /// gets a text of its own. Off, it keeps that state's waits, and is never
+    /// read when that state is finished.
+    pub fn confirm_take_overs(&mut self, on: bool) {
+        self.confirm_take_overs = on;
+    }
+
     /// Sends the final of each live track's sighting that first reported
     /// [`FINAL_TIMEOUT`] or more before `now`.
     fn time_out(&mut self, at: DateTime<Utc>, now: Instant) {
@@ -355,7 +428,7 @@ impl AlprCamera {
         self.ring.counts()
     }
 
-    fn fresh(&mut self, last_box: BBox, seen_at: DateTime<Utc>) -> TrackState {
+    fn fresh(&mut self, last_box: BBox, seen_at: DateTime<Utc>, born: Instant) -> TrackState {
         self.next_sighting += 1;
         TrackState {
             sighting: self.next_sighting,
@@ -363,8 +436,13 @@ impl AlprCamera {
             since: seen_at,
             stable: false,
             attempts: 0,
+            spent_before: 0,
             reported: 0,
             reads: Vec::new(),
+            born,
+            threshold_at: None,
+            own_from: 0,
+            own_text: None,
             done: false,
             wait_frames: 0,
             next_frame: 0,
@@ -518,6 +596,8 @@ struct Job<'a> {
     bbox: BBox,
     frame_no: u64,
     now: Instant,
+    /// See [`AlprCamera::confirm_take_overs`].
+    confirm: bool,
 }
 
 impl Job<'_> {
@@ -527,7 +607,7 @@ impl Job<'_> {
         localiser: &dyn PlateLocaliser,
         recogniser: &dyn PlateRecogniser,
     ) -> Result<(), AlprError> {
-        if state.done || state.attempts >= MAX_ATTEMPTS {
+        if state.done || state.attempts - state.spent_before >= MAX_ATTEMPTS {
             return Ok(());
         }
         let backoff_over = state
@@ -564,6 +644,7 @@ impl Job<'_> {
             self.gate_checked(state, false);
             return Ok(());
         }
+        state.threshold_at.get_or_insert(self.now);
         let (plate, pw, ph) = crop(&vehicle, vw, vh, &best.bbox)?;
         // The vehicle crop starts at the box's corner, clamped into the frame.
         let (ox, oy) = (self.bbox.x1.max(0.0), self.bbox.y1.max(0.0));
@@ -596,8 +677,11 @@ impl Job<'_> {
             state.reads.push(read.clone());
         }
         match consensus_kept(&state.reads) {
-            Some((_, share, kept))
-                if share >= MIN_CONSENSUS_CONFIDENCE && kept >= MIN_READS_TO_FINISH =>
+            // Reads that were taken over can outvote this track's own.
+            Some((text, share, kept))
+                if share >= MIN_CONSENSUS_CONFIDENCE
+                    && kept >= MIN_READS_TO_FINISH
+                    && (!self.confirm || state.own_consensus().as_ref() == Some(&text)) =>
             {
                 state.done = true;
             }
@@ -637,7 +721,6 @@ fn crop(rgb: &[u8], w: u32, h: u32, bbox: &BBox) -> Result<(Vec<u8>, u32, u32), 
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
-    use std::time::Duration;
 
     use nexus_types::{BBox, PixelFormat};
 
@@ -1564,5 +1647,251 @@ mod tests {
         let taken_over = sim.events();
         assert_eq!(one_sighting(&taken_over), [(1, false, A)]);
         assert_ne!(taken_over[0].0, reopened[0].0);
+    }
+
+    // ── SPEC-255: what a track itself showed ──
+
+    impl Sim {
+        fn now(&self) -> Instant {
+            self.t0 + FRAME_DT * self.n
+        }
+
+        /// (track, text) of each live track, by id.
+        fn texts(&self) -> Vec<(TrackId, Option<String>)> {
+            let mut all: Vec<_> = self
+                .cam
+                .plate_tracks()
+                .map(|t| (t.track_id, t.text.map(|t| t.expose().to_string())))
+                .collect();
+            all.sort_unstable();
+            all
+        }
+
+        /// Steps track `id` through `ages` and returns its text after each.
+        fn run(&mut self, id: TrackId, ages: std::ops::Range<u32>) -> Vec<Option<String>> {
+            ages.map(|age| {
+                self.step(&[vehicle(id, age, VEHICLE)]);
+                self.texts().remove(0).1
+            })
+            .collect()
+        }
+
+        fn plate_track(&self) -> (Instant, Option<Instant>) {
+            let t = self.cam.plate_tracks().next().unwrap();
+            (t.born, t.threshold_at)
+        }
+    }
+
+    fn some(text: &str) -> Option<String> {
+        Some(text.to_string())
+    }
+
+    #[test]
+    fn a_track_is_born_its_age_before_the_frame_it_was_taken_on() {
+        let mut sim = Sim::new(1536, true, 300.0, vec![read(A, 0.3)]);
+        sim.step(&[vehicle(1, 7, VEHICLE)]);
+        let born = sim.now() - Duration::from_millis(700);
+        assert_eq!(sim.plate_track().0, born);
+        // The worker drops frames; the birth stays.
+        sim.n += 10;
+        sim.step(&[vehicle(1, 9, VEHICLE)]);
+        assert_eq!(sim.plate_track().0, born);
+    }
+
+    #[test]
+    fn the_threshold_time_is_that_of_the_first_frame_with_a_wide_plate() {
+        // No plate, then one too narrow (100 px), then one that is wide
+        // enough but blurred: the threshold asks for the width only.
+        let mut sim = Sim::new(1536, false, 0.0, plate());
+        sim.step(&[vehicle(1, 5, VEHICLE)]);
+        assert_eq!(sim.plate_track().1, None);
+        let mut closer = |plate_w, age| {
+            sim.cam.localiser = Arc::new(Localiser {
+                plate_w,
+                calls: AtomicU32::new(0),
+            });
+            sim.step(&[vehicle(1, age, VEHICLE)]);
+            (sim.now(), sim.plate_track().1)
+        };
+        // The gate wait of a parked vehicle skips age 7.
+        assert_eq!(closer(100.0, 6).1, None);
+        assert_eq!(closer(100.0, 7).1, None);
+        let (wide, at) = closer(128.0, 8);
+        assert_eq!(at, Some(wide));
+        for age in 9..40 {
+            assert_eq!(closer(300.0, age).1, Some(wide));
+        }
+        assert_eq!(sim.calls(), 0);
+    }
+
+    #[test]
+    fn a_tracks_text_is_the_passing_consensus_of_its_reads() {
+        let mut sim = Sim::new(1536, true, 300.0, vec![read(A, 0.3), read(A, 0.99)]);
+        assert_eq!(sim.run(1, 0..6).pop(), Some(None));
+        assert_eq!(sim.calls(), 1);
+        // Seven sure reads lift the mean share with the unsure one to 0.9; with
+        // doubling waits the seventh comes at age 132.
+        let texts = sim.run(1, 6..400);
+        assert_eq!(texts.last(), Some(&some(A)));
+        assert_eq!(texts.iter().filter(|t| t.is_none()).count(), 126);
+        let shown = format!("{:?}", sim.cam.plate_tracks().next().unwrap());
+        assert!(!shown.contains(A), "{shown}");
+    }
+
+    #[test]
+    fn a_read_that_contradicts_the_first_takes_the_text_away() {
+        let reads = vec![read(A, 0.95), read("XK2OTHER44", 0.95)];
+        let mut sim = Sim::new(1536, true, 300.0, reads);
+        assert_eq!(sim.run(1, 5..6), [some(A)]);
+        assert_eq!(sim.run(1, 6..7), [None]);
+        assert_eq!(sim.calls(), 2);
+    }
+
+    /// Track 1 reads `A` twice and is finished; track 2 takes its place, while
+    /// track 1 coasts or after it ended, and the recogniser then reads `then`.
+    fn taken_over(coasts: bool, confirm: bool, then: &str) -> Sim {
+        let mut sim = Sim::new(
+            1536,
+            true,
+            300.0,
+            vec![read(A, 0.99), read(A, 0.99), read(then, 0.99)],
+        );
+        sim.cam.confirm_take_overs(confirm);
+        assert_eq!(sim.run(1, 0..20).pop(), Some(some(A)));
+        assert_eq!(sim.calls(), 2);
+        if coasts {
+            sim.step(&[coasting(1, 20, VEHICLE), vehicle(2, 0, VEHICLE)]);
+        } else {
+            sim.step(&[]);
+            assert_eq!(sim.texts(), []);
+            sim.step(&[vehicle(2, 0, VEHICLE)]);
+        }
+        assert_eq!(sim.texts(), [(2, None)], "no inherited text");
+        assert_eq!(sim.plate_track(), (sim.now(), None));
+        sim
+    }
+
+    #[test]
+    fn a_taken_over_track_has_no_text_and_costs_no_call_by_default() {
+        for coasts in [false, true] {
+            let mut sim = taken_over(coasts, false, A);
+            assert_eq!(sim.run(2, 1..400), vec![None; 399]);
+            assert_eq!(sim.calls(), 2);
+            assert_eq!(sim.plate_track().1, None);
+        }
+    }
+
+    #[test]
+    fn a_confirmed_take_over_has_the_text_of_its_own_read() {
+        for coasts in [false, true] {
+            let mut sim = taken_over(coasts, true, A);
+            assert_eq!(sim.run(2, 1..5), vec![None; 4]);
+            assert_eq!(sim.run(2, 5..6), [some(A)]);
+            assert_eq!(sim.plate_track().1, Some(sim.now()));
+            // The same plate: one read finishes the track again.
+            assert_eq!(sim.run(2, 6..400), vec![some(A); 394]);
+            assert_eq!(sim.calls(), 3);
+
+            // Another vehicle on the same spot.
+            let mut sim = taken_over(coasts, true, "XK2OTHER44");
+            assert_eq!(sim.run(2, 1..6).pop(), Some(some("XK2OTHER44")));
+        }
+    }
+
+    /// The waits of a parked vehicle grow to 30 s; its successor has none.
+    #[test]
+    fn a_confirmed_take_over_is_tried_at_once() {
+        // A wide plate no read of which passes, then one that is too narrow.
+        for plate_w in [300.0, 100.0] {
+            for (confirm, tries) in [(true, vec![5, 6, 8]), (false, vec![])] {
+                let mut sim = Sim::new(1536, true, plate_w, vec![read(A, 0.3)]);
+                sim.cam.confirm_take_overs(confirm);
+                // The last try was at age 132, the next is due at age 260.
+                sim.run(1, 0..140);
+                let mut at = Vec::new();
+                for age in 0..10 {
+                    let before = sim.localiser_calls();
+                    sim.step(&[vehicle(2, age, VEHICLE)]);
+                    if sim.localiser_calls() > before {
+                        at.push(age);
+                    }
+                }
+                assert_eq!(at, tries, "{plate_w} {confirm}");
+            }
+        }
+    }
+
+    /// The reads of the vehicle before are not its own, however many they are.
+    #[test]
+    fn a_first_read_of_another_length_does_not_finish_a_confirmed_take_over() {
+        const B: &str = "XK2OTHER44";
+        for first in ["", "XK2OTH", B] {
+            let mut sim = Sim::new(
+                1536,
+                true,
+                300.0,
+                vec![
+                    read(A, 0.99),
+                    read(A, 0.99),
+                    read(first, 0.99),
+                    read(B, 0.99),
+                ],
+            );
+            sim.cam.confirm_take_overs(true);
+            sim.track(1, VEHICLE, 20);
+            assert_eq!(sim.calls(), 2);
+            assert_eq!(sim.run(2, 0..400).pop(), Some(some(B)), "{first}");
+            assert!(
+                sim.calls() > 3 && sim.calls() <= 2 + MAX_ATTEMPTS,
+                "{first}"
+            );
+        }
+    }
+
+    /// Cars that stop in one place one after another are each read.
+    #[test]
+    fn the_attempts_of_the_vehicles_before_do_not_use_up_a_confirmed_take_overs() {
+        for confirm in [true, false] {
+            let mut sim = Sim::new(1536, true, 300.0, vec![read(A, 0.3)]);
+            sim.cam.confirm_take_overs(confirm);
+            sim.track(1, VEHICLE, 5_000);
+            assert_eq!(sim.calls(), MAX_ATTEMPTS);
+            sim.track(2, VEHICLE, 5_000);
+            let all = if confirm { 2 } else { 1 } * MAX_ATTEMPTS;
+            assert_eq!(sim.calls(), all);
+        }
+    }
+
+    /// The camera sent nothing for a while, and the worker ended its tracks. The
+    /// tracker gives another vehicle in that place the same id and birth.
+    #[test]
+    fn a_track_that_goes_on_after_it_was_ended_is_read_anew() {
+        const B: &str = "XK2OTHER44";
+        let reads = vec![read(A, 0.99), read(A, 0.99), read(B, 0.99)];
+        let mut sim = Sim::new(1536, true, 300.0, reads);
+        sim.cam.confirm_take_overs(true);
+        sim.run(1, 0..20);
+        sim.cam.end_tracks(sim.now());
+        sim.n += 300;
+        assert_eq!(sim.run(1, 320..321), [some(B)]);
+    }
+
+    #[test]
+    fn a_chain_of_confirmed_take_overs_keeps_a_bounded_number_of_reads() {
+        let mut sim = Sim::new(1536, true, 300.0, vec![read(A, 0.3)]);
+        sim.cam.confirm_take_overs(true);
+        for id in 1..=20 {
+            sim.track(id, VEHICLE, 200);
+            let kept = sim
+                .cam
+                .ended
+                .iter()
+                .map(|e| e.state.reads.len())
+                .sum::<usize>();
+            assert!(
+                kept > 0 && kept <= 2 * MAX_ATTEMPTS as usize,
+                "{id}: {kept}"
+            );
+        }
     }
 }

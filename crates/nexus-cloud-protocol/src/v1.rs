@@ -73,6 +73,18 @@ pub struct AlertPayload {
     pub evidence_clip_ref: Option<EvidenceClipRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched_label: Option<String>,
+    /// Additive on v=1. The list state of the vehicle's plate when this alert or audit event was made. Sent only after the cloud advertised `plate_list_sync` in `HeartbeatAckPayload.cloud_capabilities`. Omitted for an object that is not a vehicle and while the state was still pending. A value the cloud does not know, or of another JSON type, is stored as null and never costs the alert; the same holds for the three fields below.
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub plate_list: Option<String>,
+    /// Additive on v=1. The list that matched. Sent only with `plate_list` `allow` or `watch`; the cloud drops it with any other state.
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub plate_list_id: Option<String>,
+    /// Additive on v=1. True when this alert was raised late: an allow-list match had suppressed it and the match no longer held, because a later read of the plate differed or the entry was removed or expired. Omitted otherwise.
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub plate_list_late: Option<bool>,
+    /// Additive on v=1. True when a watch-list match was made on the folded token only. Sent only with `plate_list` `watch`.
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub plate_list_possible: Option<bool>,
     /// Additive on v=1. The `sighting_id` of the plate sighting on the vehicle track that fired this alert. Sent only after the cloud advertised `alert_plate_sighting_id` in `HeartbeatAckPayload.cloud_capabilities`. The sighting itself may arrive later or never.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plate_sighting_id: Option<String>,
@@ -466,7 +478,7 @@ pub struct EvidenceClipRef {
 pub struct HeartbeatAckPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cert_rotate: Option<HeartbeatAckPayloadCertRotate>,
-    /// Phase M_PERF_CROWD A: advertised gateway capabilities. Edge enables a feature only if the corresponding tag is present. Defined tags so far: `entity_sighting_batch` (gateway routes batched envelopes), `embedding_dtype_f16` (gateway decodes FP16 embeddings), `camera_roster_alpr` (gateway accepts the `alpr` property of a `CameraRosterEntry`; the edge sends it only after seeing this tag), `plate_sighting_batch` (gateway accepts `plate_sighting_batch` and `HeartbeatPayload.plate_key_version`, and sends `plate_sighting_batch_ack` and `plate_key_update`; the edge sends neither before seeing this tag), `alert_plate_sighting_id` (gateway accepts `AlertPayload.plate_sighting_id` and signs an upload URL for the blob class `plate`; the edge sends the field and asks for that URL only after seeing this tag). Unknown tags are ignored; missing field is treated identically to an empty array (pre-Phase-A gateway).
+    /// Phase M_PERF_CROWD A: advertised gateway capabilities. Edge enables a feature only if the corresponding tag is present. Defined tags so far: `entity_sighting_batch` (gateway routes batched envelopes), `embedding_dtype_f16` (gateway decodes FP16 embeddings), `camera_roster_alpr` (gateway accepts the `alpr` property of a `CameraRosterEntry`; the edge sends it only after seeing this tag), `plate_sighting_batch` (gateway accepts `plate_sighting_batch` and `HeartbeatPayload.plate_key_version`, and sends `plate_sighting_batch_ack` and `plate_key_update`; the edge sends neither before seeing this tag), `alert_plate_sighting_id` (gateway accepts `AlertPayload.plate_sighting_id` and signs an upload URL for the blob class `plate`; the edge sends the field and asks for that URL only after seeing this tag), `plate_list_sync` (gateway accepts `HeartbeatPayload.plate_list_version` and `AlertPayload.plate_list`, `plate_list_id`, `plate_list_possible` and `plate_list_late`, and sends `plate_list_sync`; the edge sends none of the five before seeing this tag). Unknown tags are ignored; missing field is treated identically to an empty array (pre-Phase-A gateway).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_capabilities: Option<Vec<String>>,
     pub server_ts: Timestamp,
@@ -488,7 +500,7 @@ pub struct HeartbeatPayload {
     /// Optional. Inference capability profile the edge probed (nexus-probe HardwareProfile), e.g. "hailo" or "intel-npu"; "dev" on unprovisioned/dev builds. Omitted by pre-capability-profile edges. Replaces the former required hardware-tier field (t10..t64) in place on v=1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capability_profile: Option<String>,
-    /// Phase 10 (additive on v=1). Edge-advertised live-view capabilities. Defined tags: `live_view` (the always-on LBR snapshot pump is available) and `webrtc` (the gstreamer-webrtc HD sub-pipeline is compiled in). The cloud greys the HD control / hides the live wall for cores that do not advertise the matching tag (an N-1 edge, or a build without the gstreamer-webrtc feature). Talk-down tags (additive on v=1): `talkdown_stored` (the engine stores the org talk-down library and plays items by `audio_uid`; the cloud syncs the library only to cores advertising it), `talkdown_tts` (the engine renders text-to-speech items locally), `talkdown_rules` (the engine plays a rule's talk-down audio automatically and reads `HeartbeatAckPayload.talkdown_auto_allowed`), `talkdown_hw_volume` (at least one speaker's volume is set on the speaker itself through ONVIF rather than as a core-side gain). ALPR tag (additive on v=1): `alpr` (the engine has both plate models loaded and is not on the Hailo profile; the cloud lets a camera be set to shadow only on a core advertising it). The cloud stores the latest list in `cores.edge_caps`, replaced on every heartbeat. Unknown tags ignored; missing field is treated identically to an empty array (pre-Phase-10 edge).
+    /// Phase 10 (additive on v=1). Edge-advertised live-view capabilities. Defined tags: `live_view` (the always-on LBR snapshot pump is available) and `webrtc` (the gstreamer-webrtc HD sub-pipeline is compiled in). The cloud greys the HD control / hides the live wall for cores that do not advertise the matching tag (an N-1 edge, or a build without the gstreamer-webrtc feature). Talk-down tags (additive on v=1): `talkdown_stored` (the engine stores the org talk-down library and plays items by `audio_uid`; the cloud syncs the library only to cores advertising it), `talkdown_tts` (the engine renders text-to-speech items locally), `talkdown_rules` (the engine plays a rule's talk-down audio automatically and reads `HeartbeatAckPayload.talkdown_auto_allowed`), `talkdown_hw_volume` (at least one speaker's volume is set on the speaker itself through ONVIF rather than as a core-side gain). ALPR tag (additive on v=1): `alpr` (the engine has both plate models loaded and is not on the Hailo profile; the cloud lets a camera be set to shadow only on a core advertising it). Plate list tag (additive on v=1): `plate_list_sync` (the engine applies `plate_list_sync`, holds an alert while a plate's list state is pending, and stamps `AlertPayload.plate_list`; the cloud sends the message only to a core advertising it). The cloud stores the latest list in `cores.edge_caps`, replaced on every heartbeat. Unknown tags ignored; missing field is treated identically to an empty array (pre-Phase-10 edge).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caps: Option<Vec<String>>,
     /// Phase 1.15: edge wall-clock for skew tracking (gateway writes EMA to cores.last_skew_ms).
@@ -504,6 +516,9 @@ pub struct HeartbeatPayload {
     /// Additive on v=1. The plate key version the core holds, 0 for none. Sent only after the cloud advertised `plate_sighting_batch` and only while at least one camera's stored ALPR mode is live. Omitted means the core asks for nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plate_key_version: Option<u64>,
+    /// Additive on v=1. The version of the plate list file the core holds, 0 for none. Sent only after the cloud advertised `plate_list_sync` in `HeartbeatAckPayload.cloud_capabilities`. Omitted means the core asks for nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plate_list_version: Option<u64>,
     pub queued_alerts: u64,
     /// Phase 7: OTA-update status block. Omitted by pre-Phase-7 edges.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -703,6 +718,21 @@ pub struct PlateKeyUpdatePayload {
     pub key_version: u64,
     /// Standard base64 of the 65-byte uncompressed SEC1 P-256 public key.
     pub seal_public_key_b64: String,
+}
+
+/// Cloud → Edge. Additive on v=1. Tells a core which plate list file is current for it. Sent only to a core whose heartbeat `caps` carry `plate_list_sync`, and only when the `plate_list_version` it reported is not the current one. The core downloads the file, checks size and hash, and replaces its whole list or changes nothing. There is no reply: the next heartbeat reports the version the core then holds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlateListSyncPayload {
+    /// Short-lived signed read URL. Never logged by either side.
+    pub download_url: String,
+    /// The plate key version every token in the file was made with. 0 only for a file with no entries from an org that has no key yet.
+    pub key_version: u64,
+    /// The org's list version the file was derived at. 0 only when the core reported another version and the org has never had a list, for example after a restore; the file is then empty.
+    pub list_version: u64,
+    /// SHA-256 of the file bytes.
+    pub sha256: String,
+    pub size_bytes: u64,
 }
 
 /// Additive on v=1. One plate read on one vehicle track. It carries two keyed tokens and the plate text sealed to the org's public key. It never carries plate text or a crop.
@@ -1041,6 +1071,17 @@ pub enum VerificationState {
     Review,
 }
 
+/// For a field that must never cost the message it is on: a value of the wrong JSON type
+/// reads as absent.
+fn lenient<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
+}
+
 /// Envelope metadata — every field of [`Envelope`] except the
 /// `kind`/`payload` discriminator, which is encoded by [`EnvelopeBody`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1080,6 +1121,7 @@ pub enum EnvelopeBody {
     PlateSightingBatch(PlateSightingBatchPayload),
     PlateSightingBatchAck(PlateSightingBatchAckPayload),
     PlateKeyUpdate(PlateKeyUpdatePayload),
+    PlateListSync(PlateListSyncPayload),
     DiagCollect(DiagCollectPayload),
     DiagReady(DiagReadyPayload),
     ShellSessionOpen(ShellSessionOpenPayload),

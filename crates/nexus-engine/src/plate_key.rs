@@ -2,7 +2,7 @@
 //! folder, never the database, a config file, a log line or the bundle.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -48,9 +48,10 @@ struct Held {
     /// When the enrolment the store is on was stored. New at each enrolment,
     /// also where the core's id stays the same.
     enrolment: Option<i64>,
-    /// The [`PlateKeyStore::removals`] at which the plate spool was last free
-    /// of a previous org's rows. A key is taken only while that is now, so a
-    /// key file at start also says that the spool is this org's.
+    /// The [`PlateKeyStore::removals`] at which the plate spool and the record
+    /// of suppressed alerts were last free of a previous org's rows. A key is
+    /// taken only while that is now, so a key file at start also says that both
+    /// are this org's.
     spool_clean_at: u64,
 }
 
@@ -60,6 +61,9 @@ pub struct PlateKeyStore {
     dir: PathBuf,
     /// Held across a whole install so two installs never share the temp file.
     held: Mutex<Held>,
+    /// The version of `held.key`, 0 for none. Changed under `held`, and read
+    /// without it: a frame loop must not wait for an install's disk.
+    version: AtomicU32,
     removals: AtomicU64,
     /// Set by [`Self::remove`]: the tunnel still runs on the ended enrolment,
     /// whose cloud would send the removed key again. Changed under `held`.
@@ -98,6 +102,7 @@ impl PlateKeyStore {
             }
         };
         let (key, enrolment) = key.unzip();
+        let version = key.as_ref().map_or(0, |k: &PlateKey| k.version);
         Self {
             dir: state_dir.to_path_buf(),
             held: Mutex::new(Held {
@@ -105,6 +110,7 @@ impl PlateKeyStore {
                 enrolment: enrolment.flatten(),
                 spool_clean_at: 0,
             }),
+            version: AtomicU32::new(version),
             removals: AtomicU64::new(0),
             ended: AtomicBool::new(false),
             changing: tokio::sync::Mutex::default(),
@@ -115,9 +121,22 @@ impl PlateKeyStore {
         self.held.lock().key.clone()
     }
 
+    /// [`Self::current`] with the enrolment it came under.
+    pub fn current_of(&self) -> Option<(Arc<PlateKey>, Option<i64>)> {
+        let held = self.held.lock();
+        Some((held.key.clone()?, held.enrolment))
+    }
+
+    /// When the enrolment that keys are taken under was stored; `None` once it
+    /// has ended.
+    pub fn enrolment(&self) -> Option<i64> {
+        let held = self.held.lock();
+        held.enrolment.filter(|_| self.takes_keys())
+    }
+
     /// 0 for no key.
     pub fn version(&self) -> u32 {
-        self.held.lock().key.as_ref().map_or(0, |k| k.version)
+        self.version.load(Ordering::SeqCst)
     }
 
     /// How often [`Self::remove`] or [`Self::taint_spool`] ran. Two orgs' keys
@@ -138,7 +157,8 @@ impl PlateKeyStore {
         self.held.lock().spool_clean_at == self.removals()
     }
 
-    /// The spool was cleared after `removals` was read.
+    /// The spool and the suppressed alerts were cleared after `removals` was
+    /// read.
     pub fn spool_cleared(&self, removals: u64) {
         self.held.lock().spool_clean_at = removals;
     }
@@ -210,6 +230,7 @@ impl PlateKeyStore {
         file.sync_all().map_err(io)?;
         drop(file);
         std::fs::rename(&tmp, self.dir.join(FILE)).map_err(io)?;
+        self.version.store(key.version, Ordering::SeqCst);
         held.key = Some(Arc::new(key));
         Ok(())
     }
@@ -223,6 +244,7 @@ impl PlateKeyStore {
 
     fn remove_held(&self, held: &mut Held) -> std::io::Result<()> {
         held.key = None;
+        self.version.store(0, Ordering::SeqCst);
         self.removals.fetch_add(1, Ordering::SeqCst);
         self.ended.store(true, Ordering::SeqCst);
         for name in [FILE, TMP] {
@@ -451,6 +473,22 @@ pub(crate) mod tests {
         assert!(next.current().is_none());
         assert_eq!(files(dir.path()), Vec::<String>::new());
         assert!(next.takes_keys());
+    }
+
+    /// A frame loop asks at each frame, and an install waits for the disk.
+    #[test]
+    fn the_version_is_told_while_an_install_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(PlateKeyStore::load(dir.path()));
+        store
+            .install(&update(3, &hmac(1), &seal_public(1)))
+            .unwrap();
+        let _installing = store.held.lock();
+        let (told, version) = std::sync::mpsc::channel();
+        let asked = store.clone();
+        std::thread::spawn(move || told.send(asked.version()));
+        let within = std::time::Duration::from_secs(5);
+        assert_eq!(version.recv_timeout(within), Ok(3));
     }
 
     #[test]
