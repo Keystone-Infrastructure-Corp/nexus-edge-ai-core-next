@@ -18,6 +18,7 @@ use nexus_types::BBox;
 pub mod camera;
 pub mod consensus;
 pub mod gates;
+pub mod lists;
 pub mod manifest;
 pub mod ort_models;
 pub mod readiness;
@@ -71,6 +72,10 @@ pub enum AlprError {
     /// a normalized read. The reason is a fixed string, never key or text.
     #[error("seal failed: {0}")]
     Seal(&'static str),
+    /// The plate list file was refused, whole. Names the rule that failed and
+    /// where, never what the file holds.
+    #[error("plate list refused: {0}")]
+    PlateList(String),
 }
 
 /// The org's plate key: the HMAC key for plate tokens and the public key
