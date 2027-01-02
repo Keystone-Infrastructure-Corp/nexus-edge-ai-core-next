@@ -674,6 +674,43 @@ fn a_sighting_that_alerted_does_not_alert_again_on_a_poor_frame_with_another_val
     }
 }
 
+/// The best frame counts for a rule on one chosen list too, and a frame that
+/// is good enough for one list does not take the place of another list's.
+#[test]
+fn a_rule_that_names_a_list_remembers_the_best_frame_of_a_held_vehicle() {
+    const OTHER: &str = "00000000-0000-0000-0000-00000000000a";
+    let on = |list: &str, conf: &str| {
+        format!("({WATCHED} && object.attributes['plate_list_id'] == '{list}' && object.confidence > {conf})")
+    };
+    let (chosen, other) = (on(LIST_TEXT, "0.8"), on(OTHER, "0.4"));
+    for (when, want) in [
+        (chosen.clone(), vec!["alert"]),
+        (other.clone(), vec![]),
+        (format!("{chosen} || {other}"), vec!["alert"]),
+        (format!("{other} || {chosen}"), vec!["alert"]),
+    ] {
+        let faint = |value| Car {
+            conf: 0.5,
+            ..car(value)
+        };
+        for possible in [false, true] {
+            let mut s = Scene::of(&when);
+            assert_eq!(kinds(&s.see(0, &[car(Pending)])), NONE);
+            assert_eq!(kinds(&s.see(100, &[faint(Pending)])), NONE);
+            let read = Car {
+                possible,
+                ..faint(Watch)
+            };
+            assert_eq!(kinds(&s.see(200, &[read])), want, "in view: {when}");
+            assert_eq!(kinds(&s.finish(300, &[(1, Some(Watch))])), NONE);
+        }
+        let mut s = Scene::of(&when);
+        s.see(0, &[car(Pending)]);
+        s.see(100, &[faint(Pending)]);
+        assert_eq!(kinds(&s.finish(200, &[(1, Some(Watch))])), want, "{when}");
+    }
+}
+
 #[test]
 fn a_rule_that_reads_possible_remembers_the_best_frame_of_a_held_vehicle() {
     let when = |op| {

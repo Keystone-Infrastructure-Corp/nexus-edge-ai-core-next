@@ -35,7 +35,7 @@ mod plate_list;
 #[cfg(test)]
 mod plate_tests;
 
-use plate_list::{plate_list_of, tried, PlateState, TRIED};
+use plate_list::{plate_list_of, tried_states, PlateState};
 pub use plate_list::{
     stamp_plate_list, PlateListGate, PlateListValue, PlateRead, TrackFinal, TrackPlateState,
     END_GRACE, HOLD_AFTER_THRESHOLD, HOLD_MAX, HOLD_WITHOUT_PLATE, PLATE_LIST_ID_KEY,
@@ -81,10 +81,21 @@ pub struct CompiledRule {
     pub config: RuleConfig,
     /// SPEC-255: the rule reads `plate_list`, so it waits for a vehicle's plate.
     pub uses_plate_list: bool,
+    /// See [`tried_states`]; empty for a rule that does not read `plate_list`.
+    plate_states: Vec<PlateState>,
     program: ProgramRepr,
 }
 
 impl CompiledRule {
+    /// SPEC-255: the state of `plate_states` that stands for `plate`: a list the
+    /// rule does not name is like none.
+    fn stands_for(&self, (value, list, possible): PlateState) -> PlateState {
+        // Only a watch match can be possible.
+        let possible = possible && value == PlateListValue::Watch;
+        let named = self.plate_states.contains(&(value, list, possible));
+        (value, list.filter(|_| named), possible)
+    }
+
     /// SPEC-255: it runs on this camera and waits for plates.
     fn waits_on(&self, camera_id: CameraId) -> bool {
         let filter = self.config.gates.camera_filter.as_ref();
@@ -114,9 +125,15 @@ impl RuleEngine for CelEngine {
     fn compile(&self, rule: &RuleConfig) -> Result<CompiledRule, RulesError> {
         let prog = Program::compile(&rule.predicate.when)
             .map_err(|e| RulesError::Compile(rule.id.clone(), e.to_string()))?;
+        let uses_plate_list = rule.predicate.when.contains(PLATE_LIST_KEY);
         Ok(CompiledRule {
             config: rule.clone(),
-            uses_plate_list: rule.predicate.when.contains(PLATE_LIST_KEY),
+            uses_plate_list,
+            plate_states: if uses_plate_list {
+                tried_states(&rule.predicate.when)
+            } else {
+                Vec::new()
+            },
             program: ProgramRepr::Cel(prog),
         })
     }
@@ -371,9 +388,9 @@ struct PlateMemory {
     judged: bool,
     /// The last object that passed the gates.
     last: Arc<SeenObject>,
-    /// By state of `TRIED`: the last object the rule was not true for as it
-    /// was, and is with that state.
-    would: [Option<Arc<SeenObject>>; TRIED.len()],
+    /// By state of `CompiledRule::plate_states`: the last object the rule was
+    /// not true for as it was, and is with that state.
+    would: Vec<(PlateState, Arc<SeenObject>)>,
     /// The state the rule was last false on, or settled on. `None` once it is
     /// true on that same state, or `TrackState::ruled`: no state keeps it quiet.
     decided: Option<PlateState>,
@@ -394,7 +411,7 @@ impl PlateMemory {
             last_seen: now,
             judged: true,
             last: seen.clone(),
-            would: Default::default(),
+            would: Vec::new(),
             decided: None,
             owed: false,
             fired: false,
@@ -413,8 +430,14 @@ impl PlateMemory {
         self.owed || (!self.fired && self.decided.is_some_and(|d| d != plate))
     }
 
-    fn would(&self, value: PlateListValue, possible: bool) -> Option<&Arc<SeenObject>> {
-        self.would.get(tried(value, possible)?)?.as_ref()
+    fn would(&self, plate: PlateState) -> Option<&Arc<SeenObject>> {
+        let (_, seen) = self.would.iter().find(|(state, _)| *state == plate)?;
+        Some(seen)
+    }
+
+    fn remember(&mut self, plate: PlateState, seen: &Arc<SeenObject>) {
+        self.would.retain(|(state, _)| *state != plate);
+        self.would.push((plate, seen.clone()));
     }
 }
 
@@ -430,23 +453,32 @@ fn birth(o: &TrackedObject, captured_mono: Instant) -> Option<Instant> {
 /// SPEC-255: one vehicle of a frame for the rules that read `plate_list`.
 struct PlateObject {
     seen: Arc<SeenObject>,
-    /// The binding with each state of `TRIED` in place.
-    with: [CelValue; TRIED.len()],
+    /// The object again, to put a state on.
+    other: TrackedObject,
+    /// The binding with each state that a rule was tried on so far.
+    with: Vec<(PlateState, CelValue)>,
 }
 
 impl PlateObject {
     fn new(o: &TrackedObject, ctx: &Context) -> Self {
-        let mut other = o.clone();
         Self {
             seen: Arc::new(SeenObject {
                 object: o.clone(),
                 now: ctx.get_variable("now").unwrap_or(CelValue::Null),
             }),
-            with: TRIED.map(|(value, possible)| {
-                stamp_plate_list(&mut other, value, None, possible);
-                object_to_cel(&other)
-            }),
+            other: o.clone(),
+            with: Vec::new(),
         }
+    }
+
+    fn with(&mut self, plate: PlateState) -> CelValue {
+        if let Some((_, binding)) = self.with.iter().find(|(state, _)| *state == plate) {
+            return binding.clone();
+        }
+        stamp_plate_list(&mut self.other, plate.0, plate.1, plate.2);
+        let binding = object_to_cel(&self.other);
+        self.with.push((plate, binding.clone()));
+        binding
     }
 }
 
@@ -1055,17 +1087,14 @@ impl RuleEvaluator {
                 // cooldown alone to decide.
                 let open = plate.filter(|_| !matches!(result, Ok(true)));
                 let mem = entry.plates.get_mut(&o.track_id);
-                if let (Some((value, _, possible)), Some(mem), Some(p)) =
-                    (open, mem, plate_object.as_deref())
+                if let (Some(plate), Some(mem), Some(p)) = (open, mem, plate_object.as_deref_mut())
                 {
                     let mut any = false;
-                    for (i, with) in p.with.iter().enumerate() {
-                        if tried(value, possible) == Some(i) {
-                            continue;
-                        }
-                        ctx.add_variable_from_value("object", with.clone());
+                    let as_it_is = rule.stands_for(plate);
+                    for state in rule.plate_states.iter().filter(|s| **s != as_it_is) {
+                        ctx.add_variable_from_value("object", p.with(*state));
                         if matches!(run_program(rule, ctx), Ok(true)) {
-                            mem.would[i] = Some(p.seen.clone());
+                            mem.remember(*state, &p.seen);
                             any = true;
                         }
                     }
@@ -1103,7 +1132,7 @@ impl RuleEvaluator {
                         let quieted = value == PlateListValue::Allow
                             && mem.suppressed.is_none()
                             && mem
-                                .would(PlateListValue::Unlisted, false)
+                                .would((PlateListValue::Unlisted, None, false))
                                 .is_some_and(|w| Arc::ptr_eq(w, &mem.last));
                         let unsettled = mem.unsettled(plate);
                         mem.decide(plate);
@@ -1429,7 +1458,7 @@ fn raise(
     if let Some(mem) = mem.filter(|_| rule.uses_plate_list) {
         mem.fired = true;
         // This alert stands for every frame so far.
-        mem.would = Default::default();
+        mem.would.clear();
         mem.alerted_epoch = static_alert_epoch.or(mem.alerted_epoch);
         if let Some((event_id, replaced @ false)) = &mut mem.suppressed {
             *replaced = true;
@@ -1519,7 +1548,7 @@ fn settle(
     let value = plate.0;
     mem.decide(plate);
     let first_match = |mem: &PlateMemory, with: PlateState| {
-        let remembered = [mem.would(with.0, with.2), Some(&mem.last)];
+        let remembered = [mem.would(rule.stands_for(with)), Some(&mem.last)];
         remembered.into_iter().flatten().find_map(|seen| {
             let mut o = seen.object.clone();
             stamp_plate_list(&mut o, with.0, with.1, with.2);

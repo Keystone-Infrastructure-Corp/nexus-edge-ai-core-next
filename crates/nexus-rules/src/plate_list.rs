@@ -140,26 +140,29 @@ pub fn stamp_plate_list(
     }
 }
 
-/// Every state, as value and "possible match", a rule is tried on while it is
-/// not true for a vehicle as it is.
-/// shortcut: without a list id, so a rule that compares `plate_list_id` is
-/// decided on the last frame alone; try each list when such a rule is used.
-pub(crate) const TRIED: [(PlateListValue, bool); 5] = [
-    (PlateListValue::Allow, false),
-    (PlateListValue::Watch, false),
-    (PlateListValue::Watch, true),
-    (PlateListValue::Unlisted, false),
-    (PlateListValue::Unreadable, false),
-];
-
-/// The place of a state in [`TRIED`]. Only a watch match can be possible.
-pub(crate) fn tried(value: PlateListValue, possible: bool) -> Option<usize> {
-    let state = (value, possible && value == PlateListValue::Watch);
-    TRIED.iter().position(|t| *t == state)
-}
-
 /// Value, list and "possible match", the arguments of [`stamp_plate_list`].
 pub(crate) type PlateState = (PlateListValue, Option<Uuid>, bool);
+
+/// Every state a rule is tried on while it is not true for a vehicle as it is:
+/// each value without a list, and a match on each list the rule names.
+/// shortcut: a list id counts as named when `when` has it written out in full;
+/// a rule that builds one from parts is decided on the last frame alone.
+pub(crate) fn tried_states(when: &str) -> Vec<PlateState> {
+    use PlateListValue::{Allow, Unlisted, Unreadable, Watch};
+    let mut states = vec![(Unlisted, None, false), (Unreadable, None, false)];
+    let named = (0..when.len())
+        .filter_map(|i| when.get(i..i + uuid::fmt::Hyphenated::LENGTH)?.parse().ok());
+    for list in std::iter::once(None).chain(named.map(Some)) {
+        if !states.contains(&(Allow, list, false)) {
+            states.extend([
+                (Allow, list, false),
+                (Watch, list, false),
+                (Watch, list, true),
+            ]);
+        }
+    }
+    states
+}
 
 /// What [`stamp_plate_list`] put on `o`; `None` for anything else.
 pub(crate) fn plate_list_of(o: &TrackedObject) -> Option<PlateState> {
