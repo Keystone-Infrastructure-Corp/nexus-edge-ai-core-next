@@ -220,6 +220,10 @@ mod tests {
                 verdict_confidence: None,
                 evidence_clip_ref: None,
                 plate_sighting_id: None,
+                plate_list: None,
+                plate_list_id: None,
+                plate_list_late: None,
+                plate_list_possible: None,
             }),
         }
     }

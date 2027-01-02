@@ -1611,6 +1611,7 @@ async fn pump_heartbeats<H: TunnelHandle>(
                     &alpr_modes,
                     plate_key,
                 ),
+                plate_list_version: None,
                 queued_alerts,
                 release,
                 health,

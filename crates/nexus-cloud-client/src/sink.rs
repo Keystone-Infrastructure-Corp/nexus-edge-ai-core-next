@@ -186,6 +186,10 @@ pub fn build_alert_envelope(alert: AlertProjection) -> (Envelope, String) {
         verdict_confidence: None,
         evidence_clip_ref: None,
         plate_sighting_id: alert.plate_sighting_id,
+        plate_list: None,
+        plate_list_id: None,
+        plate_list_late: None,
+        plate_list_possible: None,
     };
     // Stamp the edge's W3C trace id into meta.trace so the cloud can wire
     // the alert to its end-to-end App Insights trace. The alert is a root

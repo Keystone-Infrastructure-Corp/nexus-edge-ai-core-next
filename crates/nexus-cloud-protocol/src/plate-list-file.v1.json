@@ -1,0 +1,87 @@
+{
+  "format": 1,
+  "input": {
+    "list_version": 17,
+    "key_version": 2,
+    "now": "2026-12-31T00:00:00Z",
+    "lists": [
+      {
+        "id": "dddddddd-0000-4000-8000-000000000004",
+        "kind": "watch"
+      },
+      {
+        "id": "bbbbbbbb-0000-4000-8000-000000000002",
+        "kind": "watch"
+      },
+      {
+        "id": "cccccccc-0000-4000-8000-000000000003",
+        "kind": "allow"
+      },
+      {
+        "id": "aaaaaaaa-0000-4000-8000-000000000001",
+        "kind": "allow"
+      }
+    ],
+    "entries": [
+      {
+        "list_id": "bbbbbbbb-0000-4000-8000-000000000002",
+        "plate_token": "d71600742d99c06b5247e9b10bc1de311855a577fe79b3380b22a8f26aaaee0c",
+        "plate_token_folded": "9dfaa90623e0e82de15e3709744da63e51b285fc578e2cbaf446a2822c81b862",
+        "token_key_version": 2,
+        "expires_at": null,
+        "why": "kept: a watch entry without an expiry"
+      },
+      {
+        "list_id": "aaaaaaaa-0000-4000-8000-000000000001",
+        "plate_token": "b1b578e491d6ef6244535e21fa166acf4734df3c1eb2276f8ab8a3d106332047",
+        "plate_token_folded": "a8585e20ca091b3c2193c062490511eebedbafbc59486d20812f0f3aa0fbd8f4",
+        "token_key_version": 2,
+        "expires_at": "2027-01-01T00:00:00Z",
+        "why": "kept: an allow entry with an expiry"
+      },
+      {
+        "list_id": "aaaaaaaa-0000-4000-8000-000000000001",
+        "plate_token": "3b700c94834874c6b22b16efa02379149025988b7b0c693413ba5ae1a43e7027",
+        "plate_token_folded": "574e8a3e3b055581cc2371f3ac84b26dd0d4db010d9573816d2aa8e96e590739",
+        "token_key_version": 2,
+        "expires_at": "2026-12-31T00:00:00Z",
+        "why": "left out: it expired at now"
+      },
+      {
+        "list_id": "aaaaaaaa-0000-4000-8000-000000000001",
+        "plate_token": "d71600742d99c06b5247e9b10bc1de311855a577fe79b3380b22a8f26aaaee0c",
+        "plate_token_folded": "9dfaa90623e0e82de15e3709744da63e51b285fc578e2cbaf446a2822c81b862",
+        "token_key_version": 2,
+        "expires_at": null,
+        "why": "kept: the same plate on a second list"
+      },
+      {
+        "list_id": "bbbbbbbb-0000-4000-8000-000000000002",
+        "plate_token": "b1b578e491d6ef6244535e21fa166acf4734df3c1eb2276f8ab8a3d106332047",
+        "plate_token_folded": "a8585e20ca091b3c2193c062490511eebedbafbc59486d20812f0f3aa0fbd8f4",
+        "token_key_version": 1,
+        "expires_at": null,
+        "why": "left out: its tokens are under an older key version"
+      },
+      {
+        "list_id": "dddddddd-0000-4000-8000-000000000004",
+        "plate_token": "d71600742d99c06b5247e9b10bc1de311855a577fe79b3380b22a8f26aaaee0c",
+        "plate_token_folded": "9dfaa90623e0e82de15e3709744da63e51b285fc578e2cbaf446a2822c81b862",
+        "token_key_version": 2,
+        "expires_at": null,
+        "why": "kept: the same plate on a second watch list; the first entry in the file names the list"
+      },
+      {
+        "list_id": "bbbbbbbb-0000-4000-8000-000000000002",
+        "plate_token": "3b700c94834874c6b22b16efa02379149025988b7b0c693413ba5ae1a43e7027",
+        "plate_token_folded": "574e8a3e3b055581cc2371f3ac84b26dd0d4db010d9573816d2aa8e96e590739",
+        "token_key_version": 2,
+        "expires_at": "2026-12-31T12:00:00.900Z",
+        "why": "kept: a watch entry with an expiry, rounded down to a second"
+      }
+    ]
+  },
+  "file": "{\"format\":1,\"list_version\":17,\"key_version\":2,\"lists\":[{\"id\":\"aaaaaaaa-0000-4000-8000-000000000001\",\"kind\":\"allow\"},{\"id\":\"bbbbbbbb-0000-4000-8000-000000000002\",\"kind\":\"watch\"},{\"id\":\"cccccccc-0000-4000-8000-000000000003\",\"kind\":\"allow\"},{\"id\":\"dddddddd-0000-4000-8000-000000000004\",\"kind\":\"watch\"}],\"entries\":[{\"l\":1,\"t\":\"3b700c94834874c6b22b16efa0237914\",\"f\":\"574e8a3e3b055581cc2371f3ac84b26d\",\"x\":1798718400},{\"l\":0,\"t\":\"b1b578e491d6ef6244535e21fa166acf\",\"x\":1798761600},{\"l\":0,\"t\":\"d71600742d99c06b5247e9b10bc1de31\"},{\"l\":1,\"t\":\"d71600742d99c06b5247e9b10bc1de31\",\"f\":\"9dfaa90623e0e82de15e3709744da63e\"},{\"l\":3,\"t\":\"d71600742d99c06b5247e9b10bc1de31\",\"f\":\"9dfaa90623e0e82de15e3709744da63e\"}]}",
+  "size_bytes": 694,
+  "sha256": "afaf1c2828939bcfd2a61b0ac74a7c0008446f6256f78546a628bac86212c761"
+}
