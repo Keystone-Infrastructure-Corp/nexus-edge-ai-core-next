@@ -5,7 +5,7 @@
 //!
 //! Wire path:
 //!   * `from_config` defers to `yolo.rs::resolve_hailo_hef`, which
-//!     picks the shape-matched `yolo26n_<W>x<H>_hailo.hef` on the
+//!     picks `yolo26n_<W>x<H>_hailo.hef` (`yolo26s_…` for small) on the
 //!     native-16:9 ladder. When that returns `Some` AND `ep_priority`
 //!     contains `"hailo"`, this
 //!     detector is built. Otherwise `build_detector_for_yolo` keeps

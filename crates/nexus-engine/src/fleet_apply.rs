@@ -628,7 +628,7 @@ async fn apply_detector_config(
     })?;
     model
         .validate_finite()
-        .and_then(|()| s.inference_router.refuse_unrunnable_size(&model))
+        .and_then(|()| s.inference_router.refuse_camera_size(&model))
         .map_err(|why| {
             ApiError(
                 StatusCode::BAD_REQUEST,

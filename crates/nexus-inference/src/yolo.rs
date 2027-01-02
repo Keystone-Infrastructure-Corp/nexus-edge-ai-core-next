@@ -39,13 +39,14 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use ndarray::{s, Array2, Array4};
-use nexus_config::InferenceConfig;
+use nexus_config::{DetectorSize, InferenceConfig};
 use nexus_types::{BBox, Detection, Frame};
 use ort::value::TensorRef;
 use parking_lot::Mutex;
 use tracing::{debug, info, warn};
 
 use crate::detectors::{Detector, InferenceError};
+use crate::router::{closed_vocab_hef, lists_backend};
 use crate::session_tuning::{self, OrtSession, SessionTuning};
 
 /// Real ORT-backed YOLO detector.
@@ -595,7 +596,7 @@ pub(crate) fn map_coco_to_domain_label(class_id: i32) -> Option<&'static str> {
 /// between mock and real ORT impls without a typed cast at the call site.
 ///
 /// M_HAILO_EP: if `inference.ep_priority` puts `"hailo"` first AND a
-/// shape-matched HEF (`yolo26n_<W>x<H>_hailo.hef`) exists in the model
+/// HEF for the size and shape (`yolo26n_<W>x<H>_hailo.hef`) exists in the model
 /// pack, we dispatch to the Hailo-8 backed detector instead of the ORT
 /// one. This keeps a single `kind = "yolo"` config entry working for
 /// both x86_64 + Intel/AMD GPU boxes (ONNX) and Hailo-8 M.2 boxes (HEF)
@@ -621,18 +622,34 @@ pub fn build_detector_for_yolo(cfg: &InferenceConfig) -> Result<Arc<dyn Detector
             }
         }
     }
+    // SPEC-290 — small never runs on a Hailo host's CPU: nano takes its place,
+    // on the chip when that opens, and `/health` says so.
+    if cfg.model.size != DetectorSize::N && lists_backend(&cfg.ep_priority, "hailo") {
+        let mut nano = cfg.clone();
+        nano.model.size = DetectorSize::N;
+        let file = closed_vocab_hef(
+            cfg.model.size,
+            cfg.model.input_width,
+            cfg.model.input_height,
+        );
+        return Ok(crate::health::substitute_detector(
+            cfg,
+            build_detector_for_yolo(&nano)?,
+            format!("`{file}` did not open on the Hailo chip; running detector size `n` instead"),
+        ));
+    }
     match YoloOrtDetector::from_config(cfg) {
         Ok(d) => Ok(Arc::new(d)),
         Err(e) => Ok(crate::health::degraded_detector_for_config(cfg, e)),
     }
 }
 
-/// Look for a shape-matched yolo26n HEF artifact next to the ONNX pack.
+/// Look for the HEF of the configured size and shape next to the ONNX pack.
 /// Returns `Some(path)` only when the operator opted in via
 /// `ep_priority` AND a usable HEF exists on disk; otherwise falls
 /// through to ONNX.
 ///
-/// Resolution: `yolo26n_<W>x<H>_hailo.hef` — exact shape match against
+/// Resolution: `yolo26n_<W>x<H>_hailo.hef` (`yolo26s_…` for small) — exact match against
 /// `(cfg.model.input_width, cfg.model.input_height)`, so a camera
 /// configured at 1024×576 dispatches to that HEF and one at 512×288 to
 /// its HEF on the same host. No cross-shape or legacy-square fallback:
@@ -645,18 +662,12 @@ pub fn build_detector_for_yolo(cfg: &InferenceConfig) -> Result<Arc<dyn Detector
 /// mention "hailo" keeps the dispatcher under operator control.
 #[cfg(feature = "ep-hailo")]
 fn resolve_hailo_hef(cfg: &InferenceConfig) -> Option<PathBuf> {
-    let wants_hailo = cfg
-        .ep_priority
-        .iter()
-        .any(|ep| ep.eq_ignore_ascii_case("hailo"));
-    if !wants_hailo {
+    if !lists_backend(&cfg.ep_priority, "hailo") {
         return None;
     }
-    let pack = cfg.model.pack_path.as_ref()?;
-    let w = cfg.model.input_width;
-    let h = cfg.model.input_height;
-    let shape_matched = pack.join(format!("yolo26n_{w}x{h}_hailo.hef"));
-    shape_matched.exists().then_some(shape_matched)
+    let m = &cfg.model;
+    let hef = (m.pack_path.as_ref()?).join(closed_vocab_hef(m.size, m.input_width, m.input_height));
+    hef.exists().then_some(hef)
 }
 
 #[cfg(test)]
@@ -665,6 +676,39 @@ mod tests {
     use nexus_types::PixelFormat;
     use std::fs;
     use tempfile::TempDir;
+
+    /// SPEC-290 — small is never opened on a Hailo host's CPU: with its HEF
+    /// unusable, nano is built in its place and health names the file.
+    #[test]
+    fn small_on_a_hailo_host_gives_way_to_nano_not_to_the_cpu() {
+        let pack = TempDir::new().unwrap();
+        fs::write(pack.path().join("yolo26s_512x288_hailo.hef"), b"not one").unwrap();
+        let cfg = InferenceConfig {
+            ep_priority: vec!["hailo".into(), "cpu".into()],
+            model: nexus_config::ModelConfig {
+                size: DetectorSize::S,
+                input_width: 512,
+                input_height: 288,
+                pack_path: Some(pack.path().to_path_buf()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let _detector = build_detector_for_yolo(&cfg).unwrap();
+        let mine: Vec<String> = crate::health::degradations()
+            .into_iter()
+            .map(|d| d.reason)
+            .collect();
+        assert!(
+            mine.iter().any(|r| r.contains("yolo26s_512x288_hailo.hef")),
+            "{mine:?}"
+        );
+        // Nano's own file is missing here, which shows nano was the one tried.
+        assert!(
+            mine.iter().any(|r| r.contains("yolo26n_512x288.onnx")),
+            "{mine:?}"
+        );
+    }
 
     #[test]
     fn preprocess_basic_shape() {

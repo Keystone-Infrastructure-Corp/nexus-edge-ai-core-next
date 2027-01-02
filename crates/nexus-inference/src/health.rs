@@ -169,6 +169,25 @@ pub fn degraded_detector_for_config(
     degraded_detector_in_layer(&cfg.model.kind, Some(layer_identity(cfg)), reason)
 }
 
+/// `inner` running in place of the model `cfg` asked for: it detects, and its
+/// health says why it is not that model.
+#[cfg(feature = "ort")]
+pub(crate) fn substitute_detector(
+    cfg: &InferenceConfig,
+    inner: Arc<dyn Detector>,
+    reason: String,
+) -> Arc<dyn Detector> {
+    tracing::error!(kind = %cfg.model.kind, %reason, "detector replaced");
+    Arc::new(DegradedDetector {
+        inner,
+        _registration: register(DetectorDegradation {
+            kind: cfg.model.kind.clone(),
+            layer: Some(layer_identity(cfg)),
+            reason,
+        }),
+    })
+}
+
 fn degraded_detector_in_layer(
     kind: &str,
     layer: Option<String>,
