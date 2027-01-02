@@ -1059,8 +1059,17 @@ pub async fn get_inference_model(
     Ok(Json(compute_inference_model_out(&s).await))
 }
 
+/// The boot model with the size that really runs: the router boots on nano
+/// when this core cannot run the configured one.
+fn running_model(s: &ApiState) -> nexus_config::ModelConfig {
+    nexus_config::ModelConfig {
+        size: s.inference_router.default_size(),
+        ..(*s.current_inference_model).clone()
+    }
+}
+
 async fn compute_inference_model_out(s: &ApiState) -> InferenceModelOut {
-    let current = ModelView::from_full(&s.current_inference_model);
+    let current = ModelView::from_full(&running_model(s));
     let pending = read_persisted_model(&s.store)
         .await
         .map(|m| ModelView::from_full(&m))
@@ -1095,7 +1104,7 @@ pub async fn put_inference_model(
     // accumulate); fall back to the boot-time snapshot.
     let mut merged = read_persisted_model(&s.store)
         .await
-        .unwrap_or_else(|| (*s.current_inference_model).clone());
+        .unwrap_or_else(|| running_model(&s));
 
     if let Some(kind) = patch.kind {
         let trimmed = kind.trim();
@@ -1170,12 +1179,19 @@ pub async fn put_inference_model(
 
     // Member sizes are TOML-only, so this form could not fix one it refused.
     if merged.size != nexus_config::DetectorSize::N {
+        // The check below fills a missing pack from the running core; boot does not.
+        if merged.pack_path.is_none() {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "detector size `s` needs a model pack, and this would leave pack_path empty".into(),
+            ));
+        }
         s.inference_router
             .refuse_unrunnable_size(&merged)
             .map_err(|why| ApiError(StatusCode::BAD_REQUEST, why))?;
     }
 
-    let before_view = ModelView::from_full(&s.current_inference_model);
+    let before_view = ModelView::from_full(&running_model(&s));
     let after_view = ModelView::from_full(&merged);
     let before_str = serde_json::to_string(&before_view).ok();
     let after_str = serde_json::to_string(&after_view).ok();

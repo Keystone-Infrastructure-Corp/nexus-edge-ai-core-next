@@ -566,6 +566,12 @@ impl InferenceRouter {
         &self.default_key.kind
     }
 
+    /// SPEC-288 — the size the default detector runs, which is nano when
+    /// this core could not run the one configured.
+    pub fn default_size(&self) -> DetectorSize {
+        self.default_key.size
+    }
+
     /// SPEC-227 — why this core cannot run `model`'s detector size, checked
     /// before a config is saved so a refused one leaves the camera on the
     /// model it runs now. Size `s` on an ensemble member is always refused.

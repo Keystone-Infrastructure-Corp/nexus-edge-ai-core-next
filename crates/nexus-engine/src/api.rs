@@ -19790,6 +19790,36 @@ pub(crate) mod tests {
         assert!(saved_model(&store).await.is_none());
     }
 
+    /// SPEC-288 — a core that booted small without its file runs nano, and
+    /// says so: `current` is what runs, not what was asked for.
+    #[tokio::test]
+    async fn core_wide_detector_size_reports_the_one_running() {
+        let pack = tempfile::tempdir().unwrap();
+        let model = nexus_config::ModelConfig {
+            pack_path: Some(pack.path().to_path_buf()),
+            size: nexus_config::DetectorSize::S,
+            ..yolo_core(512)
+        };
+        let (app, _store, _dir, _reg, _bus) = build_test_router_with_model(None, model).await;
+        let (_, body) = cold_call(&app, Method::GET, INFERENCE, None).await;
+        assert_eq!(body["current"]["size"], "n", "{body}");
+
+        let other = serde_json::json!({ "score_threshold": 0.5 });
+        let (status, body) = cold_call(&app, Method::PUT, INFERENCE, Some(other)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    /// SPEC-288 — boot takes the saved model as it is, so a small size saved
+    /// without a model pack could never start.
+    #[tokio::test]
+    async fn core_wide_detector_size_needs_the_saved_model_pack() {
+        let (app, store, _dirs) = size_app().await;
+        let no_pack = serde_json::json!({ "size": "s", "pack_path": "" });
+        let (status, body) = cold_call(&app, Method::PUT, INFERENCE, Some(no_pack)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(saved_model(&store).await.is_none());
+    }
+
     /// SPEC-288 — leaving `yolo` drops a stored small size, so the save is
     /// not refused.
     #[tokio::test]
