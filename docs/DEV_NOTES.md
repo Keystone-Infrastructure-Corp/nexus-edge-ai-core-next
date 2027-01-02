@@ -101,6 +101,30 @@ future automated agents who need to skip the same potholes we already hit.
   runs `git diff --exit-code -- ui/src/api/types/`. Re-commit the
   generated files when you change a `#[derive(TS)]` type.
 
+## Test tarball without a release
+
+`candidate.yml` builds the same `linux-x86_64` tarball as a release for one
+commit and keeps it, with its `.sha256`, as a workflow artifact for 3 days. It
+makes no release, channel or cloud change and is unsigned. Anyone signed in to
+GitHub can download the artifact. The branch must contain `candidate.yml`; add
+`-f sha=<full sha>` for an older commit on it.
+
+```bash
+gh workflow run candidate.yml --ref <branch>
+gh run list --workflow candidate.yml --branch <branch> --limit 1
+gh run download <run-id> --pattern 'nexus-edge-*'
+```
+
+On the test box, with the `.sha256` beside the tarball, unpack it and run its
+`scripts/install.sh --tarball <file> --keep-config`. The installer warns that
+the release is unsigned, then continues (`NEXUS_REQUIRE_SIGNATURE=1` refuses it).
+
+The version is `0.0.0-candidate.g<sha>`: below every release, and not the plain
+`X.Y.Z` that routine cloud updates need, so the box stays on the test build until
+you move it. Go back with `sudo /opt/nexus/current/scripts/install.sh --rollback`.
+That returns to whatever ran before, so after two test builds in a row install
+the release by version instead ([INSTALL 6.7](INSTALL.md#67-upgrades--rollback)).
+
 ## Working with long-running processes
 
 - Background-mode terminals get killed when the chat tool cleans up,
