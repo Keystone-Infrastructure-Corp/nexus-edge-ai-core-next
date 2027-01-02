@@ -600,4 +600,58 @@ mod tests {
         assert!(tables.contains(&"cameras".to_string()), "{tables:?}");
         assert!(!tables.contains(&"plate_spool".to_string()), "{tables:?}");
     }
+
+    /// SPEC-255: the record of suppressed alerts stays on the box.
+    #[tokio::test]
+    async fn snapshot_holds_nothing_of_the_plate_suppressions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::Store::open(&nexus_config::StoreConfig {
+            url: format!("sqlite:{}?mode=rwc", dir.path().join("nexus.db").display()),
+            seed_from_config: false,
+            duckdb_attach: false,
+            duckdb_path: dir.path().join("unused.duckdb"),
+        })
+        .await
+        .unwrap();
+        let token = "3c".repeat(32);
+        store
+            .record_plate_suppression(&crate::PlateSuppression {
+                event_id: "e-1".into(),
+                camera_id: 1,
+                rule_id: "r-1".into(),
+                sighting_id: "s-1".into(),
+                plate_token: token.clone(),
+                token_key_version: 1,
+                list_id: "l-1".into(),
+                created_at_ms: 1,
+            })
+            .await
+            .unwrap();
+        let live: String = sqlx::query_scalar("SELECT plate_token FROM plate_suppressions")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(live, token);
+
+        let bytes = export_scrubbed_snapshot(store.pool()).await.unwrap();
+
+        assert!(!bytes.windows(token.len()).any(|w| w == token.as_bytes()));
+        let out = dir.path().join("snapshot.sqlite");
+        std::fs::write(&out, &bytes).unwrap();
+        let mut snap = SqliteConnectOptions::new()
+            .filename(&out)
+            .connect()
+            .await
+            .unwrap();
+        let tables: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table'")
+                .fetch_all(&mut snap)
+                .await
+                .unwrap();
+        assert!(tables.contains(&"cameras".to_string()), "{tables:?}");
+        assert!(
+            !tables.contains(&"plate_suppressions".to_string()),
+            "{tables:?}"
+        );
+    }
 }
