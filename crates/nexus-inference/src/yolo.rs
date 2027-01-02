@@ -627,16 +627,8 @@ pub fn build_detector_for_yolo(cfg: &InferenceConfig) -> Result<Arc<dyn Detector
     if cfg.model.size != DetectorSize::N && lists_backend(&cfg.ep_priority, "hailo") {
         let mut nano = cfg.clone();
         nano.model.size = DetectorSize::N;
-        let file = closed_vocab_hef(
-            cfg.model.size,
-            cfg.model.input_width,
-            cfg.model.input_height,
-        );
-        return Ok(crate::health::substitute_detector(
-            cfg,
-            build_detector_for_yolo(&nano)?,
-            format!("`{file}` did not open on the Hailo chip; running detector size `n` instead"),
-        ));
+        let nano = build_detector_for_yolo(&nano)?;
+        return Ok(crate::health::nano_in_place_of(cfg, nano));
     }
     match YoloOrtDetector::from_config(cfg) {
         Ok(d) => Ok(Arc::new(d)),

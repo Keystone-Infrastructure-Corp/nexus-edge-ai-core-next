@@ -90,7 +90,7 @@ pub struct HailoYoloDetector {
 impl HailoYoloDetector {
     /// Build from a resolved [`InferenceConfig`]. Caller must have
     /// already established that the pack-resolved HEF
-    /// (`yolo26n_<W>x<H>_hailo.hef`) exists — the dispatcher in
+    /// (`yolo26n_<W>x<H>_hailo.hef`, `yolo26s_…` for small) exists — the dispatcher in
     /// `crate::yolo::build_detector_for_yolo` does that check before
     /// calling.
     pub fn from_config(cfg: &InferenceConfig, hef_path: &Path) -> Result<Self, InferenceError> {

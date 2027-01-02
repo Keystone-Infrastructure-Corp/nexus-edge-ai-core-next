@@ -175,6 +175,8 @@ use tracing::{info, warn};
 pub struct InferenceLayer {
     pub detector: Arc<dyn Detector>,
     pub pool: Option<Arc<DetectorPool>>,
+    /// Names this layer in [`health::degradations`].
+    identity: String,
 }
 
 /// Build the inference layer per config.
@@ -192,6 +194,7 @@ fn build_layer(
             Ok(InferenceLayer {
                 detector: build_detector_with_context(cfg, ctx)?,
                 pool: None,
+                identity: health::layer_identity(cfg),
             })
         }
         InferenceBackendKind::Pool => {
@@ -227,6 +230,7 @@ fn build_layer(
             Ok(InferenceLayer {
                 detector: pool.clone() as Arc<dyn Detector>,
                 pool: Some(pool),
+                identity: health::layer_identity(cfg),
             })
         }
     }
@@ -281,6 +285,7 @@ pub fn build_with_context(
             Ok(InferenceLayer {
                 detector: build_detector_with_context(cfg, ctx)?,
                 pool: None,
+                identity: health::layer_identity(cfg),
             })
         }
         InferenceBackendKind::Pool => {

@@ -6865,6 +6865,7 @@ pub(crate) mod tests {
                 default_kind: "mock".into(),
                 default_input_width: 512,
                 default_input_height: 288,
+                camera_size: None,
                 kinds: vec![],
                 by_kind: std::collections::BTreeMap::new(),
             }),

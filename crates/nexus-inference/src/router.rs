@@ -419,7 +419,7 @@ impl InferenceRouter {
 
     /// `key`, or the same model at the size built in its place.
     fn built(&self, key: LayerKey) -> Option<LayerKey> {
-        let other = if lists_backend(&self.host.ep_priority, "hailo") {
+        let other = if one_size(&self.host, &key.kind) {
             self.host.model.size
         } else {
             DetectorSize::N
@@ -442,13 +442,25 @@ impl InferenceRouter {
     }
 
     /// SPEC-227 — the detector size of the layer [`Self::main_key`] picks:
-    /// `n` when a requested `s` was refused at boot.
+    /// `n` when a requested `s` was refused at boot, or did not open.
     pub fn main_size(&self, cam: &CameraConfig) -> DetectorSize {
-        self.main_key(cam).size
+        self.size_running(&self.main_key(cam))
     }
 
-    /// The camera's E3 low-res layer, when it asked for one and it built; a
-    /// small camera whose low-res shape was refused runs nano there.
+    /// The size `key`'s layer detects with: nano when a Hailo chip could not
+    /// open the small file (SPEC-290), which a worker process reports late.
+    fn size_running(&self, key: &LayerKey) -> DetectorSize {
+        let replaced = key.size != DetectorSize::N
+            && (self.layers.get(key)).is_some_and(|l| crate::health::runs_nano(&l.identity));
+        if replaced {
+            DetectorSize::N
+        } else {
+            key.size
+        }
+    }
+
+    /// The camera's E3 low-res layer, when it asked for one and it built, at
+    /// the size [`settle_size`] gave that shape.
     fn low_res_key(&self, cam: &CameraConfig) -> Option<LayerKey> {
         let key = LayerKey {
             input_w: cam.behavior.detector_downscale_to_width?,
@@ -572,7 +584,13 @@ impl InferenceRouter {
     /// SPEC-288 — the size the default detector runs, which is nano when
     /// this core could not run the one configured.
     pub fn default_size(&self) -> DetectorSize {
-        self.default_key.size
+        self.size_running(&self.default_key)
+    }
+
+    /// SPEC-290 — the size a camera's own `yolo` model must have here: the
+    /// core's on a Hailo chip, any elsewhere (`None`).
+    pub fn camera_size(&self) -> Option<DetectorSize> {
+        one_size(&self.host, "yolo").then_some(self.host.model.size)
     }
 
     /// SPEC-227 — why this core cannot run `model`'s detector size, checked
@@ -624,6 +642,12 @@ pub(crate) fn lists_backend(ep_priority: &[String], name: &str) -> bool {
     ep_priority
         .iter()
         .any(|ep| ep.trim().eq_ignore_ascii_case(name))
+}
+
+/// Whether every model of `kind` must have the core's size: the
+/// closed-vocabulary ones, on a Hailo chip.
+fn one_size(host: &InferenceConfig, kind: &str) -> bool {
+    is_closed_vocab(kind) && lists_backend(&host.ep_priority, "hailo")
 }
 
 /// `npu` by name, or the `openvino` entry pointed at one through `OV_DEVICE`.
@@ -686,21 +710,24 @@ fn refuse_unrunnable_size(cfg: &InferenceConfig) -> Result<(), String> {
 /// See [`InferenceRouter::refuse_camera_size`]; `cfg` is the camera's derived
 /// config and `host` the core's, at the size it runs.
 fn refuse_camera_size(host: &InferenceConfig, cfg: &InferenceConfig) -> Result<(), String> {
+    /// The sizes `m` loads on the chip; an ensemble member is always nano.
+    fn other_size(host: &InferenceConfig, m: &ModelConfig) -> Option<DetectorSize> {
+        if one_size(host, &m.kind) {
+            return (m.size != host.model.size).then_some(m.size);
+        }
+        m.members.iter().find_map(|m| other_size(host, m))
+    }
     refuse_unrunnable_size(cfg)?;
-    let (asked, runs) = (cfg.model.size, host.model.size);
-    if asked != runs
-        && is_closed_vocab(&cfg.model.kind)
-        && lists_backend(&host.ep_priority, "hailo")
-    {
-        let name = |s| if s == DetectorSize::N { "n" } else { "s" };
-        return Err(format!(
+    let name = |s| if s == DetectorSize::N { "n" } else { "s" };
+    match other_size(host, &cfg.model) {
+        None => Ok(()),
+        Some(asked) => Err(format!(
             "detector size `{}` is refused: a Hailo chip runs one size for every camera, and \
              this core runs `{}`",
             name(asked),
-            name(runs)
-        ));
+            name(host.model.size)
+        )),
     }
-    Ok(())
 }
 
 /// `model` as this host can run it, and why its size was changed when it was:
@@ -715,7 +742,7 @@ fn settle_size(
         return (Some(cfg), None);
     };
     to_nano(&mut cfg.model);
-    if is_closed_vocab(&cfg.model.kind) && lists_backend(&host.ep_priority, "hailo") {
+    if one_size(host, &cfg.model.kind) {
         cfg.model.size = host.model.size;
     }
     let runs = refuse_camera_size(host, &cfg).is_ok();
@@ -1640,6 +1667,79 @@ mod tests {
         let router = InferenceRouter::build(&host, &cams).unwrap();
         assert_eq!(router.layer_keys(), ["yolo@512x288", "yolo@1024x576"]);
         assert_eq!(router.main_size(&cams[0]), DetectorSize::N);
+    }
+
+    /// SPEC-290 — an ensemble's `yolo` member always builds as nano, a second
+    /// size on a small Hailo core: refused on save, the core's default at boot.
+    #[cfg(not(feature = "ort"))]
+    #[test]
+    fn a_small_hailo_core_refuses_an_ensemble_with_a_yolo_member() {
+        let pack = tempfile::tempdir().unwrap();
+        std::fs::write(pack.path().join("yolo26s_512x288_hailo.hef"), b"").unwrap();
+        let ensemble = |kind: &str| ModelConfig {
+            kind: "ensemble".into(),
+            members: vec![ModelConfig {
+                kind: kind.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut host = yolo_host(pack.path(), "hailo");
+        host.model.size = DetectorSize::S;
+        let cams = [with_override(1, ensemble("closed_vocab"))];
+        let router = InferenceRouter::build(&host, &cams).unwrap();
+        assert_eq!(router.layer_keys(), ["yolo:s@512x288"]);
+        let why = router.refuse_camera_size(&ensemble("yolo")).unwrap_err();
+        assert!(why.contains("one size"), "{why}");
+        assert_eq!(router.refuse_camera_size(&ensemble("mock")), Ok(()));
+
+        host.model.size = DetectorSize::N;
+        let router = InferenceRouter::build(&host, &[]).unwrap();
+        assert_eq!(router.refuse_camera_size(&ensemble("yolo")), Ok(()));
+    }
+
+    /// SPEC-290 — another kind carries no size, so one saved with `s` runs its
+    /// own layer on a small Hailo core, not the core's default.
+    #[cfg(not(feature = "ort"))]
+    #[test]
+    fn another_kind_saved_with_a_size_keeps_its_own_layer_on_hailo() {
+        let pack = tempfile::tempdir().unwrap();
+        std::fs::write(pack.path().join("yolo26s_512x288_hailo.hef"), b"").unwrap();
+        let mut host = yolo_host(pack.path(), "hailo");
+        host.model.size = DetectorSize::S;
+        let cam = with_override(
+            1,
+            ModelConfig {
+                kind: "yolo_world".into(),
+                ..small(512, 288)
+            },
+        );
+        let router = InferenceRouter::build(&host, std::slice::from_ref(&cam)).unwrap();
+        assert_eq!(router.main_model(&cam).0, "yolo_world");
+    }
+
+    /// SPEC-290 — when the chip could not open small, nano runs in its place
+    /// and is the size reported. A worker process says so over its health
+    /// message, after the layer is built.
+    #[cfg(not(feature = "ort"))]
+    #[test]
+    fn a_replaced_small_detector_is_reported_as_nano() {
+        let pack = tempfile::tempdir().unwrap();
+        std::fs::write(pack.path().join("yolo26s_512x288_hailo.hef"), b"").unwrap();
+        let mut host = yolo_host(pack.path(), "hailo");
+        host.model.size = DetectorSize::S;
+        let router = InferenceRouter::build(&host, &[]).unwrap();
+        let camera = cam(1, None);
+        let sizes = || (router.default_size(), router.main_size(&camera));
+        assert_eq!(sizes(), (DetectorSize::S, DetectorSize::S));
+
+        // What the worker builds from: the same config, over JSON.
+        let sent = serde_json::to_string(&host).unwrap();
+        let replaced = crate::health::replaced_by_nano(&serde_json::from_str(&sent).unwrap());
+        let held = crate::health::register(replaced);
+        assert_eq!(sizes(), (DetectorSize::N, DetectorSize::N));
+        drop(held);
+        assert_eq!(sizes(), (DetectorSize::S, DetectorSize::S));
     }
 
     /// SPEC-290 — a camera moved onto the core's size asks that layer for its

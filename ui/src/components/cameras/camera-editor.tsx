@@ -51,6 +51,7 @@ import {
   shapeFromKey,
   shapeKey,
   shapesForKind,
+  withCameraSize,
 } from "@/lib/model-sizes";
 import {
   alprModeLabel,
@@ -1607,7 +1608,7 @@ function ModelOverrideEditor({
     if (!cleaned.kind) {
       onChange(null);
     } else {
-      onChange(cleaned);
+      onChange(withCameraSize(cleaned, catalog.data?.camera_size));
     }
   };
 
