@@ -37,9 +37,10 @@ mod plate_tests;
 
 use plate_list::{plate_list_of, PlateState};
 pub use plate_list::{
-    stamp_plate_list, PlateListValue, PlateRead, TrackFinal, PLATE_LIST_ID_KEY, PLATE_LIST_KEY,
-    PLATE_LIST_LATE_KEY, PLATE_LIST_POSSIBLE_KEY, PLATE_LIST_SUPERSEDES_KEY,
-    PLATE_LIST_SUPPRESSED_KEY,
+    stamp_plate_list, PlateListGate, PlateListValue, PlateRead, TrackFinal, TrackPlateState,
+    END_GRACE, HOLD_AFTER_THRESHOLD, HOLD_MAX, HOLD_WITHOUT_PLATE, PLATE_LIST_ID_KEY,
+    PLATE_LIST_KEY, PLATE_LIST_LATE_KEY, PLATE_LIST_POSSIBLE_KEY, PLATE_LIST_SUPERSEDES_KEY,
+    PLATE_LIST_SUPPRESSED_KEY, STABLE_AGE_FRAMES, STALL_AFTER,
 };
 
 const STATIC_ALERT_EPOCH_ATTRIBUTE_KEY: &str = "tracker.static_alert_epoch";

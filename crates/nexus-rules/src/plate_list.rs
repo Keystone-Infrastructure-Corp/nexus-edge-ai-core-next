@@ -1,11 +1,15 @@
 //! SPEC-255: what a plate list says about a vehicle track, and how a tracked
 //! object carries it to the rules.
 
+use std::collections::BTreeMap;
 use std::fmt;
+use std::time::{Duration, Instant};
 
 use nexus_types::TrackedObject;
 use serde_json::Value as JsonValue;
 use uuid::Uuid;
+
+use crate::{birth, SAME_BIRTH};
 
 /// The attributes of a vehicle track, and the same keys in an event's context.
 pub const PLATE_LIST_KEY: &str = "plate_list";
@@ -142,6 +146,294 @@ pub(crate) fn plate_list_of(o: &TrackedObject) -> Option<PlateState> {
         text(PLATE_LIST_ID_KEY).and_then(|id| id.parse().ok()),
         o.attributes.get(PLATE_LIST_POSSIBLE_KEY) == Some(&JsonValue::Bool(true)),
     ))
+}
+
+/// How long a rule waits for a vehicle's plate once the plate is wide enough to
+/// read, and when it never is.
+pub const HOLD_AFTER_THRESHOLD: Duration = Duration::from_secs(2);
+pub const HOLD_WITHOUT_PLATE: Duration = Duration::from_secs(10);
+/// No vehicle is held longer than this after its track became stable.
+pub const HOLD_MAX: Duration = HOLD_AFTER_THRESHOLD.saturating_add(HOLD_WITHOUT_PLATE);
+/// How long a track that left waits for its final read.
+pub const END_GRACE: Duration = Duration::from_secs(2);
+/// Frames a track must have been seen before its wait starts.
+pub const STABLE_AGE_FRAMES: u32 = 5;
+/// Without a frame for this long the stream has stopped.
+pub const STALL_AFTER: Duration = Duration::from_secs(1);
+
+/// What the plate worker knows of one track, as of now.
+#[derive(Debug, Clone)]
+pub struct TrackPlateState {
+    pub track_id: u64,
+    /// When the track began, in capture time: an id can be used again.
+    pub born: Instant,
+    /// The capture time of the first frame whose plate was wide enough to read.
+    pub threshold_at: Option<Instant>,
+    pub read: Option<PlateRead>,
+}
+
+/// Births further apart than this are two tracks. The worker and the gate each
+/// take it from the age on a frame, which is cut to a whole ms.
+const SAME_TRACK: Duration = Duration::from_millis(100);
+
+fn apart(a: Instant, b: Instant) -> Duration {
+    a.saturating_duration_since(b)
+        .max(b.saturating_duration_since(a))
+}
+
+/// One moment on both clocks: capture stamps can stand still or jump, and real
+/// time alone would hold a vehicle longer when frames arrive late.
+#[derive(Clone, Copy)]
+struct Mark {
+    captured: Instant,
+    real: Instant,
+}
+
+impl Mark {
+    /// The real time at which `wait` has passed on either clock, if the capture
+    /// clock runs on from `last`.
+    fn ends(self, wait: Duration, last: Mark) -> Instant {
+        let passed = last.captured.saturating_duration_since(self.captured);
+        let after = |from: Instant, wait| from.checked_add(wait).unwrap_or(from);
+        after(self.real, wait).min(after(last.real, wait.saturating_sub(passed)))
+    }
+}
+
+/// A vehicle track in view, or one that left and waits for its final read.
+struct GateTrack {
+    /// See [`birth`]; `None` while unknown.
+    born: Option<Instant>,
+    age_frames: u32,
+    /// The frame it became stable on; its first frame until then.
+    start: Mark,
+    stable: bool,
+    /// The capture time of the threshold frame and when it was first reported.
+    threshold: Option<Mark>,
+    read: Option<PlateRead>,
+    /// The rules have had a value other than `Pending`: it never waits again.
+    decided: bool,
+    left: Option<Mark>,
+}
+
+impl GateTrack {
+    fn is_another(&self, o: &TrackedObject, born: Option<Instant>) -> bool {
+        let moved = self.born.zip(born).map(|(a, b)| apart(a, b));
+        o.age_frames < self.age_frames || moved.is_some_and(|d| d > SAME_BIRTH)
+    }
+
+    /// Take what the worker knows now, in place of what it knew before.
+    fn update(&mut self, id: u64, states: &[TrackPlateState], now: Instant, last: Mark) {
+        let state = states.iter().find(|s| {
+            let same = |born| apart(born, s.born) <= SAME_TRACK;
+            s.track_id == id && self.born.is_some_and(same)
+        });
+        // A read that says `Pending` would hold a rule for ever.
+        self.read = state
+            .and_then(|s| s.read.clone())
+            .filter(|r| r.value != PlateListValue::Pending);
+        // A threshold frame told after the wait ran out does not reopen it.
+        if self.threshold.is_none() && now < self.hold_ends(last) {
+            self.threshold = state.and_then(|s| s.threshold_at).map(|captured| Mark {
+                captured,
+                real: now,
+            });
+        }
+    }
+
+    fn hold_ends(&self, last: Mark) -> Instant {
+        // A track that never gets stable, as when the stream stops, must not
+        // wait for ever.
+        let wait = if self.stable && self.threshold.is_none() {
+            HOLD_WITHOUT_PLATE
+        } else {
+            HOLD_MAX
+        };
+        let end = self.start.ends(wait, last);
+        self.threshold
+            .map_or(end, |t| end.min(t.ends(HOLD_AFTER_THRESHOLD, last)))
+    }
+
+    /// When the rules must be told of this track outside a frame, if at all.
+    fn report_at(&self, last: Mark) -> Option<Instant> {
+        let hold = (!self.decided).then(|| self.hold_ends(last));
+        let Some(left) = self.left else {
+            return hold;
+        };
+        // Leaving never lengthens a hold.
+        let grace = left.ends(END_GRACE, last);
+        Some(hold.map_or(grace, |hold| hold.min(grace)))
+    }
+}
+
+/// Decides when a vehicle stops waiting for its plate. One per camera, run by
+/// the camera's frame loop. Every wait is measured on the capture stamps and in
+/// real time, and ends when it has passed on either.
+pub struct PlateListGate {
+    live: bool,
+    /// In id order, so that the finals of one call have an order.
+    tracks: BTreeMap<u64, GateTrack>,
+    /// The last frame.
+    last: Option<Mark>,
+}
+
+impl PlateListGate {
+    /// `live`: the camera reads plates. On any other, no plate is waited for.
+    pub fn new(live: bool) -> Self {
+        Self {
+            live,
+            tracks: BTreeMap::new(),
+            last: None,
+        }
+    }
+
+    /// Put the plate state of each vehicle on a frame's objects. `captured` is
+    /// the frame's monotonic capture time and `now` the real one. Returns the
+    /// tracks to pass to `RuleEvaluator::finish_tracks` after this frame.
+    pub fn stamp(
+        &mut self,
+        states: &[TrackPlateState],
+        tracked: &mut [TrackedObject],
+        captured: Instant,
+        now: Instant,
+    ) -> Vec<TrackFinal> {
+        let vehicle = |o: &TrackedObject| o.label.starts_with("vehicle");
+        if !self.live {
+            for o in tracked.iter_mut().filter(|o| vehicle(o)) {
+                stamp_plate_list(o, PlateListValue::Unreadable, None, false);
+            }
+            return Vec::new();
+        }
+        let at = Mark {
+            captured,
+            real: now,
+        };
+        self.last = Some(at);
+        // Each has left, unless it is found below.
+        for t in self.tracks.values_mut() {
+            t.left.get_or_insert(at);
+        }
+        for o in tracked.iter() {
+            let born = birth(o, captured);
+            let known = self.tracks.get(&o.track_id);
+            if known.is_some_and(|t| t.is_another(o, born)) {
+                // No final: it would settle the new vehicle, which has the same
+                // id. The evaluator sees the new birth and settles the old one.
+                self.tracks.remove(&o.track_id);
+            }
+            if vehicle(o) {
+                self.tracks.entry(o.track_id).or_insert(GateTrack {
+                    born,
+                    age_frames: o.age_frames,
+                    start: at,
+                    stable: false,
+                    threshold: None,
+                    read: None,
+                    decided: false,
+                    left: None,
+                });
+            }
+            let Some(t) = self.tracks.get_mut(&o.track_id) else {
+                continue;
+            };
+            t.left = None;
+            t.born = t.born.or(born);
+            t.age_frames = o.age_frames;
+            if !t.stable && o.age_frames >= STABLE_AGE_FRAMES {
+                t.stable = true;
+                t.start = at;
+            }
+        }
+        self.update(states, now);
+        for o in tracked.iter_mut().filter(|o| vehicle(o)) {
+            let Some(t) = self.tracks.get_mut(&o.track_id) else {
+                continue;
+            };
+            t.decided |= t.read.is_some() || now >= t.hold_ends(at);
+            let (value, list_id, possible) = match &t.read {
+                Some(r) => (r.value, r.list_id, r.possible),
+                None if t.decided => (PlateListValue::Unreadable, None, false),
+                None => (PlateListValue::Pending, None, false),
+            };
+            stamp_plate_list(o, value, list_id, possible);
+        }
+        self.report(now)
+    }
+
+    /// [`Self::stamp`] while no frame arrives: also ends the wait of a vehicle
+    /// still in view, which no frame would.
+    pub fn tick(&mut self, states: &[TrackPlateState], now: Instant) -> Vec<TrackFinal> {
+        self.update(states, now);
+        self.report(now)
+    }
+
+    fn update(&mut self, states: &[TrackPlateState], now: Instant) {
+        if let Some(last) = self.last {
+            for (id, t) in &mut self.tracks {
+                t.update(*id, states, now, last);
+            }
+        }
+    }
+
+    /// The tracks the rules must hear of now and no object tells them of: each
+    /// that left and is due, and each in view that was last seen waiting and
+    /// whose wait is over.
+    fn report(&mut self, now: Instant) -> Vec<TrackFinal> {
+        let Some(last) = self.last else {
+            return Vec::new();
+        };
+        let mut finals = Vec::new();
+        self.tracks.retain(|&track_id, t| {
+            let left = t.left.is_some();
+            let over = t.report_at(last).is_some_and(|at| now >= at);
+            if !over && !(left && t.read.as_ref().is_some_and(|r| r.is_final)) {
+                return true;
+            }
+            t.decided = true;
+            finals.push(TrackFinal {
+                track_id,
+                read: t.read.clone(),
+            });
+            !left
+        });
+        finals
+    }
+
+    /// The real time at which [`Self::tick`] has something to report if no
+    /// frame arrives before; it may have passed.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        let last = self.last?;
+        // The next frame ends the wait of a vehicle in view, if there is one.
+        let stalled = last.real.checked_add(STALL_AFTER).unwrap_or(last.real);
+        let due = |t: &GateTrack| {
+            let at = t.report_at(last)?;
+            Some(if t.left.is_some() {
+                at
+            } else {
+                at.max(stalled)
+            })
+        };
+        self.tracks.values().filter_map(due).min()
+    }
+
+    /// The camera stops: the last word on every track.
+    pub fn finish_all(&mut self, states: &[TrackPlateState]) -> Vec<TrackFinal> {
+        if let Some(last) = self.last {
+            self.update(states, last.real);
+        }
+        std::mem::take(&mut self.tracks)
+            .into_iter()
+            .map(|(track_id, t)| TrackFinal {
+                track_id,
+                read: t.read,
+            })
+            .collect()
+    }
+
+    /// The read a track still known has its value from, for the caller that
+    /// writes a suppression row.
+    pub fn read_for(&self, track_id: u64) -> Option<&PlateRead> {
+        self.tracks.get(&track_id)?.read.as_ref()
+    }
 }
 
 #[cfg(test)]
