@@ -2696,6 +2696,8 @@ async fn get_rules_schema(State(s): State<ApiState>) -> Json<RulesSchemaResp> {
             "motion.zone_state",
             "motion.zone_ids",
             "group.size",
+            "plate_list",
+            "plate_list_possible",
         ],
     })
 }
@@ -7503,6 +7505,24 @@ pub(crate) mod tests {
             r.extensions_mut().insert(ConnectInfo(remote_peer()));
             let res = app.clone().oneshot(r).await.unwrap();
             assert_eq!(res.status(), StatusCode::OK, "GET {uri}");
+        }
+    }
+
+    /// SPEC-255: the editor learns the two plate list keys from the route.
+    #[tokio::test]
+    async fn rules_schema_lists_the_plate_list_keys() {
+        let (app, _store, _dir) = build_test_router(None).await;
+        let mut r = Request::builder()
+            .uri("/api/v1/rules/schema")
+            .body(Body::empty())
+            .unwrap();
+        r.extensions_mut().insert(ConnectInfo(remote_peer()));
+        let res = app.oneshot(r).await.unwrap();
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let keys = v["attribute_keys"].as_array().unwrap();
+        for k in ["plate_list", "plate_list_possible"] {
+            assert!(keys.iter().any(|x| x == k), "{k}");
         }
     }
 

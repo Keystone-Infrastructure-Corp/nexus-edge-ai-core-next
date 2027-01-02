@@ -266,6 +266,17 @@ export const ATTRIBUTE_KEYS: Record<AttributeKeyCatalog, readonly AttributeKey[]
       type: "number",
       doc: "Count of OTHER same-label tracks within the proximity radius.",
     },
+    {
+      name: "plate_list",
+      type: "string",
+      doc: "Only on `vehicle.*` labels. The list state of the vehicle's plate: `allow`, `watch`, `unlisted` (read, on no list), `unreadable` (no read, or the camera is not reading plates), `pending` (no read yet). A rule that mentions `plate_list` waits while it is `pending`: at most 2 s after the plate is first large enough to read, and never more than 12 s after the track became stable. Then the value is `unreadable`. To alert on a plate that cannot be read, compare with `!= 'allow'`. A rule that does not mention `plate_list` is never delayed.",
+      enumValues: ["pending", "allow", "watch", "unlisted", "unreadable"],
+    },
+    {
+      name: "plate_list_possible",
+      type: "bool",
+      doc: "True when a watch-list match was made on look-alike characters only (O and 0, I and 1, and so on).",
+    },
   ],
   // Reserved for future per-object / per-group attribute namespaces.
   object: [],
