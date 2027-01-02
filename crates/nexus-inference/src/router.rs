@@ -447,6 +447,12 @@ impl InferenceRouter {
         self.size_running(&self.main_key(cam))
     }
 
+    /// The size of the layer [`Self::main_key`] picks, which stays the same
+    /// when nano later replaces it: a restart would not change what runs.
+    pub fn layer_size(&self, cam: &CameraConfig) -> DetectorSize {
+        self.main_key(cam).size
+    }
+
     /// The size `key`'s layer detects with: nano when a Hailo chip could not
     /// open the small file (SPEC-290), which a worker process reports late.
     fn size_running(&self, key: &LayerKey) -> DetectorSize {
@@ -585,6 +591,12 @@ impl InferenceRouter {
     /// this core could not run the one configured.
     pub fn default_size(&self) -> DetectorSize {
         self.size_running(&self.default_key)
+    }
+
+    /// SPEC-290 — the core's size as boot settled it, even when the chip did
+    /// not open it: the one to save again, or one failed open would be kept.
+    pub fn configured_size(&self) -> DetectorSize {
+        self.host.model.size
     }
 
     /// SPEC-290 — the size a camera's own `yolo` model must have here: the
@@ -1738,6 +1750,9 @@ mod tests {
         let replaced = crate::health::replaced_by_nano(&serde_json::from_str(&sent).unwrap());
         let held = crate::health::register(replaced);
         assert_eq!(sizes(), (DetectorSize::N, DetectorSize::N));
+        // Neither restarts the camera nor gets saved as the core's size.
+        assert_eq!(router.layer_size(&camera), DetectorSize::S);
+        assert_eq!(router.configured_size(), DetectorSize::S);
         drop(held);
         assert_eq!(sizes(), (DetectorSize::S, DetectorSize::S));
     }

@@ -95,14 +95,17 @@ export const DETECTOR_SIZE_NAME: Record<"n" | "s", string> = {
   s: "Small (YOLO26s)",
 };
 
-/** `override` with the size this core needs. Only `yolo` has one, and where the
- *  engine names a `cameraSize` (a Hailo chip runs one) it refuses any other. */
+/** The names the engine takes for the detector that has sizes. */
+const SIZED_KINDS: readonly (string | undefined)[] = ["yolo", "yolo26n", "closed_vocab"];
+
+/** `override` with the size this core needs. Where the engine names a
+ *  `cameraSize` (a Hailo chip runs one) it refuses any other. */
 export function withCameraSize(
   override: ModelOverride,
   cameraSize: "n" | "s" | undefined,
 ): ModelOverride {
   const { size, ...rest } = override;
-  if (rest.kind !== "yolo") return rest;
+  if (!SIZED_KINDS.includes(rest.kind)) return rest;
   const wanted = cameraSize ?? size;
   return wanted ? { ...rest, size: wanted } : rest;
 }

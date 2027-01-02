@@ -237,7 +237,7 @@ impl EntryKey {
                 .model_override
                 .as_ref()
                 .map(|m| m.score_threshold.to_bits()),
-            detector_size: args.router.main_size(cam),
+            detector_size: args.router.layer_size(cam),
             tiling: cam.behavior.effective_tiling(width, &kind),
             detector: (kind, width, height),
             behavior: cam.behavior.clone(),

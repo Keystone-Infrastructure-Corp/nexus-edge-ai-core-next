@@ -46,7 +46,7 @@ use parking_lot::Mutex;
 use tracing::{debug, info, warn};
 
 use crate::detectors::{Detector, InferenceError};
-use crate::router::{closed_vocab_hef, lists_backend};
+use crate::router::lists_backend;
 use crate::session_tuning::{self, OrtSession, SessionTuning};
 
 /// Real ORT-backed YOLO detector.
@@ -658,7 +658,11 @@ fn resolve_hailo_hef(cfg: &InferenceConfig) -> Option<PathBuf> {
         return None;
     }
     let m = &cfg.model;
-    let hef = (m.pack_path.as_ref()?).join(closed_vocab_hef(m.size, m.input_width, m.input_height));
+    let hef = (m.pack_path.as_ref()?).join(crate::router::closed_vocab_hef(
+        m.size,
+        m.input_width,
+        m.input_height,
+    ));
     hef.exists().then_some(hef)
 }
 
