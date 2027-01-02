@@ -140,3 +140,36 @@ The command rebuilds xtask in release mode with its `ort` feature, which stays o
 so workspace builds never pull in ONNX Runtime. Tests run the matching and the
 arithmetic over the synthetic fixture in `tests/fixtures/detector-eval/`
 (hand-written boxes and detections, no frames).
+
+## `cargo xtask detector-compare`
+
+Runs the same frames through the engine's detector on an accelerator and on the
+CPU, compares every detection, then times the accelerator (SPEC-289). It decides
+whether a backend may run a model, so it refuses to guess: no part of the model
+may fall back to the CPU, and a run that compared nothing fails.
+
+```sh
+ORT_DYLIB_PATH=/path/to/libonnxruntime.so \
+  cargo run --release --locked -p xtask --features openvino -- detector-compare \
+  --frames /path/to/frames --shape 512x288 --size s --device npu \
+  [--models models] [--seconds 20] [--report out.json]
+```
+
+- `--frames` is a private directory of 16:9 JPEG or PNG files; the output names
+  none of them.
+- A CPU detection and a device detection pair when their labels are equal.
+  As many as possible pair within both limits; the rest pair by overlap. Every
+  pair needs scores within 0.05 and an overlap of at least 0.9, and every
+  detection at the detector threshold or above needs a partner.
+  Both sides run 0.05 below the threshold, so one that slips just under it on one
+  side is judged by its score. A pass needs at least 50 pairs.
+  The report lists the first 50 differences.
+- The timing covers the whole `detect` call, preprocessing and decoding included:
+  median, 95th percentile and frames a second back to back. On an Intel NPU
+  it also reads the driver's busy time, and a run that left the NPU idle fails.
+- The report lists the kernel and the runtime and driver libraries that were
+  loaded, whose file names carry their versions. Record the NPU driver package
+  version beside it.
+- The exit code is non-zero when the comparison fails. Add a shape to `PASSED` in
+  `crates/nexus-inference/src/npu_small.rs` only after a pass on that NPU
+  generation, with the report recorded in SPEC-289.

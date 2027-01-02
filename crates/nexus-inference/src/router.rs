@@ -578,6 +578,18 @@ impl InferenceRouter {
     pub fn refuse_unrunnable_size(&self, model: &ModelConfig) -> Result<(), String> {
         refuse_unrunnable_size(&derive_inference_cfg(&self.host, model))
     }
+
+    /// SPEC-289 — whether this core can run the small closed-vocabulary
+    /// detector at its default shape.
+    pub fn can_run_small(&self) -> bool {
+        self.refuse_unrunnable_size(&ModelConfig {
+            kind: "yolo".to_owned(),
+            size: DetectorSize::S,
+            members: Vec::new(),
+            ..self.host.model.clone()
+        })
+        .is_ok()
+    }
 }
 
 fn to_nano(model: &mut ModelConfig) {
@@ -588,6 +600,19 @@ fn to_nano(model: &mut ModelConfig) {
 /// The closed-vocabulary ONNX for `size` at one shape, e.g. `yolo26s_512x288.onnx`.
 pub(crate) fn closed_vocab_onnx(size: DetectorSize, w: u32, h: u32) -> String {
     format!("{}_{w}x{h}.onnx", size.yolo_stem())
+}
+
+fn lists_backend(ep_priority: &[String], name: &str) -> bool {
+    ep_priority
+        .iter()
+        .any(|ep| ep.trim().eq_ignore_ascii_case(name))
+}
+
+/// `npu` by name, or the `openvino` entry pointed at one through `OV_DEVICE`.
+fn reaches_npu(ep_priority: &[String], ov_device: Option<&str>) -> bool {
+    lists_backend(ep_priority, "npu")
+        || (lists_backend(ep_priority, "openvino")
+            && ov_device.is_some_and(|d| d.to_ascii_uppercase().contains("NPU")))
 }
 
 /// See [`InferenceRouter::refuse_unrunnable_size`]; `cfg` is the derived
@@ -615,16 +640,17 @@ fn refuse_unrunnable_size(cfg: &InferenceConfig) -> Result<(), String> {
             m.kind
         ));
     }
-    if let Some(ep) = cfg
-        .ep_priority
-        .iter()
-        .map(|ep| ep.trim().to_ascii_lowercase())
-        .find(|ep| ep == "hailo" || ep == "npu")
-    {
-        return Err(format!(
-            "detector size `s` is refused: this core runs the `{ep}` backend, and the small \
-             detector ships only for ONNX Runtime on the CPU or GPU"
-        ));
+    if lists_backend(&cfg.ep_priority, "hailo") {
+        return Err(
+            "detector size `s` is refused: this core runs the `hailo` backend, which has no \
+             small detector build"
+                .to_owned(),
+        );
+    }
+    if reaches_npu(&cfg.ep_priority, std::env::var("OV_DEVICE").ok().as_deref()) {
+        if let Some(why) = crate::npu_small::refusal(m.input_width, m.input_height) {
+            return Err(why);
+        }
     }
     let file = closed_vocab_onnx(m.size, m.input_width, m.input_height);
     match &m.pack_path {
@@ -1449,8 +1475,9 @@ mod tests {
         );
     }
 
-    /// Hailo and NPU hosts have no small build: refused with the reason,
-    /// even when the ONNX file is present.
+    /// A Hailo host has no small build, and an NPU one only where it passed
+    /// (`npu_small`): refused with the reason, even when the ONNX file is
+    /// present.
     #[test]
     fn small_size_is_refused_on_hailo_and_npu() {
         let pack = tempfile::tempdir().unwrap();
@@ -1464,6 +1491,39 @@ mod tests {
                 Ok(())
             );
         }
+    }
+
+    #[test]
+    fn an_npu_is_found_by_name_or_through_ov_device() {
+        let eps = |ep: &str| vec![ep.to_owned(), "cpu".to_owned()];
+        assert!(reaches_npu(&eps("NPU"), None));
+        assert!(reaches_npu(&eps("openvino"), Some("HETERO:npu,GPU")));
+        assert!(!reaches_npu(&eps("openvino"), Some("GPU")));
+        assert!(!reaches_npu(&eps("openvino"), None));
+        assert!(
+            !reaches_npu(&eps("gpu"), Some("NPU")),
+            "`gpu` ignores OV_DEVICE"
+        );
+    }
+
+    /// SPEC-289 — the heartbeat tag's answer: the size runs at the core's
+    /// own default shape, whatever detector kind the core defaults to.
+    #[test]
+    fn can_run_small_needs_the_file_for_the_default_shape_and_a_cleared_backend() {
+        let pack = tempfile::tempdir().unwrap();
+        let can = |ep: &str, kind: &str| {
+            let mut host = yolo_host(pack.path(), ep);
+            host.model.kind = kind.into();
+            (host.model.input_width, host.model.input_height) = (1024, 576);
+            InferenceRouter::build(&host, &[]).unwrap().can_run_small()
+        };
+        std::fs::write(pack.path().join("yolo26s_512x288.onnx"), b"").unwrap();
+        assert!(!can("openvino", "yolo"), "no file at the default shape");
+        std::fs::write(pack.path().join("yolo26s_1024x576.onnx"), b"").unwrap();
+        assert!(can("openvino", "yolo"));
+        assert!(can("openvino", "mock"));
+        assert!(!can("npu", "yolo"));
+        assert!(!can("hailo", "yolo"));
     }
 
     /// `size` means a closed-vocabulary size: it is refused on another kind,

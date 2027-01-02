@@ -44,6 +44,8 @@ ort = [
     "nexus-alpr/ep-cpu",
     "dep:nexus-tracker",
 ]
+# `detector-compare` on an Intel NPU or GPU.
+openvino = ["ort", "nexus-inference/ep-openvino"]
 
 [lints]
 workspace = true

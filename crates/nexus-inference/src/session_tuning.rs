@@ -224,6 +224,10 @@ pub struct SessionTuning {
     /// How many ORT sessions share this process, used as the divisor
     /// when auto-sizing.
     pub concurrent_sessions: usize,
+    /// Fail the build if any part of the model would run on the CPU instead
+    /// of the requested provider. For measuring a device; leave `cpu` out of
+    /// `ep_priority`, which ORT refuses beside this.
+    pub no_cpu_fallback: bool,
 }
 
 impl Default for SessionTuning {
@@ -232,6 +236,7 @@ impl Default for SessionTuning {
             intra_threads: None,
             allow_spinning: false,
             concurrent_sessions: 1,
+            no_cpu_fallback: false,
         }
     }
 }
@@ -247,6 +252,7 @@ impl SessionTuning {
             intra_threads,
             allow_spinning,
             concurrent_sessions: concurrent_sessions.max(1),
+            no_cpu_fallback: false,
         }
     }
 }
@@ -536,6 +542,11 @@ fn commit(
 ) -> Result<BuiltSession, String> {
     let (eps, ep_names) = execution_providers::selected_for_priority(ep_priority);
     let accelerated = has_accelerator(&ep_names);
+    if tuning.no_cpu_fallback && !accelerated {
+        return Err(format!(
+            "none of {ep_priority:?} is available, and the CPU is not allowed"
+        ));
+    }
     let intra_threads = tuning
         .intra_threads
         .filter(|n| *n > 0)
@@ -558,8 +569,15 @@ fn commit(
     // is held here.
     let webgpu = shares_webgpu_context(&ep_names);
     let _context = lock_shared_webgpu_context(webgpu);
-    let session = Session::builder()
-        .map_err(|e| format!("session builder: {e}"))?
+    let mut builder = Session::builder().map_err(|e| format!("session builder: {e}"))?;
+    if tuning.no_cpu_fallback {
+        // The OpenVINO provider reads this too: without it, a model its NPU
+        // compiler rejects is compiled for OpenVINO's own CPU device.
+        builder = builder
+            .with_config_entry("session.disable_cpu_ep_fallback", "1")
+            .map_err(|e| format!("disable CPU fallback: {e}"))?;
+    }
+    let session = builder
         // ORT_ENABLE_ALL (99) — valid on every ONNX Runtime ABI.
         // NOT `Level3`: in ort 2.0-rc that maps to ORT_ENABLE_LAYOUT (3),
         // a level introduced in ONNX Runtime 1.22 that the ROCm 1.21
@@ -595,6 +613,20 @@ fn commit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SPEC-289 — a chain with no accelerator is refused outright, which is
+    /// also what stops a wedged build being demoted to a CPU session.
+    #[test]
+    fn a_session_that_may_not_use_the_cpu_is_refused_without_an_accelerator() {
+        let tuning = SessionTuning {
+            no_cpu_fallback: true,
+            ..Default::default()
+        };
+        let Err(why) = build_session(Path::new("unused.onnx"), &["cpu".to_owned()], &tuning) else {
+            panic!("a CPU session was built");
+        };
+        assert!(why.contains("the CPU is not allowed"), "{why}");
+    }
 
     /// The defect BUG-120 was filed for: a provider that never returns
     /// must still leave the caller with a CPU-backed session.

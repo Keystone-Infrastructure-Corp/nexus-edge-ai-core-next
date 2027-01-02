@@ -46,7 +46,7 @@ pub(crate) struct Args {
     report: Option<PathBuf>,
 }
 
-fn parse_shape(s: &str) -> Result<(u32, u32), String> {
+pub(crate) fn parse_shape(s: &str) -> Result<(u32, u32), String> {
     let (w, h) = s.split_once('x').ok_or("expected <W>x<H>")?;
     Ok((
         w.parse().map_err(|_| "bad width")?,
@@ -337,14 +337,38 @@ fn check_frame(image: &CocoImage, w: u32, h: u32) -> Result<()> {
             image.file_name
         );
     }
+    check_16_by_9(w, h).with_context(|| image.file_name.clone())
+}
+
+#[cfg_attr(
+    not(any(feature = "ort", test)),
+    expect(dead_code, reason = "called by the ort path")
+)]
+fn check_16_by_9(w: u32, h: u32) -> Result<()> {
     // Within one pixel of height, so 854x480 passes.
     if (i64::from(w) * 9 - i64::from(h) * 16).abs() > 16 {
-        bail!(
-            "{} is {w}x{h}, not 16:9 like a supervisor frame",
-            image.file_name
-        );
+        bail!("{w}x{h} is not 16:9 like a supervisor frame");
     }
     Ok(())
+}
+
+/// Decode an image as the supervisor frame the detector would see. Errors leave
+/// the file name to the caller.
+#[cfg(feature = "ort")]
+pub(crate) fn read_frame(path: &Path, id: u64) -> Result<nexus_types::Frame> {
+    let rgb = image::open(path).context("decode")?.into_rgb8();
+    check_16_by_9(rgb.width(), rgb.height())?;
+    Ok(nexus_types::Frame {
+        camera_id: 0,
+        frame_id: id,
+        captured_at: chrono::Utc::now(),
+        captured_mono: std::time::Instant::now(),
+        width: rgb.width(),
+        height: rgb.height(),
+        format: nexus_types::PixelFormat::Rgb24,
+        data: std::sync::Arc::new(rgb.into_raw()),
+        trace_id: String::new(),
+    })
 }
 
 /// Runs the engine's ORT detector session over every frame.
@@ -366,21 +390,8 @@ fn detect(args: &Args, coco: &Coco) -> Result<(f32, HashMap<u64, Vec<Detection>>
     let mut out = HashMap::new();
     for image in &coco.images {
         let path = args.dataset.join(&image.file_name);
-        let rgb = image::open(&path)
-            .with_context(|| format!("decode {}", path.display()))?
-            .into_rgb8();
-        check_frame(image, rgb.width(), rgb.height())?;
-        let frame = nexus_types::Frame {
-            camera_id: 0,
-            frame_id: image.id,
-            captured_at: chrono::Utc::now(),
-            captured_mono: std::time::Instant::now(),
-            width: rgb.width(),
-            height: rgb.height(),
-            format: nexus_types::PixelFormat::Rgb24,
-            data: std::sync::Arc::new(rgb.into_raw()),
-            trace_id: String::new(),
-        };
+        let frame = read_frame(&path, image.id).with_context(|| path.display().to_string())?;
+        check_frame(image, frame.width, frame.height)?;
         let dets = rt
             .block_on(detector.detect(&frame, &[]))
             .map_err(|e| anyhow::anyhow!("detect {}: {e}", path.display()))?;
