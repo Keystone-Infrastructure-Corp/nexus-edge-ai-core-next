@@ -71,12 +71,21 @@ fn compare<'a>(
                 }
             }
         }
-        // The detector can put two boxes on one object, so equal overlaps go
-        // to the closest scores.
         let gap = |c: usize, d: usize| (cpu[c].confidence - device[d].confidence).abs();
-        candidates.sort_by(|x, y| {
-            y.0.total_cmp(&x.0)
-                .then(gap(x.1, x.2).total_cmp(&gap(y.1, y.2)))
+        let agree = |iou: f32, c: usize, d: usize| gap(c, d) <= MAX_SCORE_GAP && iou >= MIN_IOU;
+        // The detector can put two boxes on one object, and the closest overlap
+        // may then be the wrong one. So partners within both limits go first,
+        // highest scores down; what is left goes by overlap.
+        candidates.sort_by(|&(x_iou, xc, xd), &(y_iou, yc, yd)| {
+            let (x_ok, y_ok) = (agree(x_iou, xc, xd), agree(y_iou, yc, yd));
+            y_ok.cmp(&x_ok).then_with(|| {
+                if x_ok {
+                    (cpu[yc].confidence.total_cmp(&cpu[xc].confidence))
+                        .then(device[yd].confidence.total_cmp(&device[xd].confidence))
+                } else {
+                    y_iou.total_cmp(&x_iou)
+                }
+            })
         });
         let (mut cpu_used, mut device_used) = (vec![false; cpu.len()], vec![false; device.len()]);
         for (iou, c, d) in candidates {
@@ -91,7 +100,7 @@ fn compare<'a>(
             out.pairs += 1;
             out.max_score_gap = out.max_score_gap.max(gap);
             out.min_iou = out.min_iou.min(iou);
-            if gap > MAX_SCORE_GAP || iou < MIN_IOU {
+            if !agree(iou, c, d) {
                 out.bad_pairs += 1;
                 out.differences.push(Difference {
                     frame,
@@ -467,6 +476,26 @@ mod tests {
         let both = [det("person", 0.80, 0.0), det("person", 0.50, 0.0)];
         let reversed = [both[1].clone(), both[0].clone()];
         assert!(one(&both, &reversed).agrees());
+    }
+
+    #[test]
+    fn a_closer_overlap_does_not_take_another_boxs_partner() {
+        // Each true partner is half a pixel away; the other box is exact.
+        let cpu = [det("person", 0.80, 0.0), det("person", 0.50, 0.5)];
+        let device = [det("person", 0.79, 0.5), det("person", 0.51, 0.0)];
+        let c = one(&cpu, &device);
+        assert!(c.agrees(), "{c:?}");
+
+        // A duplicate below the threshold must not take it either.
+        let cpu = [det("person", 0.80, 0.0), det("person", 0.26, 1.0)];
+        let c = one(&cpu, &[det("person", 0.80, 1.0)]);
+        assert!(c.agrees(), "{c:?}");
+
+        // Taking the closest scores first would leave 0.80 with 0.73.
+        let cpu = [det("person", 0.80, 0.0), det("person", 0.76, 0.0)];
+        let device = [det("person", 0.77, 0.0), det("person", 0.73, 0.0)];
+        let c = one(&cpu, &device);
+        assert!(c.agrees(), "{c:?}");
     }
 
     #[test]
