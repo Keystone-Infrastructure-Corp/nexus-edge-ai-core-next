@@ -158,9 +158,9 @@ ORT_DYLIB_PATH=/path/to/libonnxruntime.so \
 - `--frames` is a private directory of 16:9 JPEG or PNG files; the output names
   none of them.
 - A CPU detection and a device detection pair when their labels are equal.
-  Partners within both limits pair first, highest scores down; the rest pair by
-  overlap. Every pair needs scores within 0.05 and an overlap of at least
-  0.9, and every detection at the detector threshold or above needs a partner.
+  As many as possible pair within both limits; the rest pair by overlap. Every
+  pair needs scores within 0.05 and an overlap of at least 0.9, and every
+  detection at the detector threshold or above needs a partner.
   Both sides run 0.05 below the threshold, so one that slips just under it on one
   side is judged by its score. A pass needs at least 50 pairs.
   The report lists the first 50 differences.

@@ -50,6 +50,31 @@ impl Comparison {
     }
 }
 
+/// Find `v` a partner, moving others to make room (augmenting paths). One that
+/// is not `needed` may lose its partner; a needed one never does.
+fn place(
+    v: usize,
+    partners: &[Vec<usize>],
+    needed: &[bool],
+    mate: &mut [Option<usize>],
+    seen: &mut [bool],
+) -> bool {
+    for &p in &partners[v] {
+        if std::mem::replace(&mut seen[p], true) {
+            continue;
+        }
+        let old = mate[p];
+        if old.is_none_or(|o| !needed[o] || place(o, partners, needed, mate, seen)) {
+            if let Some(o) = old.filter(|&o| mate[o] == Some(p)) {
+                mate[o] = None;
+            }
+            (mate[p], mate[v]) = (Some(v), Some(p));
+            return true;
+        }
+    }
+    false
+}
+
 /// `frames` is (CPU detections, device detections) per frame. Both sides must
 /// hold everything down to `threshold - MAX_SCORE_GAP`, so a detection that
 /// slips just under the threshold on one side still shows its real score.
@@ -73,20 +98,29 @@ fn compare<'a>(
         }
         let gap = |c: usize, d: usize| (cpu[c].confidence - device[d].confidence).abs();
         let agree = |iou: f32, c: usize, d: usize| gap(c, d) <= MAX_SCORE_GAP && iou >= MIN_IOU;
-        // The detector can put two boxes on one object, and the closest overlap
-        // may then be the wrong one. So partners within both limits go first,
-        // highest scores down; what is left goes by overlap.
-        candidates.sort_by(|&(x_iou, xc, xd), &(y_iou, yc, yd)| {
-            let (x_ok, y_ok) = (agree(x_iou, xc, xd), agree(y_iou, yc, yd));
-            y_ok.cmp(&x_ok).then_with(|| {
-                if x_ok {
-                    (cpu[yc].confidence.total_cmp(&cpu[xc].confidence))
-                        .then(device[yd].confidence.total_cmp(&device[xd].confidence))
-                } else {
-                    y_iou.total_cmp(&x_iou)
-                }
-            })
-        });
+        // The detector can put several boxes on one object. So first give as
+        // many as possible a partner within both limits; what is left pairs by
+        // overlap. Device detections follow the CPU's in these lists.
+        let n = cpu.len();
+        candidates.sort_by(|x, y| gap(x.1, x.2).total_cmp(&gap(y.1, y.2)));
+        let mut partners = vec![Vec::new(); n + device.len()];
+        for &(_, c, d) in candidates.iter().filter(|&&(iou, c, d)| agree(iou, c, d)) {
+            partners[c].push(n + d);
+            partners[n + d].push(c);
+        }
+        let needed: Vec<bool> = (cpu.iter().chain(device))
+            .map(|d| d.confidence >= threshold)
+            .collect();
+        let mut mate = vec![None; needed.len()];
+        for v in 0..needed.len() {
+            if needed[v] && mate[v].is_none() {
+                let mut seen = vec![false; needed.len()];
+                place(v, &partners, &needed, &mut mate, &mut seen);
+            }
+        }
+        let mated = |c: usize, d: usize| mate[c] == Some(n + d);
+        candidates
+            .sort_by(|x, y| (mated(y.1, y.2).cmp(&mated(x.1, x.2))).then(y.0.total_cmp(&x.0)));
         let (mut cpu_used, mut device_used) = (vec![false; cpu.len()], vec![false; device.len()]);
         for (iou, c, d) in candidates {
             if cpu_used[c] || device_used[d] {
@@ -496,6 +530,27 @@ mod tests {
         let device = [det("person", 0.77, 0.0), det("person", 0.73, 0.0)];
         let c = one(&cpu, &device);
         assert!(c.agrees(), "{c:?}");
+    }
+
+    #[test]
+    fn a_full_matching_is_found_when_the_best_scores_would_block_it() {
+        // 0.80 with 0.80 is a valid pair, but leaves the other two 12 apart.
+        let cpu = [det("person", 0.80, 10.0), det("person", 0.79, 18.0)];
+        let device = [det("person", 0.80, 14.0), det("person", 0.79, 6.0)];
+        let c = one(&cpu, &device);
+        assert!(c.agrees(), "{c:?}");
+        assert_eq!(c.pairs, 2);
+    }
+
+    #[test]
+    fn a_detection_under_the_threshold_gives_way_to_one_above_it() {
+        // 0.33 is closest to 0.297, which needs no partner; 0.37 does.
+        let cpu = [det("person", 0.33, 0.0)];
+        let device = [det("person", 0.297, 0.0), det("person", 0.37, 0.0)];
+        for (a, b) in [(&cpu[..], &device[..]), (&device[..], &cpu[..])] {
+            let c = one(a, b);
+            assert!(c.agrees(), "{c:?}");
+        }
     }
 
     #[test]
