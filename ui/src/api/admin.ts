@@ -353,6 +353,8 @@ export interface InferenceModelOut {
   current: InferenceModelView;
   pending: InferenceModelView | null;
   available_kinds: string[];
+  /** The size a camera's own `yolo` model must have here; absent when any will do. */
+  camera_size?: "n" | "s";
 }
 
 export interface PutInferenceModelOut {
