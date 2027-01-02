@@ -257,6 +257,7 @@ jobs:
             --pattern 'dinov2_s_224.onnx' \
             --pattern 'osnet_ain_x1_0_256x128.onnx' \
             --pattern 'yolo26n_*_hailo.hef' \
+            --pattern 'yolo26s_*_hailo.hef' \
             --pattern 'yolo_world_v2_s_*_hailo.hef' \
             --pattern 'yoloe26_s_*_hailo.hef' \
             --pattern 'dinov2_s_*_hailo.hef' \

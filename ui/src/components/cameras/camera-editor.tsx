@@ -51,6 +51,7 @@ import {
   shapeFromKey,
   shapeKey,
   shapesForKind,
+  withCameraSize,
 } from "@/lib/model-sizes";
 import {
   alprModeLabel,
@@ -1607,7 +1608,7 @@ function ModelOverrideEditor({
     if (!cleaned.kind) {
       onChange(null);
     } else {
-      onChange(cleaned);
+      onChange(withCameraSize(cleaned, catalog.data?.camera_size));
     }
   };
 
@@ -1665,7 +1666,8 @@ function ModelOverrideEditor({
   };
 
   return (
-    <div className="space-y-3">
+    // An edit made before the catalog loads would miss `camera_size`.
+    <fieldset disabled={catalog.isPending} className="min-w-0 space-y-3">
       <div className="space-y-2">
         <Label htmlFor="cam-model-kind">Model override kind</Label>
         <select
@@ -1823,7 +1825,7 @@ function ModelOverrideEditor({
           ) : null}
         </div>
       ) : null}
-    </div>
+    </fieldset>
   );
 }
 

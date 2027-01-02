@@ -52,6 +52,10 @@ pub struct ModelPromptsCatalog {
     /// supervisor frame. The camera form previews that frame from these.
     pub default_input_width: u32,
     pub default_input_height: u32,
+    /// SPEC-290 — the size a `yolo` `model_override` must carry on this core
+    /// (a Hailo chip runs one); absent when a camera may choose.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub camera_size: Option<nexus_config::DetectorSize>,
     /// One entry per detector kind the engine knows how to build,
     /// regardless of whether the router currently has a layer for
     /// it. The UI camera form lets operators select any of these
@@ -128,6 +132,7 @@ pub fn build_catalog(
         default_kind,
         default_input_width: inference_cfg.model.input_width,
         default_input_height: inference_cfg.model.input_height,
+        camera_size: router.camera_size(),
         kinds,
         by_kind,
     }
@@ -373,6 +378,15 @@ mod tests {
         let json = serde_json::to_value(build_catalog(&inference, &router)).unwrap();
         assert_eq!(json["default_input_width"], 1024);
         assert_eq!(json["default_input_height"], 576);
+        assert!(json.get("camera_size").is_none());
+
+        let hailo = nexus_config::InferenceConfig {
+            ep_priority: vec!["hailo".into(), "cpu".into()],
+            ..inference
+        };
+        let router = InferenceRouter::build(&hailo, &[]).expect("router");
+        let json = serde_json::to_value(build_catalog(&hailo, &router)).unwrap();
+        assert_eq!(json["camera_size"], "n");
     }
 
     #[test]

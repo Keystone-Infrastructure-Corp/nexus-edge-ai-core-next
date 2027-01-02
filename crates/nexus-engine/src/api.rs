@@ -1773,7 +1773,7 @@ fn refuse_unrunnable_size(s: &ApiState, cam: &CameraConfig) -> Result<(), String
     cam.detector
         .model_override
         .as_ref()
-        .map_or(Ok(()), |m| s.inference_router.refuse_unrunnable_size(m))
+        .map_or(Ok(()), |m| s.inference_router.refuse_camera_size(m))
 }
 
 async fn upsert_camera(
@@ -6869,6 +6869,7 @@ pub(crate) mod tests {
                 default_kind: "mock".into(),
                 default_input_width: 512,
                 default_input_height: 288,
+                camera_size: None,
                 kinds: vec![],
                 by_kind: std::collections::BTreeMap::new(),
             }),
@@ -15278,6 +15279,59 @@ pub(crate) mod tests {
         });
         let (status, body) = put_camera_expecting(app, edit, None).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(store.list_cameras().await.unwrap()[0]
+            .detector
+            .model_override
+            .is_none());
+    }
+
+    /// SPEC-290 — a Hailo chip holds one size, so a camera or a fleet push
+    /// asking for the other is refused and nothing is saved.
+    #[tokio::test]
+    async fn a_size_other_than_the_hailo_cores_is_refused_on_save() {
+        const SECRET: &[u8] = b"fleet-hailo-size-secret";
+        let pack = tempfile::tempdir().unwrap();
+        std::fs::write(pack.path().join("yolo26s_512x288_hailo.hef"), b"").unwrap();
+        let host = nexus_config::InferenceConfig {
+            ep_priority: vec!["hailo".into(), "cpu".into()],
+            model: nexus_config::ModelConfig {
+                pack_path: Some(pack.path().to_path_buf()),
+                ..yolo_core(512)
+            },
+            ..Default::default()
+        };
+        let router = Arc::new(nexus_inference::InferenceRouter::build(&host, &[]).unwrap());
+
+        let (mut state, store, _dir, _reg, _bus) = build_test_state(None).await;
+        state.inference_router = router.clone();
+        store_default_camera(&store, true).await;
+        let mut edit = store.list_cameras().await.unwrap()[0].clone();
+        edit.detector.model_override = Some(nexus_config::ModelConfig {
+            size: nexus_config::DetectorSize::S,
+            ..yolo_core(512)
+        });
+        let (status, body) = put_camera_expecting(super::router(state), edit, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.to_string().contains("one size"), "{body}");
+        assert!(store.list_cameras().await.unwrap()[0]
+            .detector
+            .model_override
+            .is_none());
+
+        let (mut state, store, _dir, _reg, _bus) = build_test_state(Some(SECRET)).await;
+        state.inference_router = router;
+        store
+            .upsert_camera(&fleet_test_camera(1, "front"))
+            .await
+            .unwrap();
+        let app = super::router(state);
+
+        let push = serde_json::json!({
+            "kind": "yolo", "preset": "512x288", "input_width": 512, "input_height": 288,
+            "size": "s",
+        });
+        let res = fleet_apply(&app, SECRET, "detector_config", push).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
         assert!(store.list_cameras().await.unwrap()[0]
             .detector
             .model_override

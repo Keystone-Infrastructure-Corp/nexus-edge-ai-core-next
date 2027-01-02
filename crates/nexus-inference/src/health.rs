@@ -169,6 +169,46 @@ pub fn degraded_detector_for_config(
     degraded_detector_in_layer(&cfg.model.kind, Some(layer_identity(cfg)), reason)
 }
 
+/// How a reason ends when nano runs in place of the size asked for. It is
+/// matched on, not a field, because a worker process sends the entry on.
+const RUNS_NANO: &str = "running detector size `n` instead";
+
+/// SPEC-290 — the entry for a small layer whose Hailo file did not open.
+#[cfg(any(test, feature = "ort"))]
+pub(crate) fn replaced_by_nano(cfg: &InferenceConfig) -> DetectorDegradation {
+    let m = &cfg.model;
+    let file = crate::router::closed_vocab_hef(m.size, m.input_width, m.input_height);
+    DetectorDegradation {
+        kind: m.kind.clone(),
+        layer: Some(layer_identity(cfg)),
+        reason: format!("`{file}` did not open on the Hailo chip; {RUNS_NANO}"),
+    }
+}
+
+/// Whether nano runs in place of `layer` ([`layer_identity`]).
+pub(crate) fn runs_nano(layer: &str) -> bool {
+    registry().read().is_ok_and(|entries| {
+        entries
+            .iter()
+            .any(|(_, d)| d.layer.as_deref() == Some(layer) && d.reason.ends_with(RUNS_NANO))
+    })
+}
+
+/// `nano` running in place of the small model `cfg` asked for: it detects,
+/// and its health says why it is not that model.
+#[cfg(feature = "ort")]
+pub(crate) fn nano_in_place_of(
+    cfg: &InferenceConfig,
+    nano: Arc<dyn Detector>,
+) -> Arc<dyn Detector> {
+    let entry = replaced_by_nano(cfg);
+    tracing::error!(kind = %entry.kind, reason = %entry.reason, "detector replaced");
+    Arc::new(DegradedDetector {
+        inner: nano,
+        _registration: register(entry),
+    })
+}
+
 fn degraded_detector_in_layer(
     kind: &str,
     layer: Option<String>,

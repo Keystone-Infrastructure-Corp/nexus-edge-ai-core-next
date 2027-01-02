@@ -39,7 +39,7 @@ import subprocess
 import sys
 import urllib.request
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Callable, Iterable, Optional
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MODELS_DIR = REPO_ROOT / "models"
@@ -291,6 +291,7 @@ def compile_with_dfc(
     *,
     calibration_dir: Path,
     alls_script: Optional[Path] = None,
+    alls_for: Optional[Callable[[dict], str]] = None,
     end_node_names: Optional[Iterable[str]] = None,
     start_node_names: Optional[Iterable[str]] = None,
 ) -> int:
@@ -308,6 +309,8 @@ def compile_with_dfc(
     that pins per-layer precision and post-processing (e.g.
     embedding the on-chip NMS metadata for YOLO-family models).
     When omitted, DFC infers defaults from the ONNX graph.
+    `alls_for` replaces it with text made from the parsed network, for a
+    script that names layers: DFC picks those names itself.
 
     Returns 0 on success, non-zero on any stage failure (logged to
     `<hef>.compile.log`).
@@ -331,7 +334,9 @@ def compile_with_dfc(
 
         # Load + apply the .alls quantization config if provided. Otherwise
         # DFC builds a default quant schema from the ONNX op set.
-        if alls_script is not None and alls_script.exists():
+        if alls_for is not None:
+            runner.load_model_script(alls_for(runner.get_hn_dict()))
+        elif alls_script is not None and alls_script.exists():
             runner.load_model_script(str(alls_script))
 
         # Calibration: DFC expects a tensor-loader callable. We feed it

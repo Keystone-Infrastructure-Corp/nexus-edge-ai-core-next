@@ -27,11 +27,11 @@ repo's `models/` directory by absolute path.
 | Script | Output | Used by |
 |---|---|---|
 | `gen_yolo26n.py` | `models/yolo26n_{512x288,1024x576,1536x864}.onnx` (~10 MB each) | M1 closed-vocab detector (`YoloOrtDetector`); ships the native 16:9 ladder (M_NATIVE_ASPECT, exact 16:9 &cap; stride-32). `--all-static` is the release path. |
-| `gen_yolo26n.py --size s` | `models/yolo26s_{512x288,1024x576,1536x864}.onnx` (~37 MB each) | SPEC-227 small closed-vocab detector, selected with `size = "s"` in a detector config. Same ladder, cut and parity check as nano. ONNX Runtime only: no Hailo or NPU build, and a core on those backends refuses the selection. |
+| `gen_yolo26n.py --size s` | `models/yolo26s_{512x288,1024x576,1536x864}.onnx` (~37 MB each) | SPEC-227 small closed-vocab detector, selected with `size = "s"` in a detector config. Same ladder, cut and parity check as nano. A core with an Intel NPU refuses the selection at a shape that has not passed `cargo xtask detector-compare`, and a Hailo core until its pack holds the small HEF. |
 | `gen_yolo_world.py` | `models/yolo_world_v2_s_{512x288,1024x576,1536x864}.onnx` (~50&nbsp;MB each) | M3 open-vocab detector (`YoloWorldDetector`). Embeds the text encoder into the graph and bakes the operator-supplied prompt vocabulary as fixed text inputs. Ships the full native 16:9 ladder; `--all-static` is the release path. |
 | `gen_yoloe.py` | `models/yoloe26_s_{512x288,1024x576,1536x864}.onnx` (~42&nbsp;MB each) | M3.1 text-mode YOLOE detector (`YoloeDetector`). Mirrors `gen_yolo_world.py` against the upstream `ultralytics.YOLOE` checkpoint; native 16:9 ladder, `--all-static`. |
 | `gen_yoloe_visual.py` | `models/yoloe26_s_image_encoder.onnx` (~15–20 MB) | M3.1 visual-prompt encoder for `YoloeVisualDetector`. Run AFTER `gen_yoloe.py`; produces the standalone image-embedding ONNX the engine's admin upload path uses to encode reference crops. |
-| `gen_yolo26n_hailo.py` | `models/yolo26n_{512x288,1024x576,1536x864}_hailo.hef` (~6&ndash;20&nbsp;MB each) | M_HAILO_EP + M_NATIVE_ASPECT — Hailo-8 quantized build of yolo26n. No rectangular shape has a public Hailo Model Zoo prebuild, so **every** shape is a local DFC compile from the per-shape ONNX. |
+| `gen_yolo26n_hailo.py` | `models/yolo26n_{512x288,1024x576,1536x864}_hailo.hef` (~6&ndash;20&nbsp;MB each), or `yolo26s_*` with `--size s` | M_HAILO_EP + M_NATIVE_ASPECT — Hailo-8 quantized build of yolo26n, and of yolo26s (SPEC-290). No rectangular shape has a public Hailo Model Zoo prebuild, so **every** shape is a local DFC compile from the per-shape ONNX. |
 | `gen_yolo_world_hailo.py` | `models/yolo_world_v2_s_{512x288,1024x576,1536x864}_hailo.hef` | M_HAILO_EP — Hailo-8 quantized open-vocab. Prompts must already be baked into the ONNX (see `gen_yolo_world.py`); changing the vocab requires re-running both generators. |
 | `gen_yoloe_hailo.py` | `models/yoloe26_s_{512x288,1024x576,1536x864}_hailo.hef` | M_HAILO_EP — Hailo-8 quantized YOLOE. Same prompt-baking caveat as YOLO-World. |
 | `gen_osnet.py` | `models/osnet_ain_x1_0_256x128.onnx` (~9 MB) | OSNet-AIN re-id model (`osnet-ain-x1.0-v1`), off by default. You supply the checkpoint and the model code to regenerate it. |
@@ -64,8 +64,10 @@ The export script's helper tests are a manual check (no CI job runs them):
 
 `size = "s"` in a detector config loads `yolo26s_<W>x<H>.onnx` instead of
 `yolo26n_<W>x<H>.onnx`. A core refuses the config, naming the file, when its
-pack lacks the small file for the shape, and refuses it on the Hailo and NPU
-backends; the camera keeps its current model either way. `size` on an
+pack lacks the small file for the shape (on Hailo, `yolo26s_<W>x<H>_hailo.hef`),
+and on an Intel NPU where that shape has not passed; the camera keeps its current
+model either way. A Hailo chip runs one size for every camera, so a camera asking
+for another is refused, and one saved earlier runs the core's size. `size` on an
 ensemble member is refused: set it on a single `yolo` detector. A saved size
 runs at once when boot built that size's layer at the camera's shape (the
 camera restarts onto it), otherwise at the next engine restart; camera stats
@@ -135,6 +137,7 @@ Activate the same venv used for ONNX generation, then:
 # Native 16:9 ladder — no public Model Zoo prebuild at any rectangular shape,
 # so every shape DFC-compiles from its per-shape ONNX. --all does 4 shapes.
 python tools/models/gen_yolo26n_hailo.py --all
+python tools/models/gen_yolo26n_hailo.py --size s --shape 512x288
 
 # yolo_world: all shapes DFC-compile from the pre-baked ONNX. Re-run
 # gen_yolo_world.py first if the vocab changed.

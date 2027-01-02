@@ -13,6 +13,8 @@
 // This table mirrors what `tools/models/gen_*.py --all-static` writes to
 // `models/models-manifest.json`. Keep it in lockstep with the pack.
 
+import type { ModelOverride } from "@/api/types";
+
 /** A native-16:9 detector input shape and its human-facing tier name. */
 export type ModelShape = {
   readonly w: number;
@@ -92,3 +94,18 @@ export const DETECTOR_SIZE_NAME: Record<"n" | "s", string> = {
   n: "Nano (YOLO26n)",
   s: "Small (YOLO26s)",
 };
+
+/** The names the engine takes for the detector that has sizes. */
+const SIZED_KINDS: readonly (string | undefined)[] = ["yolo", "yolo26n", "closed_vocab"];
+
+/** `override` with the size this core needs. Where the engine names a
+ *  `cameraSize` (a Hailo chip runs one) it refuses any other. */
+export function withCameraSize(
+  override: ModelOverride,
+  cameraSize: "n" | "s" | undefined,
+): ModelOverride {
+  const { size, ...rest } = override;
+  if (!SIZED_KINDS.includes(rest.kind)) return rest;
+  const wanted = cameraSize ?? size;
+  return wanted ? { ...rest, size: wanted } : rest;
+}

@@ -1101,10 +1101,15 @@ pub async fn put_inference_model(
     Json(patch): Json<ModelPatch>,
 ) -> Result<Json<PutInferenceModelOut>, ApiError> {
     // Start from whatever's persisted (so successive PUTs
-    // accumulate); fall back to the boot-time snapshot.
-    let mut merged = read_persisted_model(&s.store)
-        .await
-        .unwrap_or_else(|| running_model(&s));
+    // accumulate); fall back to the boot-time snapshot, at the size boot
+    // settled on rather than the one running.
+    let mut merged =
+        read_persisted_model(&s.store)
+            .await
+            .unwrap_or_else(|| nexus_config::ModelConfig {
+                size: s.inference_router.configured_size(),
+                ..(*s.current_inference_model).clone()
+            });
 
     if let Some(kind) = patch.kind {
         let trimmed = kind.trim();
