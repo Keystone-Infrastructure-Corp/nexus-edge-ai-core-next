@@ -1222,7 +1222,7 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
     tokio::spawn(plate_crops.clone().run(cloud_outbox.clone()));
     // SPEC-254 — written by the worker, read by the cloud alert sink.
     let plate_links = Arc::<plate_links::PlateLinks>::default();
-    let (alpr_feed, alpr_handle) = alpr_worker::AlprWorker::spawn_live(
+    let (alpr_feed, alpr_handle) = alpr_worker::AlprWorker::spawn_live_with_lists(
         models,
         capability_profile.as_deref(),
         alpr_worker::Spool {
@@ -1232,6 +1232,7 @@ async fn run(mut cfg: Config, cli: Cli) -> Result<()> {
             links: plate_links.clone(),
             crops: plate_crops.clone(),
         },
+        plate_lists.clone(),
         Some(field_crops.clone()),
     );
     match alpr_handle.available() {

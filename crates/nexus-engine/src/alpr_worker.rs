@@ -4,24 +4,31 @@
 //! (through [`AlprFeed`]); it runs one [`AlprCamera`] per camera and keeps
 //! readiness counts where others can read them ([`AlprHandle`]). Plate text
 //! never leaves this worker: a live camera's sightings leave it tokened and
-//! sealed, into the plate spool only. The plate's pixels have two ways out.
-//! [`FieldCrops`] gets them bare, once per read track, while the cloud may take
-//! them. [`PlateCrops`] gets those of a live camera as a JPEG with the sighting
-//! id, at the sighting's final, and sends them only once the cloud stored that
-//! final (SPEC-254). The vehicle's pixels, in which the plate can be read, have
-//! the second way only. For a live camera the worker also writes which sighting
-//! each vehicle track belongs to into [`PlateLinks`], ids and times only, for
-//! the cloud alert sink. It holds no outbox, bus or tunnel, and logs counts and
-//! camera ids only.
+//! sealed, into the plate spool only, and its frame loop is told what the
+//! plate lists say of each vehicle, with the token (SPEC-255). The plate's
+//! pixels have two ways out. [`FieldCrops`] gets them bare, once per read
+//! track, while the cloud may take them. [`PlateCrops`] gets those of a live
+//! camera as a JPEG with the sighting id, at the sighting's final, and sends
+//! them only once the cloud stored that final (SPEC-254). The vehicle's
+//! pixels, in which the plate can be read, have the second way only. For a
+//! live camera the worker also writes which sighting each vehicle track
+//! belongs to into [`PlateLinks`], ids and times only, for the cloud alert
+//! sink. It holds no outbox, bus or tunnel, and logs counts and camera ids
+//! only.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use nexus_alpr::lists::ListMatch;
 use nexus_alpr::sighting::{self, SightingMeta};
-use nexus_alpr::{AlprCamera, PlateLocaliser, PlateRecogniser, ReadinessCounts, SightingEvent};
+use nexus_alpr::token;
+use nexus_alpr::{
+    AlprCamera, PlateLocaliser, PlateRecogniser, PlateText, ReadinessCounts, SightingEvent,
+};
 use nexus_cloud_protocol::v1::PlateSighting;
 use nexus_pipeline::{AlprFeed, NoopAlprFeed};
+use nexus_rules::{PlateListValue, PlateRead, TrackPlateState};
 use nexus_store::Store;
 use nexus_types::{BBox, CameraId, Frame, TrackedObject};
 use tokio::sync::mpsc;
@@ -31,6 +38,7 @@ use crate::field_crops::{self, Crop, FieldCrops};
 use crate::plate_crops::{Jpeg, PlateCrops};
 use crate::plate_key::PlateKeyStore;
 use crate::plate_links::PlateLinks;
+use crate::plate_list_store::PlateListStore;
 
 /// The plate localiser and recogniser.
 pub type PlateModels = (Arc<dyn PlateLocaliser>, Arc<dyn PlateRecogniser>);
@@ -72,7 +80,29 @@ impl AlprWorker {
     /// camera. Without models, on a Hailo profile, or with no profile (the
     /// probe did not answer in time), it starts nothing: the feed drops every
     /// frame and [`AlprHandle::available`] says why. Rows an earlier run left
-    /// open in the spool are made final either way.
+    /// open in the spool are made final either way. `lists` is what the plates
+    /// of live cameras are looked up in (SPEC-255).
+    pub fn spawn_live_with_lists(
+        models: Option<PlateModels>,
+        profile: Option<&str>,
+        spool: Spool,
+        lists: Arc<PlateListStore>,
+        crops: Option<Arc<FieldCrops>>,
+    ) -> (Arc<dyn AlprFeed>, AlprHandle) {
+        Self::start(
+            models,
+            profile,
+            Some(spool),
+            Some(lists),
+            crops,
+            TRACK_IDLE,
+            QUEUE_FRAMES,
+        )
+    }
+
+    /// [`Self::spawn_live_with_lists`] without lists, for the tests of other
+    /// modules.
+    #[cfg(test)]
     pub fn spawn_live(
         models: Option<PlateModels>,
         profile: Option<&str>,
@@ -83,6 +113,7 @@ impl AlprWorker {
             models,
             profile,
             Some(spool),
+            None,
             crops,
             TRACK_IDLE,
             QUEUE_FRAMES,
@@ -105,13 +136,14 @@ impl AlprWorker {
         idle: Duration,
         queue: usize,
     ) -> (Arc<dyn AlprFeed>, AlprHandle) {
-        Self::start(models, profile, None, None, idle, queue)
+        Self::start(models, profile, None, None, None, idle, queue)
     }
 
     fn start(
         models: Option<PlateModels>,
         profile: Option<&str>,
         spool: Option<Spool>,
+        lists: Option<Arc<PlateListStore>>,
         crops: Option<Arc<FieldCrops>>,
         idle: Duration,
         queue: usize,
@@ -138,8 +170,20 @@ impl AlprWorker {
             return (Arc::new(NoopAlprFeed), handle);
         };
         let (tx, rx) = mpsc::channel(queue.max(1));
-        tokio::spawn(run(models, rx, shared.clone(), idle, spool, crops));
-        (Arc::new(Feed { tx, shared }), handle)
+        let plates = spool.as_ref().map(|spool| {
+            Arc::new(TrackPlates {
+                keys: spool.keys.clone(),
+                lists,
+                cameras: parking_lot::Mutex::default(),
+            })
+        });
+        let feed = Feed {
+            tx,
+            shared: shared.clone(),
+            plates: plates.clone(),
+        };
+        tokio::spawn(run(models, rx, shared, idle, spool, plates, crops));
+        (Arc::new(feed), handle)
     }
 }
 
@@ -237,6 +281,8 @@ struct Queued {
 struct Feed {
     tx: mpsc::Sender<Queued>,
     shared: Arc<Mutex<Shared>>,
+    /// `None` without a spool: no camera can be live.
+    plates: Option<Arc<TrackPlates>>,
 }
 
 impl AlprFeed for Feed {
@@ -252,6 +298,164 @@ impl AlprFeed for Feed {
         // supervisor.
         if let Err(mpsc::error::TrySendError::Full(_)) = self.tx.try_send(queued) {
             debug!(camera_id, "alpr: queue full, frame dropped");
+        }
+    }
+
+    fn plate_states(&self, camera_id: CameraId) -> Vec<TrackPlateState> {
+        let now = chrono::Utc::now().timestamp();
+        let plates = self.plates.as_ref();
+        plates.map_or_else(Vec::new, |p| p.states(camera_id, now))
+    }
+}
+
+/// How long the last state of a track that ended is kept: longer than the frame
+/// loop waits for it, a frame loop that is behind included.
+const FINAL_KEPT: Duration = Duration::from_secs(15);
+/// Ended tracks kept per camera, should a tracker start ids without end.
+const MAX_FINALS: usize = 256;
+
+/// SPEC-255: the plates of live cameras' vehicle tracks, written by the worker
+/// and read by the frame loops. It holds what was read and not what a list
+/// says of it: that is looked up at each call, so a list, a key or an expiry
+/// that changes counts from the next frame on, whatever the worker does.
+struct TrackPlates {
+    keys: Arc<PlateKeyStore>,
+    lists: Option<Arc<PlateListStore>>,
+    cameras: parking_lot::Mutex<HashMap<CameraId, CameraPlates>>,
+}
+
+#[derive(Default)]
+struct CameraPlates {
+    live: HashMap<u64, TrackPlate>,
+    /// Oldest first, each with the time it ended.
+    ended: VecDeque<(std::time::Instant, TrackPlate)>,
+}
+
+struct TrackPlate {
+    track_id: u64,
+    born: std::time::Instant,
+    threshold_at: Option<std::time::Instant>,
+    sighting_id: uuid::Uuid,
+    read: Option<TokenRead>,
+}
+
+/// A track's text and its tokens under one plate key. Never printed.
+struct TokenRead {
+    text: PlateText,
+    key_version: u32,
+    /// The [`PlateKeyStore::removals`] the key was read at.
+    removals: u64,
+    token_hex: String,
+    exact: [u8; 16],
+    folded: [u8; 16],
+}
+
+impl TrackPlates {
+    /// Takes over what the worker knows of a live camera's tracks after a frame.
+    /// A track it no longer has gets its last state.
+    fn publish(&self, camera_id: CameraId, alpr: &AlprCamera, now: std::time::Instant) {
+        // Read in this order, see [`PlateKeyStore::removals`].
+        let removals = self.keys.removals();
+        let key = self.keys.current();
+        let mut cameras = self.cameras.lock();
+        let camera = cameras.entry(camera_id).or_default();
+        let mut before = std::mem::take(&mut camera.live);
+        for track in alpr.plate_tracks() {
+            // An id that was used again is another vehicle's.
+            let known = before
+                .get(&track.track_id)
+                .is_some_and(|t| t.born == track.born);
+            let old = known
+                .then(|| before.remove(&track.track_id))
+                .flatten()
+                .and_then(|t| t.read);
+            let read = track.text.zip(key.as_ref()).and_then(|(text, key)| {
+                let made = |r: &TokenRead| {
+                    r.text == *text && r.key_version == key.version && r.removals == removals
+                };
+                old.filter(made).or_else(|| {
+                    let (token_hex, exact, folded) = token::list_tokens(key, text)?;
+                    Some(TokenRead {
+                        text: text.clone(),
+                        key_version: key.version,
+                        removals,
+                        token_hex,
+                        exact,
+                        folded,
+                    })
+                })
+            });
+            let plate = TrackPlate {
+                track_id: track.track_id,
+                born: track.born,
+                threshold_at: track.threshold_at,
+                sighting_id: track.sighting_id,
+                read,
+            };
+            camera.live.insert(track.track_id, plate);
+        }
+        camera.ended.extend(before.into_values().map(|t| (now, t)));
+        let over = camera.ended.len().saturating_sub(MAX_FINALS);
+        camera.ended.drain(..over);
+    }
+
+    /// Each track's state at this moment. A track in view comes before one that
+    /// ended, should both be the same track.
+    fn states(&self, camera_id: CameraId, now_unix: i64) -> Vec<TrackPlateState> {
+        let lists = self.lists.as_ref().and_then(|l| l.current());
+        let (key_version, removals) = (self.keys.version(), self.keys.removals());
+        let value = |r: &TokenRead| {
+            if r.removals != removals || r.key_version != key_version {
+                return (PlateListValue::Unreadable, None, false);
+            }
+            let Some(lists) = &lists else {
+                return (PlateListValue::Unlisted, None, false);
+            };
+            if lists.key_version() != u64::from(r.key_version) {
+                return (PlateListValue::Unreadable, None, false);
+            }
+            match lists.lookup(&r.exact, &r.folded, now_unix) {
+                ListMatch::Allow { list_id } => (PlateListValue::Allow, Some(list_id), false),
+                ListMatch::Watch { list_id, possible } => {
+                    (PlateListValue::Watch, Some(list_id), possible)
+                }
+                ListMatch::Unlisted => (PlateListValue::Unlisted, None, false),
+            }
+        };
+        let state = |t: &TrackPlate, is_final| TrackPlateState {
+            track_id: t.track_id,
+            born: t.born,
+            threshold_at: t.threshold_at,
+            read: t.read.as_ref().map(|r| {
+                let (value, list_id, possible) = value(r);
+                PlateRead {
+                    value,
+                    possible,
+                    list_id,
+                    sighting_id: t.sighting_id,
+                    is_final,
+                    token_hex: r.token_hex.clone(),
+                    key_version: r.key_version,
+                }
+            }),
+        };
+        let cameras = self.cameras.lock();
+        let Some(camera) = cameras.get(&camera_id) else {
+            return Vec::new();
+        };
+        let live = camera.live.values().map(|t| state(t, false));
+        // The newest first: a track can end, come back and end again.
+        let ended = camera.ended.iter().rev().map(|(_, t)| state(t, true));
+        live.chain(ended).collect()
+    }
+
+    /// Drops the cameras `keep` refuses and the last states that are old.
+    fn tidy(&self, now: std::time::Instant, keep: impl Fn(CameraId) -> bool) {
+        let mut cameras = self.cameras.lock();
+        cameras.retain(|id, _| keep(*id));
+        for camera in cameras.values_mut() {
+            let old = |at: std::time::Instant| now.saturating_duration_since(at) >= FINAL_KEPT;
+            camera.ended.retain(|(at, _)| !old(*at));
         }
     }
 }
@@ -288,6 +492,7 @@ async fn run(
     shared: Arc<Mutex<Shared>>,
     idle: Duration,
     spool: Option<Spool>,
+    plates: Option<Arc<TrackPlates>>,
     crops: Option<Arc<FieldCrops>>,
 ) {
     if let Some(spool) = &spool {
@@ -306,6 +511,9 @@ async fn run(
                     if stale.generation == q.generation {
                         cameras.insert(q.camera_id, stale);
                     } else if let Some(spool) = &spool {
+                        if let Some(plates) = &plates {
+                            plates.cameras.lock().remove(&q.camera_id);
+                        }
                         close_open(spool, q.camera_id, &mut stale).await;
                     }
                 }
@@ -322,10 +530,15 @@ async fn run(
                 camera.last_frame = tokio::time::Instant::now();
                 camera.last_mono = q.frame.captured_mono;
                 let (ended, events) = tokio::task::block_in_place(|| {
+                    // Only a list asks for a second read of a taken-over track.
+                    let live = lock(&shared).is_live(q.camera_id, camera.generation);
+                    camera.alpr.confirm_take_overs(live);
                     let ended = camera
                         .alpr
                         .on_frame(&q.frame, &q.tracked, q.frame.captured_mono)
                         .len();
+                    // First of all: a rule may wait for it.
+                    tell_plates(plates.as_deref(), &shared, q.camera_id, camera);
                     if let Some(spool) = &spool {
                         link_tracks(spool, &shared, q.camera_id, camera);
                     }
@@ -357,6 +570,7 @@ async fn run(
             camera.alpr.expire(std::time::Instant::now());
             if camera.last_frame.elapsed() >= idle {
                 let ended = camera.alpr.end_tracks(camera.last_mono).len();
+                tell_plates(plates.as_deref(), &shared, *id, camera);
                 let events = camera.alpr.take_events();
                 if let Some(crops) = &crops {
                     tokio::task::block_in_place(|| {
@@ -385,6 +599,10 @@ async fn run(
         }
         let shared = lock(&shared);
         cameras.retain(|id, c| c.generation == shared.generation(*id));
+        if let Some(plates) = &plates {
+            let keep = |id| cameras.contains_key(&id) && shared.live.contains(&id);
+            plates.tidy(std::time::Instant::now(), keep);
+        }
     }
 }
 
@@ -394,6 +612,18 @@ async fn finalise_left_open(spool: &Spool) {
         Ok(0) => {}
         Ok(rows) => info!(rows, "alpr: plate spool rows left open made final"),
         Err(e) => warn!(error = %e, "alpr: plate spool rows left open not made final"),
+    }
+}
+
+/// Tells the frame loop of a live camera what was read on each of its tracks.
+fn tell_plates(
+    plates: Option<&TrackPlates>,
+    shared: &Mutex<Shared>,
+    camera_id: CameraId,
+    camera: &Camera,
+) {
+    if let Some(plates) = plates.filter(|_| lock(shared).is_live(camera_id, camera.generation)) {
+        plates.publish(camera_id, &camera.alpr, std::time::Instant::now());
     }
 }
 
@@ -1368,7 +1598,7 @@ pub(crate) mod tests {
             recogniser_model: "rec-test".into(),
             links,
         };
-        AlprWorker::start(Some(models), Some("cpu"), Some(spool), None, WAIT, 64)
+        AlprWorker::start(Some(models), Some("cpu"), Some(spool), None, None, WAIT, 64)
     }
 
     async fn rows_of(store: &Store) -> Vec<nexus_store::plate_spool::SpoolRow> {
@@ -1508,8 +1738,15 @@ pub(crate) mod tests {
                 crops: unused(&keys(dir.path(), true)),
             };
             let mocks = Mocks::new(true);
-            let _next =
-                AlprWorker::start(mocks.models(), Some(profile), Some(spool), None, WAIT, 64);
+            let _next = AlprWorker::start(
+                mocks.models(),
+                Some(profile),
+                Some(spool),
+                None,
+                None,
+                WAIT,
+                64,
+            );
             let done = until_rows(&store, "the row made final", |r| {
                 r.first().is_some_and(|r| r.is_final)
             })
@@ -1722,7 +1959,7 @@ pub(crate) mod tests {
         spool: Option<Spool>,
         crops: Arc<FieldCrops>,
     ) -> (Arc<dyn AlprFeed>, AlprHandle) {
-        AlprWorker::start(models, Some("cpu"), spool, Some(crops), WAIT, 64)
+        AlprWorker::start(models, Some("cpu"), spool, None, Some(crops), WAIT, 64)
     }
 
     /// The field crops of a box that may ask for upload URLs, and its queue.
@@ -1805,7 +2042,8 @@ pub(crate) mod tests {
         let (crops, mut queue) = field_crops(dir.path());
         let idle = Duration::from_millis(50);
         let models = Mocks::new(true).models();
-        let (feed, handle) = AlprWorker::start(models, Some("cpu"), None, Some(crops), idle, 64);
+        let (feed, handle) =
+            AlprWorker::start(models, Some("cpu"), None, None, Some(crops), idle, 64);
         pass(&*feed, false);
         counted_pass(&handle).await;
         assert_plate(&offered(&mut queue));
@@ -2130,7 +2368,7 @@ pub(crate) mod tests {
             crops: unused(&keys(dir.path(), true)),
         };
         let (feed, handle) =
-            AlprWorker::start(Some(models), Some("cpu"), Some(spool), None, WAIT, 64);
+            AlprWorker::start(Some(models), Some("cpu"), Some(spool), None, None, WAIT, 64);
         handle.set_live(1, true);
         let frame = frame();
         feed.submit(1, frame.clone(), vehicle(5));
@@ -2800,5 +3038,566 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    // ── SPEC-255: what the frame loops are told of each track's plate ──
+
+    const ALLOW_LIST: &str = "00000000-0000-0000-0000-0000000000a0";
+    const WATCH_LIST: &str = "00000000-0000-0000-0000-0000000000b0";
+    /// The wall clock of the tests that set one.
+    const NOW: i64 = 1_800_000_000;
+
+    fn install_key(keys: &PlateKeyStore, version: u64) {
+        use crate::plate_key::tests::{hmac, seal_public, update};
+        let seed = version as u8;
+        keys.install(&update(version, &hmac(seed), &seal_public(seed)))
+            .unwrap();
+    }
+
+    /// A list file made under the key held now: plates to allow, each with its
+    /// expiry, and plates to watch.
+    fn list_file(keys: &PlateKeyStore, allow: &[(&str, Option<i64>)], watch: &[&str]) -> Vec<u8> {
+        let key = keys.current().unwrap();
+        let tokens = |text: &str| {
+            let text = PlateText::new(text.into());
+            let (_, exact, folded) = nexus_alpr::token::list_tokens(&key, &text).unwrap();
+            (hex::encode(exact), hex::encode(folded))
+        };
+        let allow = allow.iter().map(|(text, x)| match x {
+            Some(x) => serde_json::json!({"l": 0, "t": tokens(text).0, "x": x}),
+            None => serde_json::json!({"l": 0, "t": tokens(text).0}),
+        });
+        let watch = watch.iter().map(|text| {
+            let (t, f) = tokens(text);
+            serde_json::json!({"l": 1, "t": t, "f": f})
+        });
+        serde_json::to_vec(&serde_json::json!({
+            "format": 1, "list_version": 1, "key_version": key.version,
+            "lists": [{"id": ALLOW_LIST, "kind": "allow"}, {"id": WATCH_LIST, "kind": "watch"}],
+            "entries": allow.chain(watch).collect::<Vec<_>>(),
+        }))
+        .unwrap()
+    }
+
+    /// Plates whose worker is the test: it works the frames and publishes.
+    struct Worked {
+        dir: tempfile::TempDir,
+        keys: Arc<PlateKeyStore>,
+        lists: Arc<PlateListStore>,
+        plates: TrackPlates,
+        alpr: AlprCamera,
+        frame: Arc<Frame>,
+        /// Lists put in force so far.
+        swaps: i64,
+        frames: u32,
+    }
+
+    impl Worked {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let keys = keys(dir.path(), true);
+            let lists = Arc::new(PlateListStore::new(dir.path()));
+            let (localiser, recogniser) = Mocks::new(true).models().unwrap();
+            let mut alpr = AlprCamera::new(localiser, recogniser);
+            alpr.confirm_take_overs(true);
+            Self {
+                plates: TrackPlates {
+                    keys: keys.clone(),
+                    lists: Some(lists.clone()),
+                    cameras: Default::default(),
+                },
+                dir,
+                keys,
+                lists,
+                alpr,
+                frame: frame(),
+                swaps: 0,
+                frames: 0,
+            }
+        }
+
+        /// Puts another list in force.
+        fn swap(&mut self, file: &[u8]) {
+            use crate::plate_list_store::tests::{enrolled, put_file};
+            self.swaps += 1;
+            put_file(self.dir.path(), enrolled(self.swaps), file);
+            self.lists.begin_enrolment(enrolled(self.swaps));
+            assert!(self.lists.current().is_some());
+        }
+
+        /// The capture time of frame `n`.
+        fn at(&self, n: u32) -> Instant {
+            self.frame.captured_mono + Duration::from_millis(100) * n
+        }
+
+        /// Works one more frame, 100 ms after the last.
+        fn work(&mut self, tracked: &[TrackedObject]) {
+            self.frames += 1;
+            let at = self.at(self.frames);
+            self.alpr.on_frame(&self.frame, tracked, at);
+            self.plates.publish(1, &self.alpr, Instant::now());
+        }
+
+        /// The vehicle stays until its plate was read.
+        fn read(&mut self) {
+            for age in 0..20 {
+                self.work(&vehicle(age));
+            }
+        }
+
+        fn states(&self) -> Vec<TrackPlateState> {
+            self.plates.states(1, NOW)
+        }
+
+        /// Value, list and "possible" of the one track.
+        fn says(&self) -> (PlateListValue, Option<String>, bool) {
+            self.says_at(NOW)
+        }
+
+        fn says_at(&self, now: i64) -> (PlateListValue, Option<String>, bool) {
+            let states = self.plates.states(1, now);
+            assert_eq!(states.len(), 1);
+            let read = states[0].read.as_ref().expect("a read");
+            (
+                read.value,
+                read.list_id.map(|id| id.to_string()),
+                read.possible,
+            )
+        }
+    }
+
+    fn allowed() -> (PlateListValue, Option<String>, bool) {
+        (PlateListValue::Allow, Some(ALLOW_LIST.into()), false)
+    }
+
+    const UNLISTED: (PlateListValue, Option<String>, bool) =
+        (PlateListValue::Unlisted, None, false);
+    const UNREADABLE: (PlateListValue, Option<String>, bool) =
+        (PlateListValue::Unreadable, None, false);
+
+    #[test]
+    fn a_read_has_the_value_its_list_gives_it() {
+        let mut w = Worked::new();
+        w.read();
+        assert_eq!(w.says(), UNLISTED, "no list");
+        // Folds onto MARKER's text and is another plate.
+        let (alike, other) = ("0Z7MARKER9", "AB12CDE");
+        for (allow, watch, want) in [
+            (vec![(MARKER, None)], vec![], allowed()),
+            (vec![(other, None)], vec![other], UNLISTED),
+            (vec![(alike, None)], vec![], UNLISTED),
+            (
+                vec![(MARKER, None)],
+                vec![MARKER],
+                (PlateListValue::Watch, Some(WATCH_LIST.into()), false),
+            ),
+            (
+                vec![],
+                vec![alike],
+                (PlateListValue::Watch, Some(WATCH_LIST.into()), true),
+            ),
+        ] {
+            w.swap(&list_file(&w.keys, &allow, &watch));
+            assert_eq!(w.says(), want);
+        }
+    }
+
+    /// The read carries what the suppression record needs: the whole token the
+    /// sighting has, its id and its key version.
+    #[test]
+    fn a_state_carries_its_tracks_birth_threshold_and_sighting() {
+        let mut w = Worked::new();
+        w.work(&vehicle(0));
+        let first = w.states().remove(0);
+        assert_eq!((first.track_id, first.born), (1, w.at(1)));
+        assert!(first.threshold_at.is_none() && first.read.is_none());
+        for age in 1..20 {
+            w.work(&vehicle(age));
+        }
+        let state = w.states().remove(0);
+        assert_eq!(state.born, first.born);
+        // Stable, and so first worked, at age 5: the sixth frame.
+        assert_eq!(state.threshold_at, Some(w.at(6)));
+        let read = state.read.unwrap();
+        let event = w.alpr.take_events().remove(0);
+        assert_eq!(read.sighting_id, event.sighting_id);
+        assert_eq!((read.key_version, read.is_final), (1, false));
+        let key = w.keys.current().unwrap();
+        let text = PlateText::new(MARKER.into());
+        let (token, ..) = nexus_alpr::token::list_tokens(&key, &text).unwrap();
+        assert_eq!(read.token_hex, token);
+    }
+
+    /// One read and no frame after it: each answer is of the moment it is asked.
+    #[test]
+    fn a_list_an_expiry_or_a_key_that_changes_counts_at_the_next_call() {
+        let mut w = Worked::new();
+        w.read();
+        w.swap(&list_file(&w.keys, &[(MARKER, Some(NOW + 60))], &[]));
+        assert_eq!(w.says_at(NOW + 59), allowed());
+        assert_eq!(w.says_at(NOW + 60), UNLISTED);
+
+        w.swap(&list_file(&w.keys, &[], &[]));
+        assert_eq!(w.says(), UNLISTED);
+
+        let under_one = list_file(&w.keys, &[(MARKER, None)], &[]);
+        w.swap(&under_one);
+        assert_eq!(w.says(), allowed());
+        // The list is of another key version than the read.
+        let text = String::from_utf8(under_one.clone()).unwrap();
+        let under_two = text.replace("\"key_version\":1", "\"key_version\":2");
+        assert_ne!(under_two, text);
+        w.swap(under_two.as_bytes());
+        assert_eq!(w.says(), UNREADABLE);
+
+        w.swap(&under_one);
+        install_key(&w.keys, 2);
+        assert_eq!(w.says(), UNREADABLE, "the read is of an old key");
+    }
+
+    #[test]
+    fn a_new_key_remakes_the_read_on_the_next_worked_frame() {
+        let mut w = Worked::new();
+        w.read();
+        w.swap(&list_file(&w.keys, &[(MARKER, None)], &[]));
+        install_key(&w.keys, 2);
+        w.work(&vehicle(20));
+        // The list is still the one of version 1.
+        assert_eq!(w.says(), UNREADABLE);
+        assert_eq!(w.states()[0].read.as_ref().unwrap().key_version, 2);
+        w.swap(&list_file(&w.keys, &[(MARKER, None)], &[]));
+        assert_eq!(w.says(), allowed());
+    }
+
+    /// The next org's key can have the version of the one before.
+    #[test]
+    fn a_removed_key_makes_its_reads_unreadable_also_under_the_same_version() {
+        let mut w = Worked::new();
+        w.read();
+        w.swap(&list_file(&w.keys, &[(MARKER, None)], &[]));
+        assert_eq!(w.says(), allowed());
+        w.keys.remove().unwrap();
+        assert_eq!(w.says(), UNREADABLE);
+        w.work(&vehicle(20));
+        assert!(w.states()[0].read.is_none(), "no key, no read");
+
+        w.keys.begin_enrolment(Utc::now());
+        w.keys.spool_cleared(w.keys.removals());
+        install_key(&w.keys, 1);
+        w.work(&vehicle(21));
+        assert_eq!(w.says(), allowed());
+
+        // Removed and given again between two worked frames.
+        w.keys.remove().unwrap();
+        w.keys.begin_enrolment(Utc::now());
+        w.keys.spool_cleared(w.keys.removals());
+        install_key(&w.keys, 1);
+        assert_eq!(w.says(), UNREADABLE);
+        w.work(&vehicle(22));
+        assert_eq!(w.says(), allowed());
+    }
+
+    #[test]
+    fn a_track_that_ended_is_final_for_15_s() {
+        let mut w = Worked::new();
+        w.read();
+        w.swap(&list_file(&w.keys, &[(MARKER, None)], &[]));
+        w.work(&[]);
+        let ended = Instant::now();
+        assert_eq!(w.says(), allowed());
+        assert!(w.states()[0].read.as_ref().unwrap().is_final);
+        w.plates
+            .tidy(ended + Duration::from_millis(14_900), |_| true);
+        assert_eq!(w.says(), allowed());
+        // It is still asked of the list and the key in force.
+        w.swap(&list_file(&w.keys, &[], &[]));
+        assert_eq!(w.says(), UNLISTED);
+        w.plates.tidy(ended + Duration::from_secs(15), |_| true);
+        assert!(w.states().is_empty());
+    }
+
+    /// Track 1 coasts while track 2 starts on its box: the worker goes on with
+    /// track 2, and track 1's own read is its last word.
+    #[test]
+    fn a_coasting_track_that_was_taken_over_is_final() {
+        let mut w = Worked::new();
+        w.read();
+        w.swap(&list_file(&w.keys, &[(MARKER, None)], &[]));
+        let both = |age: u32| {
+            let mut tracked = (*vehicle(20 + age)).clone();
+            tracked[0].detection_bbox = None;
+            let mut next = vehicle(age)[0].clone();
+            next.track_id = 2;
+            tracked.push(next);
+            tracked
+        };
+        w.work(&both(0));
+        let of = |w: &Worked, id| {
+            let states = w.states();
+            let state = states.into_iter().find(|s| s.track_id == id).unwrap();
+            state.read.map(|r| (r.value, r.is_final))
+        };
+        assert_eq!(of(&w, 1), Some((PlateListValue::Allow, true)));
+        assert_eq!(of(&w, 2), None, "what it took over is another track's");
+        // It gets a read of its own.
+        for age in 1..20 {
+            w.work(&both(age));
+        }
+        assert_eq!(of(&w, 2), Some((PlateListValue::Allow, false)));
+
+        // Seen again, track 1 is read again: that comes before its old final.
+        let mut back = both(20);
+        back[0].detection_bbox = Some(BBox {
+            x1: 800.0,
+            x2: 1400.0,
+            ..VEHICLE
+        });
+        w.work(&back);
+        assert_eq!(of(&w, 1), Some((PlateListValue::Allow, false)));
+    }
+
+    /// A tracker that restarted counts from 1 again.
+    #[test]
+    fn a_reused_track_id_has_a_state_of_its_own() {
+        let mut w = Worked::new();
+        w.read();
+        w.work(&vehicle(0));
+        let states = w.states();
+        assert_eq!(states.len(), 2);
+        assert!(states[0].read.is_none() && states[0].born > states[1].born);
+        assert!(states[1].read.as_ref().unwrap().is_final);
+    }
+
+    #[test]
+    fn a_camera_keeps_a_bounded_number_of_finals_the_newest() {
+        let mut w = Worked::new();
+        for id in 0..300 {
+            let mut tracked = (*vehicle(0)).clone();
+            tracked[0].track_id = id;
+            w.work(&tracked);
+        }
+        let ids: HashSet<u64> = w.states().iter().map(|s| s.track_id).collect();
+        assert_eq!(ids, (299 - 256..300).collect());
+    }
+
+    #[test]
+    fn the_rules_and_the_plate_pipeline_call_the_same_track_stable() {
+        assert_eq!(
+            nexus_rules::STABLE_AGE_FRAMES,
+            nexus_alpr::STABLE_AGE_FRAMES
+        );
+    }
+
+    /// A running worker with a list that allows [`MARKER`]. It has no tunnel.
+    async fn listing_worker(
+        dir: &std::path::Path,
+        idle: Duration,
+    ) -> (Arc<dyn AlprFeed>, AlprHandle, Arc<Store>) {
+        use crate::plate_list_store::tests::{enrolled, put_file};
+        let (store, keys) = (test_store(dir).await, keys(dir, true));
+        put_file(dir, enrolled(1), &list_file(&keys, &[(MARKER, None)], &[]));
+        let lists = Arc::new(PlateListStore::new(dir));
+        lists.begin_enrolment(enrolled(1));
+        let spool = Spool {
+            store: store.clone(),
+            crops: unused(&keys),
+            keys,
+            recogniser_model: "rec-test".into(),
+            links: Arc::default(),
+        };
+        let models = Mocks::new(true).models();
+        let (feed, handle) = AlprWorker::start(
+            models,
+            Some("cpu"),
+            Some(spool),
+            Some(lists),
+            None,
+            idle,
+            64,
+        );
+        (feed, handle, store)
+    }
+
+    /// The value of the one track of camera 1, and whether it is its last.
+    fn told(feed: &dyn AlprFeed) -> Option<(PlateListValue, bool)> {
+        let states = feed.plate_states(1);
+        assert!(states.len() <= 1, "{states:?}");
+        let read = states.into_iter().next()?.read?;
+        Some((read.value, read.is_final))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_live_cameras_vehicle_is_allowed_while_in_view_and_at_its_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let (feed, handle, _store) = listing_worker(dir.path(), WAIT).await;
+        handle.set_live(1, true);
+        pass(&*feed, false);
+        until("the read", || {
+            told(&*feed) == Some((PlateListValue::Allow, false))
+        })
+        .await;
+        assert!(feed.plate_states(2).is_empty());
+        feed.submit(1, frame(), Arc::new(Vec::new()));
+        until("the final", || {
+            told(&*feed) == Some((PlateListValue::Allow, true))
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_track_the_idle_timer_ends_is_final() {
+        let dir = tempfile::tempdir().unwrap();
+        let (feed, handle, _store) = listing_worker(dir.path(), Duration::from_millis(50)).await;
+        handle.set_live(1, true);
+        pass(&*feed, false);
+        until("the final", || {
+            told(&*feed) == Some((PlateListValue::Allow, true))
+        })
+        .await;
+    }
+
+    /// The frame loop must not wait for the worker's database.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_read_is_told_while_its_spool_write_still_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let (feed, handle, store) = listing_worker(dir.path(), WAIT).await;
+        handle.set_live(1, true);
+        let frame = frame();
+        // The worker's own write at its start is done once it counts.
+        feed.submit(1, frame.clone(), vehicle(0));
+        until("the first frame", || handle.readiness(1).is_some()).await;
+        let mut lock = store.pool().acquire().await.unwrap();
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        for age in 1..20 {
+            feed.submit(1, frame.clone(), vehicle(age));
+        }
+        until("the read", || {
+            told(&*feed) == Some((PlateListValue::Allow, false))
+        })
+        .await;
+        sqlx::query("ROLLBACK").execute(&mut *lock).await.unwrap();
+        drop(lock);
+        until_rows(&store, "the row that waited", |r| r.len() == 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_a_live_camera_has_states_and_they_go_when_it_leaves() {
+        let dir = tempfile::tempdir().unwrap();
+        let (feed, handle, _store) = listing_worker(dir.path(), WAIT).await;
+        pass(&*feed, false);
+        all_worked(&*feed, &handle, 91).await;
+        assert!(feed.plate_states(1).is_empty(), "a shadow camera");
+
+        for off in [false, true] {
+            handle.set_live(1, true);
+            pass(&*feed, false);
+            until("a state", || !feed.plate_states(1).is_empty()).await;
+            handle.set_live(1, false);
+            if off {
+                handle.forget(1);
+            }
+            // Any camera's frame wakes the worker.
+            feed.submit(92, frame(), Arc::new(Vec::new()));
+            until("the states to go", || feed.plate_states(1).is_empty()).await;
+        }
+    }
+
+    /// Neither the text nor a token of a listed plate is in a log line at any
+    /// level, in the states' `Debug` or in a file but the two that hold tokens.
+    #[test]
+    fn a_listed_plate_reaches_no_log() {
+        if std::env::var_os(LEAK_CHILD).is_some() {
+            listed_leak_child();
+            return;
+        }
+        run_leak_child("a_listed_plate_reaches_no_log");
+    }
+
+    fn listed_leak_child() {
+        let logs = capture_logs();
+        let runtime = child_runtime();
+        let dir = std::env::current_dir().unwrap();
+        let (shown, token) = runtime.block_on(async {
+            let (feed, handle, store) = listing_worker(&dir, WAIT).await;
+            handle.set_live(1, true);
+            pass(&*feed, true);
+            until_rows(&store, "the final row", |r| {
+                r.first().is_some_and(|r| r.is_final)
+            })
+            .await;
+            assert_eq!(told(&*feed), Some((PlateListValue::Allow, true)));
+            let states = feed.plate_states(1);
+            let token = states[0].read.as_ref().unwrap().token_hex.clone();
+            (format!("{states:?}"), token)
+        });
+        drop(runtime);
+        let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(!logs.is_empty(), "the subscriber captured nothing");
+        for secret in [MARKER, &token, &token[..32]] {
+            assert!(!logs.contains(secret), "{logs}");
+            assert!(!shown.contains(secret), "{shown}");
+        }
+    }
+
+    /// Run with `--release --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn cost_of_50_vehicles_and_a_full_list_per_frame() {
+        let mut w = Worked::new();
+        let text = |n: usize| format!("AB{n:05}");
+        let texts: Vec<String> = (0..nexus_alpr::lists::MAX_ENTRIES).map(text).collect();
+        let allow: Vec<(&str, Option<i64>)> = texts.iter().map(|t| (t.as_str(), None)).collect();
+        w.swap(&list_file(&w.keys, &allow, &[]));
+        let key = w.keys.current().unwrap();
+        let born = Instant::now();
+        let mut tracked = Vec::new();
+        let mut camera = CameraPlates::default();
+        for id in 0..50u64 {
+            let text = PlateText::new(text(id as usize * 100));
+            let (token_hex, exact, folded) = nexus_alpr::token::list_tokens(&key, &text).unwrap();
+            let plate = TrackPlate {
+                track_id: id,
+                born,
+                threshold_at: Some(born),
+                sighting_id: uuid::Uuid::now_v7(),
+                read: Some(TokenRead {
+                    text,
+                    key_version: 1,
+                    removals: 0,
+                    token_hex,
+                    exact,
+                    folded,
+                }),
+            };
+            camera.live.insert(id, plate);
+            let mut o = vehicle(0)[0].clone();
+            o.track_id = id;
+            tracked.push(o);
+        }
+        w.plates.cameras.lock().insert(1, camera);
+        let mut gate = nexus_rules::PlateListGate::new(true);
+        let frames = 2_000u32;
+        let mut spent = Duration::ZERO;
+        for n in 0..frames {
+            let at = born + Duration::from_millis(125) * n;
+            for o in &mut tracked {
+                (o.age_frames, o.age_ms) = (n + 1, u64::from(n) * 125);
+            }
+            let start = Instant::now();
+            let states = w.plates.states(1, NOW);
+            let finals = gate.stamp(&states, &mut tracked, at, Instant::now());
+            spent += start.elapsed();
+            assert!(finals.is_empty());
+        }
+        assert!(tracked
+            .iter()
+            .all(|o| o.attributes["plate_list"] == "allow"));
+        println!(
+            "{:.1} us per frame",
+            spent.as_secs_f64() * 1e6 / f64::from(frames)
+        );
     }
 }

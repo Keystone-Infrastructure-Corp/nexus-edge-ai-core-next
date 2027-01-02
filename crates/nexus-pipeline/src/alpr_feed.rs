@@ -4,12 +4,17 @@
 use std::sync::Arc;
 
 use nexus_config::AlprMode;
+use nexus_rules::TrackPlateState;
 use nexus_types::{CameraId, Frame, TrackedObject};
 
 /// Receives the frames of cameras whose ALPR mode is not off. `submit` runs
 /// on the supervisor's frame loop, so it must not block.
 pub trait AlprFeed: Send + Sync {
     fn submit(&self, camera_id: CameraId, frame: Arc<Frame>, tracked: Arc<Vec<TrackedObject>>);
+
+    /// SPEC-255: what is known of the plates of a live camera's vehicle tracks,
+    /// valued as of this call. Called per frame as well, so it must not block.
+    fn plate_states(&self, camera_id: CameraId) -> Vec<TrackPlateState>;
 }
 
 /// The feed when nothing runs the plate pipeline.
@@ -17,6 +22,10 @@ pub struct NoopAlprFeed;
 
 impl AlprFeed for NoopAlprFeed {
     fn submit(&self, _camera_id: CameraId, _frame: Arc<Frame>, _tracked: Arc<Vec<TrackedObject>>) {}
+
+    fn plate_states(&self, _camera_id: CameraId) -> Vec<TrackPlateState> {
+        Vec::new()
+    }
 }
 
 /// Decides which of one camera's frames reach the feed.

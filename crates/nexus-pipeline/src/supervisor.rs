@@ -8,15 +8,18 @@
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
 use nexus_bus::{topic, Bus, BusExt};
 use nexus_config::{
-    AnnotatorConfig, CameraConfig, ClipsConfig, EffectiveTiling, StaticObjectConfig,
+    AlprMode, AnnotatorConfig, CameraConfig, ClipsConfig, EffectiveTiling, StaticObjectConfig,
     UnmovedObjectConfig,
 };
 use nexus_inference::{label_matches_any_prompt, Detector};
-use nexus_rules::RuleEvaluator;
+use nexus_rules::{
+    PlateListGate, RuleEvaluator, TrackFinal, TrackPlateState, PLATE_LIST_SUPPRESSED_KEY,
+};
 use nexus_store::Store;
 use nexus_tracker::{
     filter_excluded_zones, filter_zone_min_area, is_object_static, MotionEventEmitter, MotionKind,
@@ -24,7 +27,7 @@ use nexus_tracker::{
 };
 use nexus_types::{
     AlertEvent, BBox, CameraId, Frame, FrameMetadata, FrameMetadataLite, PipelineState,
-    PipelineStatus, PixelFormat, TrackLite, TrackedObject,
+    PipelineStatus, PixelFormat, TraceId, TrackLite, TrackedObject,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -462,18 +465,37 @@ pub fn spawn_camera_with_alpr_feed(
     }
 }
 
-/// Wait for the analysis loop's next frame. `false` ends the loop: the
-/// source is gone, or [`CameraHandle::stop`] asked the supervisor to stop.
-/// A stop wins over a frame that is ready at the same time, and a dropped
-/// stop sender never ends the loop.
-async fn next_frame_or_stop(
+enum Wake {
+    Frame,
+    /// A vehicle waited long enough for its plate (SPEC-255).
+    PlateDeadline,
+}
+
+/// Wait for the analysis loop's next frame, or for `deadline`. `None` ends the
+/// loop: the source is gone, or [`CameraHandle::stop`] asked the supervisor to
+/// stop. A stop wins over a frame that is ready at the same time, and a dropped
+/// stop sender never ends the loop. A deadline that passed wins over a frame:
+/// frames that leave the loop early may come without end.
+async fn next_wake(
     latest: &mut watch::Receiver<Option<Frame>>,
     stop: &mut watch::Receiver<bool>,
-) -> bool {
+    deadline: Option<Instant>,
+) -> Option<Wake> {
     tokio::select! {
         biased;
-        () = stop_requested(stop) => false,
-        changed = latest.changed() => changed.is_ok(),
+        () = stop_requested(stop) => None,
+        () = reached(deadline) => Some(Wake::PlateDeadline),
+        changed = latest.changed() => changed.ok().map(|()| Wake::Frame),
+    }
+}
+
+/// Resolves at `deadline`, at once if it has passed; never without one.
+async fn reached(deadline: Option<Instant>) {
+    match deadline {
+        // Not left to the timer: until it has fired, a ready frame would win.
+        Some(at) if at <= Instant::now() => {}
+        Some(at) => tokio::time::sleep_until(at.into()).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -547,6 +569,269 @@ fn static_filter_for(
                 None
             }
         },
+    }
+}
+
+/// What an alert of this camera goes through: the same for one a frame raised
+/// and for one a vehicle's plate raised between frames (SPEC-255).
+struct Alerts<'a> {
+    camera_id: CameraId,
+    store: &'a Store,
+    bus: &'a Arc<dyn Bus>,
+    recorder: &'a dyn ClipRecorder,
+    sink_router: &'a dyn SinkRouter,
+    alert_clip_gate: &'a dyn AlertClipScheduleGate,
+    alert_clips_enabled: bool,
+    snapshots_dir: &'a Path,
+    recording: &'a RecordingControl,
+}
+
+impl Alerts<'_> {
+    /// Snapshots, records, enqueues and publishes the events, and returns the
+    /// ids of those recorded, for [`Self::link`].
+    async fn raise(
+        &self,
+        mut events: Vec<AlertEvent>,
+        frame: Option<&Arc<Frame>>,
+        captured_at: DateTime<Utc>,
+    ) -> Vec<String> {
+        // Alert snapshots — persist a JPEG of the frame that fired
+        // each rule at a deterministic
+        // `<state_dir>/snapshots/<event_id>.jpg` path BEFORE any
+        // outbox row is written, so the cloud-console sink (if
+        // enrolled) always finds the file when it processes the
+        // row. Best-effort: a missing thumbnail never blocks the
+        // alert. Also stamped onto `artifacts.snapshot` for bus
+        // subscribers / the local admin API. The writes for this
+        // frame run concurrently, so N simultaneous fires cost one
+        // encode's latency on the analysis loop rather than N.
+        if let Some(frame) = frame {
+            stamp_alert_snapshots(&mut events, |ev| {
+                let event_id = ev.event_id.to_string();
+                let label = ev.label.clone();
+                let bbox = ev.bbox;
+                let snap_conf = ev
+                    .context
+                    .get("confidence")
+                    .and_then(serde_json::Value::as_f64)
+                    .map(|f| f as f32);
+                let snapshots_dir = self.snapshots_dir;
+                async move {
+                    write_alert_snapshot(snapshots_dir, &event_id, frame, bbox, &label, snap_conf)
+                        .await
+                }
+            })
+            .await;
+        }
+        // Record + publish the events now so the row exists.
+        // We defer the events.clip_id stamp until AFTER the
+        // motion lifecycle has run for this frame, because a
+        // new alert + first Born in the same frame must link
+        // to the clip that gets opened on this frame, not the
+        // previous one.
+        let mut events_to_link: Vec<String> = Vec::new();
+        // M-Event-Audit: set once at least one match this frame is
+        // within the delivery schedule (would be delivered). Gates
+        // the alert-clip arm below; an off-schedule frame logs its
+        // events + links the motion clip only.
+        let mut any_deliverable = false;
+        for ev in events {
+            let event_id = ev.event_id.to_string();
+            // M-Event-Audit: does this rule-fire fall within the
+            // active delivery schedule (global + per-rule cascade)?
+            // Drives both the alert-clip arm and the `events.alerted`
+            // audit flag stamped by `record_event_and_enqueue`.
+            let alerted = self.alert_clip_gate.should_build(&ev.rule_id, captured_at);
+            // M7 per-rule sink routing — resolve which configured
+            // sinks this rule delivers to, then record the event
+            // and enqueue an `alert_sink_outbox` row per sink in a
+            // single transaction. An empty resolution records the
+            // event with no outbox rows (identical to the pre-M7
+            // `record_event`), so a `NoopSinkRouter` or a config
+            // with no sinks keeps today's behaviour.
+            let sinks = self.sink_router.sinks_for(&ev.rule_id);
+            let sink_refs: Vec<&str> = sinks.iter().map(String::as_str).collect();
+            if let Err(e) = self
+                .store
+                .record_event_and_enqueue_classified(&ev, &sink_refs, alerted)
+                .await
+            {
+                warn!(event = %ev.event_id, "store.record_event_and_enqueue failed: {e}");
+            } else {
+                events_to_link.push(event_id);
+                any_deliverable |= alerted;
+            }
+            let _ = self.bus.publish(topic::ALERT_EVENT, &ev).await;
+        }
+
+        // M-Alert-Clip: arm (or coalesce into) a short alert clip for
+        // this burst and link every event fired this frame to it, so
+        // clip-attaching sinks resolve the truncated clip within
+        // ~post_secs instead of waiting on the up-to-5-min motion
+        // clip. `arm_alert_clip` returns None (no-op) unless the
+        // feature is enabled and the camera has a pre-roll ingester.
+        //
+        // M-Event-Audit: only arm when at least one recorded match
+        // this frame is within the delivery schedule
+        // (`any_deliverable`). Off-schedule matches keep their
+        // `events.clip_id` motion-clip link and skip the expensive
+        // decode -> burn-in -> re-encode entirely.
+        if self.alert_clips_enabled && any_deliverable {
+            if let Some(alert_clip_id) = self
+                .recorder
+                .arm_alert_clip(self.camera_id, captured_at)
+                .await
+            {
+                for eid in &events_to_link {
+                    if let Err(e) = self.store.link_event_alert_clip(eid, alert_clip_id).await {
+                        debug!(
+                            camera_id = self.camera_id,
+                            event = %eid,
+                            "link_event_alert_clip failed: {e}"
+                        );
+                    }
+                }
+            }
+        }
+        events_to_link
+    }
+
+    async fn link(
+        &self,
+        events_to_link: Vec<String>,
+        captured_mono: Instant,
+        captured_at: DateTime<Utc>,
+    ) {
+        // Link this frame's alerts to the clip the controller has open
+        // now that it has decided on the frame. With
+        // `record_motion_clip_on_alert` set, legacy opens a
+        // native-resolution motion clip on alerts so every event has
+        // surrounding full-res video — matching the motion clip
+        // (native resolution, pre-roll, post-roll), NOT the
+        // reduced-resolution burned-in alert clip. When the flag is
+        // off, alerts on frames with no open clip stay unlinked
+        // (clip_id NULL) and the timeline UI shows "no surrounding
+        // video".
+        if !events_to_link.is_empty() {
+            let alert = Alert {
+                event_ids: events_to_link,
+                captured_mono,
+                captured_at,
+            };
+            let ids = alert.event_ids.clone();
+            match record(
+                self.recording,
+                self.camera_id,
+                RecordingCommand::Alert(alert),
+            )
+            .await
+            {
+                Some(receipt) if receipt.clip.is_none() => debug!(
+                    camera_id = self.camera_id,
+                    events = ?ids,
+                    error = ?receipt.error,
+                    "alert events not linked: no motion clip is open"
+                ),
+                Some(_) => {}
+                None => warn!(
+                    camera_id = self.camera_id,
+                    events = ?ids,
+                    "alert events may not be linked to a motion clip"
+                ),
+            }
+        }
+    }
+}
+
+/// An event for an alert that an allow list stopped is a record, not an alert:
+/// it is neither stored nor published yet.
+fn is_alert(event: &AlertEvent) -> bool {
+    !event.context.contains_key(PLATE_LIST_SUPPRESSED_KEY)
+}
+
+/// SPEC-255: the plate state of this camera's vehicles, for the rules that wait
+/// for it.
+struct Plates<'a> {
+    camera_id: CameraId,
+    /// The camera reads plates. Fixed: another mode starts another supervisor.
+    live: bool,
+    gate: PlateListGate,
+    feed: &'a dyn AlprFeed,
+    evaluator: &'a RuleEvaluator,
+    /// The last frame of a live camera, which an event between frames names.
+    last: Option<LastFrame>,
+}
+
+struct LastFrame {
+    frame_id: u64,
+    trace_id: TraceId,
+    width: u32,
+    height: u32,
+    /// Kept only while a vehicle waits: it pins the pixels.
+    frame: Option<Arc<Frame>>,
+}
+
+impl Plates<'_> {
+    fn states(&self) -> Vec<TrackPlateState> {
+        if self.live {
+            self.feed.plate_states(self.camera_id)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Puts the plate state on a frame's vehicles, if anybody reads it. Returns
+    /// the vehicles whose last word goes to the rules after this frame.
+    fn stamp(&mut self, frame: &Frame, tracked: &mut [TrackedObject]) -> Vec<TrackFinal> {
+        if !self.live && !self.evaluator.any_rule_uses_plate_list() {
+            return Vec::new();
+        }
+        let states = self.states();
+        let finals = self
+            .gate
+            .stamp(&states, tracked, frame.captured_mono, Instant::now());
+        if self.live {
+            let waits = self.gate.next_deadline().is_some();
+            self.last = Some(LastFrame {
+                frame_id: frame.frame_id,
+                trace_id: frame.trace_id.clone(),
+                width: frame.width,
+                height: frame.height,
+                frame: waits.then(|| Arc::new(frame.clone())),
+            });
+        }
+        finals
+    }
+
+    /// Raises what is due without a frame, or with `ends` everything that is
+    /// still open: no frame of this source comes any more.
+    async fn settle(&mut self, alerts: &Alerts<'_>, ends: bool) {
+        let states = self.states();
+        let Some(last) = &mut self.last else {
+            return;
+        };
+        let (at, now) = (Utc::now(), Instant::now());
+        let finals = if ends {
+            self.gate.finish_all(&states)
+        } else {
+            self.gate.tick(&states, now)
+        };
+        let mut events = self.evaluator.finish_tracks(
+            self.camera_id,
+            &finals,
+            last.frame_id,
+            at,
+            now,
+            &last.trace_id,
+            last.width,
+            last.height,
+        );
+        events.retain(is_alert);
+        let ids = alerts.raise(events, last.frame.as_ref(), at).await;
+        alerts.link(ids, now, at).await;
+        if self.gate.next_deadline().is_none() {
+            last.frame = None;
+        }
     }
 }
 
@@ -726,6 +1011,15 @@ async fn run_camera(
         .with_max_overlap_iou(sighting_cfg.max_overlap_iou)
         .with_first_emit_jitter();
         let mut alpr_gate = AlprFeedGate::new(cfg.behavior.alpr_mode);
+        let reads_plates = cfg.behavior.alpr_mode == AlprMode::Live;
+        let mut plates = Plates {
+            camera_id: cfg.id,
+            live: reads_plates,
+            gate: PlateListGate::new(reads_plates),
+            feed: alpr_feed.as_ref(),
+            evaluator: &evaluator,
+            last: None,
+        };
         // Alert snapshot output dir — created once per camera task so the
         // per-alert write path (below) never races a mkdir. Failure to
         // create it is non-fatal: snapshots are best-effort and the
@@ -741,6 +1035,17 @@ async fn run_camera(
         // M-Alert-Clip: gate every alert-clip hook on the config flag so
         // the hot path stays free when the feature is off (the default).
         let alert_clips_enabled = clips_cfg.alert_clips.enabled;
+        let alerts = Alerts {
+            camera_id: cfg.id,
+            store: &store,
+            bus: &bus,
+            recorder: recorder.as_ref(),
+            sink_router: sink_router.as_ref(),
+            alert_clip_gate: alert_clip_gate.as_ref(),
+            alert_clips_enabled,
+            snapshots_dir: &snapshots_dir,
+            recording: &recording,
+        };
         // SPEC-089 — every analysis, coalesced for the recording controller,
         // whichever policy it runs. `None` for a tracker that cannot tell an
         // observation from a prediction: its tracks count as none.
@@ -807,7 +1112,13 @@ async fn run_camera(
         // new RGB dims.
         let mut rebuild_source = false;
 
-        while next_frame_or_stop(&mut latest_rx, &mut stop).await {
+        while let Some(wake) =
+            next_wake(&mut latest_rx, &mut stop, plates.gate.next_deadline()).await
+        {
+            if matches!(wake, Wake::PlateDeadline) {
+                plates.settle(&alerts, false).await;
+                continue;
+            }
             let frame = match latest_rx.borrow_and_update().clone() {
                 Some(f) => f,
                 None => continue,
@@ -931,12 +1242,20 @@ async fn run_camera(
                     Vec::new()
                 } else {
                     let span = info_span!("frame.infer", model = %active_detector.name());
-                    let detected = tokio::select! {
-                        biased;
-                        d = active_detector.detect(&frame, &prompts).instrument(span) => d,
-                        // A hung detector cannot hold a stop: recording is the
-                        // controller's, and it finalizes on the stop below.
-                        () = stop_requested(&mut frame_stop) => return ControlFlow::Break(()),
+                    let mut detect =
+                        std::pin::pin!(active_detector.detect(&frame, &prompts).instrument(span));
+                    let detected = loop {
+                        tokio::select! {
+                            biased;
+                            d = &mut detect => break d,
+                            // A hung detector cannot hold a stop: recording is the
+                            // controller's, and it finalizes on the stop below.
+                            () = stop_requested(&mut frame_stop) => return ControlFlow::Break(()),
+                            // Nor the alert of a vehicle that waits for its plate.
+                            () = reached(plates.gate.next_deadline()) => {
+                                plates.settle(&alerts, false).await;
+                            }
+                        }
                     };
                     match detected {
                         Ok(d) => d,
@@ -1275,6 +1594,7 @@ async fn run_camera(
                     let v = uf.classify(&frame, &mut tracked);
                     stats.observe_unmoved(cfg.id, v.marked, v.newly_marked);
                 }
+                let plate_finals = plates.stamp(&frame, &mut tracked);
                 let static_marking = static_filter.is_some() || unmoved_filter.is_some();
                 // Built once: the cache, FRAME_METADATA and (via
                 // `dynamic_tracks`) the rule / sighting / motion consumers
@@ -1384,7 +1704,7 @@ async fn run_camera(
 
                 let mut events = {
                     let _g = info_span!("frame.rules").entered();
-                    evaluator.evaluate_frame(
+                    let mut events = evaluator.evaluate_frame(
                         !skip_detector,
                         cfg.id,
                         frame_id,
@@ -1398,109 +1718,23 @@ async fn run_camera(
                         // skips them but keeps their alert episodes while
                         // they are hidden (#362).
                         tracked_arc.iter(),
-                    )
+                    );
+                    events.extend(evaluator.finish_tracks(
+                        cfg.id,
+                        &plate_finals,
+                        frame_id,
+                        frame.captured_at,
+                        frame.captured_mono,
+                        &trace_id,
+                        frame.width,
+                        frame.height,
+                    ));
+                    events
                 };
-                // Alert snapshots — persist a JPEG of the frame that fired
-                // each rule at a deterministic
-                // `<state_dir>/snapshots/<event_id>.jpg` path BEFORE any
-                // outbox row is written, so the cloud-console sink (if
-                // enrolled) always finds the file when it processes the
-                // row. Best-effort: a missing thumbnail never blocks the
-                // alert. Also stamped onto `artifacts.snapshot` for bus
-                // subscribers / the local admin API. The writes for this
-                // frame run concurrently, so N simultaneous fires cost one
-                // encode's latency on the analysis loop rather than N.
-                stamp_alert_snapshots(&mut events, |ev| {
-                    let event_id = ev.event_id.to_string();
-                    let label = ev.label.clone();
-                    let bbox = ev.bbox;
-                    let snap_conf = ev
-                        .context
-                        .get("confidence")
-                        .and_then(serde_json::Value::as_f64)
-                        .map(|f| f as f32);
-                    let snapshots_dir = &snapshots_dir;
-                    let frame_arc = &frame_arc;
-                    async move {
-                        write_alert_snapshot(
-                            snapshots_dir,
-                            &event_id,
-                            frame_arc,
-                            bbox,
-                            &label,
-                            snap_conf,
-                        )
-                        .await
-                    }
-                })
-                .await;
-                // Record + publish the events now so the row exists.
-                // We defer the events.clip_id stamp until AFTER the
-                // motion lifecycle has run for this frame, because a
-                // new alert + first Born in the same frame must link
-                // to the clip that gets opened on this frame, not the
-                // previous one.
-                let mut events_to_link: Vec<String> = Vec::new();
-                // M-Event-Audit: set once at least one match this frame is
-                // within the delivery schedule (would be delivered). Gates
-                // the alert-clip arm below; an off-schedule frame logs its
-                // events + links the motion clip only.
-                let mut any_deliverable = false;
-                for ev in events {
-                    let event_id = ev.event_id.to_string();
-                    // M-Event-Audit: does this rule-fire fall within the
-                    // active delivery schedule (global + per-rule cascade)?
-                    // Drives both the alert-clip arm and the `events.alerted`
-                    // audit flag stamped by `record_event_and_enqueue`.
-                    let alerted = alert_clip_gate.should_build(&ev.rule_id, frame.captured_at);
-                    // M7 per-rule sink routing — resolve which configured
-                    // sinks this rule delivers to, then record the event
-                    // and enqueue an `alert_sink_outbox` row per sink in a
-                    // single transaction. An empty resolution records the
-                    // event with no outbox rows (identical to the pre-M7
-                    // `record_event`), so a `NoopSinkRouter` or a config
-                    // with no sinks keeps today's behaviour.
-                    let sinks = sink_router.sinks_for(&ev.rule_id);
-                    let sink_refs: Vec<&str> = sinks.iter().map(String::as_str).collect();
-                    if let Err(e) = store
-                        .record_event_and_enqueue_classified(&ev, &sink_refs, alerted)
-                        .await
-                    {
-                        warn!(event = %ev.event_id, "store.record_event_and_enqueue failed: {e}");
-                    } else {
-                        events_to_link.push(event_id);
-                        any_deliverable |= alerted;
-                    }
-                    let _ = bus.publish(topic::ALERT_EVENT, &ev).await;
-                }
-
-                // M-Alert-Clip: arm (or coalesce into) a short alert clip for
-                // this burst and link every event fired this frame to it, so
-                // clip-attaching sinks resolve the truncated clip within
-                // ~post_secs instead of waiting on the up-to-5-min motion
-                // clip. `arm_alert_clip` returns None (no-op) unless the
-                // feature is enabled and the camera has a pre-roll ingester.
-                //
-                // M-Event-Audit: only arm when at least one recorded match
-                // this frame is within the delivery schedule
-                // (`any_deliverable`). Off-schedule matches keep their
-                // `events.clip_id` motion-clip link and skip the expensive
-                // decode -> burn-in -> re-encode entirely.
-                if alert_clips_enabled && any_deliverable {
-                    if let Some(alert_clip_id) =
-                        recorder.arm_alert_clip(cfg.id, frame.captured_at).await
-                    {
-                        for eid in &events_to_link {
-                            if let Err(e) = store.link_event_alert_clip(eid, alert_clip_id).await {
-                                debug!(
-                                    camera_id = cfg.id,
-                                    event = %eid,
-                                    "link_event_alert_clip failed: {e}"
-                                );
-                            }
-                        }
-                    }
-                }
+                events.retain(is_alert);
+                let events_to_link = alerts
+                    .raise(events, Some(&frame_arc), frame.captured_at)
+                    .await;
 
                 // Motion lifecycle. The emitter is pure — it just tells
                 // us what changed. The recording controller turns its
@@ -1556,38 +1790,9 @@ async fn run_camera(
                     .await;
                 }
 
-                // Link this frame's alerts to the clip the controller has open
-                // now that it has decided on the frame. With
-                // `record_motion_clip_on_alert` set, legacy opens a
-                // native-resolution motion clip on alerts so every event has
-                // surrounding full-res video — matching the motion clip
-                // (native resolution, pre-roll, post-roll), NOT the
-                // reduced-resolution burned-in alert clip. When the flag is
-                // off, alerts on frames with no open clip stay unlinked
-                // (clip_id NULL) and the timeline UI shows "no surrounding
-                // video".
-                if !events_to_link.is_empty() {
-                    let alert = Alert {
-                        event_ids: events_to_link,
-                        captured_mono: frame.captured_mono,
-                        captured_at: frame.captured_at,
-                    };
-                    let ids = alert.event_ids.clone();
-                    match record(&recording, cfg.id, RecordingCommand::Alert(alert)).await {
-                        Some(receipt) if receipt.clip.is_none() => debug!(
-                            camera_id = cfg.id,
-                            events = ?ids,
-                            error = ?receipt.error,
-                            "alert events not linked: no motion clip is open"
-                        ),
-                        Some(_) => {}
-                        None => warn!(
-                            camera_id = cfg.id,
-                            events = ?ids,
-                            "alert events may not be linked to a motion clip"
-                        ),
-                    }
-                }
+                alerts
+                    .link(events_to_link, frame.captured_mono, frame.captured_at)
+                    .await;
 
                 // SPEC-088 — this frame went through the zone filters and
                 // everything downstream of them, so this generation now runs
@@ -1626,6 +1831,9 @@ async fn run_camera(
                 break;
             }
         }
+
+        // No frame of this source will end a vehicle's wait for its plate.
+        plates.settle(&alerts, true).await;
 
         // Inner `while let Some(frame) = rx.recv().await` ended.
         // Either the source died naturally (channel closed) or the
@@ -1985,6 +2193,27 @@ mod tests {
             let ids = tracked.iter().map(|t| t.track_id).collect();
             self.0.lock().unwrap().push(ids);
         }
+
+        fn plate_states(&self, _camera_id: CameraId) -> Vec<nexus_rules::TrackPlateState> {
+            Vec::new()
+        }
+    }
+
+    /// Frames that leave the loop early may come without end.
+    #[tokio::test]
+    async fn a_deadline_that_passed_wins_over_a_frame_and_a_stop_over_both() {
+        let (_frames, mut latest) = watch::channel::<Option<Frame>>(None);
+        latest.mark_changed();
+        let (stop_tx, mut stop) = watch::channel(false);
+        let passed = Some(Instant::now());
+        for _ in 0..100 {
+            let wake = next_wake(&mut latest, &mut stop, passed).await;
+            assert!(matches!(wake, Some(Wake::PlateDeadline)));
+        }
+        let wake = next_wake(&mut latest, &mut stop, None).await;
+        assert!(matches!(wake, Some(Wake::Frame)));
+        stop_tx.send(true).unwrap();
+        assert!(next_wake(&mut latest, &mut stop, passed).await.is_none());
     }
 
     /// Feeds `frames` (each a list of tracks) through one camera's gate.
