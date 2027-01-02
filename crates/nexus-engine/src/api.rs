@@ -19888,7 +19888,9 @@ pub(crate) mod tests {
             state.inference_router =
                 Arc::new(nexus_inference::InferenceRouter::build(&inference, &[]).expect("router"));
             let app = super::router(state);
-            let (_, body) = cold_call(&app, Method::GET, "/api/v1/admin/server/all", None).await;
+            let (status, body) =
+                cold_call(&app, Method::GET, "/api/v1/admin/server/all", None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
             assert_eq!(body["inference"]["camera_size"], want, "{ep}: {body}");
         }
     }
