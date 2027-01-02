@@ -19691,4 +19691,118 @@ pub(crate) mod tests {
             "rule_matches"
         );
     }
+
+    const INFERENCE: &str = "/api/v1/admin/server/inference";
+
+    /// SPEC-288 — a core whose pack holds the small detector at 512x288 only.
+    async fn size_app() -> (
+        axum::Router,
+        Arc<Store>,
+        (tempfile::TempDir, tempfile::TempDir),
+    ) {
+        let pack = tempfile::tempdir().unwrap();
+        std::fs::write(pack.path().join("yolo26s_512x288.onnx"), b"").unwrap();
+        let model = nexus_config::ModelConfig {
+            pack_path: Some(pack.path().to_path_buf()),
+            ..yolo_core(512)
+        };
+        let (app, store, dir, _reg, _bus) = build_test_router_with_model(None, model).await;
+        (app, store, (dir, pack))
+    }
+
+    async fn saved_model(store: &Store) -> Option<serde_json::Value> {
+        store
+            .read_runtime_setting("inference_model_json")
+            .await
+            .unwrap()
+            .flatten()
+            .map(|raw| serde_json::from_str(&raw).unwrap())
+    }
+
+    /// SPEC-288 — the core-wide size is read and saved, a size alone is
+    /// pending until restart, a request without one keeps it, and the audit
+    /// entry names it.
+    #[tokio::test]
+    async fn core_wide_detector_size_is_read_saved_and_kept() {
+        let (app, store, _dirs) = size_app().await;
+        let (status, body) = cold_call(&app, Method::GET, INFERENCE, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["current"]["size"], "n", "{body}");
+        assert!(body["pending"].is_null(), "{body}");
+
+        let small = serde_json::json!({ "size": "s" });
+        let (status, body) = cold_call(&app, Method::PUT, INFERENCE, Some(small)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["pending"]["size"], "s");
+
+        let other = serde_json::json!({ "kind": "yolo", "score_threshold": 0.5 });
+        let (status, body) = cold_call(&app, Method::PUT, INFERENCE, Some(other)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(saved_model(&store).await.unwrap()["size"], "s");
+
+        let (_, body) = cold_call(&app, Method::GET, INFERENCE, None).await;
+        assert_eq!(body["current"]["size"], "n");
+        assert_eq!(body["pending"]["size"], "s");
+
+        let rows = store
+            .list_audit_for_resource("admin/server/inference", "singleton", 2)
+            .await
+            .unwrap();
+        let first = rows.iter().min_by_key(|r| r.id).unwrap();
+        let json = |s: &Option<String>| -> serde_json::Value {
+            serde_json::from_str(s.as_deref().expect("audit json")).unwrap()
+        };
+        assert_eq!(json(&first.before_json)["size"], "n");
+        assert_eq!(json(&first.after_json)["size"], "s");
+    }
+
+    /// SPEC-288 — a size that differs from the running one is pending even
+    /// when every other field matches.
+    #[tokio::test]
+    async fn core_wide_detector_size_alone_is_pending() {
+        let (app, _store, _dirs) = size_app().await;
+        let small = serde_json::json!({ "size": "s" });
+        cold_call(&app, Method::PUT, INFERENCE, Some(small)).await;
+        let (_, body) = cold_call(&app, Method::GET, INFERENCE, None).await;
+        assert_eq!(body["pending"]["size"], "s", "{body}");
+
+        let nano = serde_json::json!({ "size": "n" });
+        cold_call(&app, Method::PUT, INFERENCE, Some(nano)).await;
+        let (_, body) = cold_call(&app, Method::GET, INFERENCE, None).await;
+        assert!(body["pending"].is_null(), "{body}");
+    }
+
+    /// SPEC-288 — a size this core cannot run is refused with the camera
+    /// override's reason, and nothing is saved.
+    #[tokio::test]
+    async fn core_wide_detector_size_it_cannot_run_is_refused() {
+        let (app, store, _dirs) = size_app().await;
+        let no_file = serde_json::json!({
+            "size": "s", "preset": "1024x576", "input_width": 1024, "input_height": 576,
+        });
+        let (status, body) = cold_call(&app, Method::PUT, INFERENCE, Some(no_file)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.to_string().contains("yolo26s_1024x576.onnx"), "{body}");
+
+        let wrong_kind = serde_json::json!({ "size": "s", "kind": "yolo_world" });
+        let (status, body) = cold_call(&app, Method::PUT, INFERENCE, Some(wrong_kind)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(saved_model(&store).await.is_none());
+    }
+
+    /// SPEC-288 — leaving `yolo` drops a stored small size, so the save is
+    /// not refused.
+    #[tokio::test]
+    async fn changing_the_core_wide_kind_clears_the_detector_size() {
+        let (app, store, _dirs) = size_app().await;
+        let small = serde_json::json!({ "size": "s" });
+        cold_call(&app, Method::PUT, INFERENCE, Some(small)).await;
+
+        let world = serde_json::json!({ "kind": "yolo_world" });
+        let (status, body) = cold_call(&app, Method::PUT, INFERENCE, Some(world)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["pending"]["size"], "n");
+        // `n` is left out of the stored model.
+        assert!(saved_model(&store).await.unwrap().get("size").is_none());
+    }
 }

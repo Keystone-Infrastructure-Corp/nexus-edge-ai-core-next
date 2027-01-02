@@ -994,6 +994,9 @@ pub struct ModelPatch {
     /// "leave existing pack_path alone".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pack_path: Option<String>,
+    /// SPEC-288 — the YOLO26 size; `None` leaves the stored one alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<nexus_config::DetectorSize>,
 }
 
 /// Read-only snapshot returned by `GET /v1/admin/server/inference`.
@@ -1008,6 +1011,9 @@ pub struct ModelView {
     pub score_threshold: f32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pack_path: Option<String>,
+    /// SPEC-288 — always sent: a client reads support for the core-wide
+    /// size from this field being here.
+    pub size: nexus_config::DetectorSize,
 }
 
 impl ModelView {
@@ -1022,6 +1028,7 @@ impl ModelView {
                 .pack_path
                 .as_ref()
                 .map(|p| p.to_string_lossy().to_string()),
+            size: m.size,
         }
     }
 }
@@ -1068,6 +1075,7 @@ async fn compute_inference_model_out(s: &ApiState) -> InferenceModelOut {
                 || p.input_height != current.input_height
                 || (p.score_threshold - current.score_threshold).abs() > f32::EPSILON
                 || p.pack_path != current.pack_path
+                || p.size != current.size
         });
     InferenceModelOut {
         current,
@@ -1107,6 +1115,13 @@ pub async fn put_inference_model(
             ));
         }
         merged.kind = trimmed.to_string();
+        // Only `yolo` has sizes, so a stored one would refuse this save.
+        if trimmed != "yolo" {
+            merged.size = nexus_config::DetectorSize::N;
+        }
+    }
+    if let Some(size) = patch.size {
+        merged.size = size;
     }
     if let Some(preset) = patch.preset {
         let trimmed = preset.trim();
@@ -1151,6 +1166,13 @@ pub async fn put_inference_model(
         } else {
             Some(std::path::PathBuf::from(path))
         };
+    }
+
+    // Member sizes are TOML-only, so this form could not fix one it refused.
+    if merged.size != nexus_config::DetectorSize::N {
+        s.inference_router
+            .refuse_unrunnable_size(&merged)
+            .map_err(|why| ApiError(StatusCode::BAD_REQUEST, why))?;
     }
 
     let before_view = ModelView::from_full(&s.current_inference_model);
@@ -1200,6 +1222,7 @@ pub async fn put_inference_model(
         preset = %after_view.preset,
         width = after_view.input_width,
         height = after_view.input_height,
+        size = ?after_view.size,
         score_threshold = after_view.score_threshold,
         "admin set new default inference model; restart required to apply",
     );
@@ -2474,6 +2497,7 @@ mod tests {
                     input_height: 384,
                     score_threshold: 0.30,
                     pack_path: None,
+                    size: nexus_config::DetectorSize::N,
                 },
                 pending: None,
                 available_kinds: crate::models_catalog::KNOWN_KINDS,
