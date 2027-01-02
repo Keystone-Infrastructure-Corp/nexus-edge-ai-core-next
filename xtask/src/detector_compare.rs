@@ -23,6 +23,21 @@ struct Comparison {
     bad_pairs: u32,
     /// Detections at the threshold or above with no partner.
     unpaired: u32,
+    /// The first [`MAX_LISTED`] of both.
+    differences: Vec<Difference>,
+}
+
+const MAX_LISTED: usize = 50;
+
+/// A bad pair, or a detection one side lacks.
+#[derive(Debug, PartialEq, Serialize)]
+struct Difference {
+    /// Position of the frame, from 1.
+    frame: usize,
+    label: String,
+    cpu_score: Option<f32>,
+    device_score: Option<f32>,
+    iou: Option<f32>,
 }
 
 impl Comparison {
@@ -46,7 +61,7 @@ fn compare<'a>(
         min_iou: 1.0,
         ..Default::default()
     };
-    for (cpu, device) in frames {
+    for (frame, (cpu, device)) in (1..).zip(frames) {
         let mut candidates: Vec<(f32, usize, usize)> = Vec::new();
         for (c, a) in cpu.iter().enumerate() {
             for (d, b) in device.iter().enumerate() {
@@ -76,16 +91,35 @@ fn compare<'a>(
             out.pairs += 1;
             out.max_score_gap = out.max_score_gap.max(gap);
             out.min_iou = out.min_iou.min(iou);
-            out.bad_pairs += u32::from(gap > MAX_SCORE_GAP || iou < MIN_IOU);
+            if gap > MAX_SCORE_GAP || iou < MIN_IOU {
+                out.bad_pairs += 1;
+                out.differences.push(Difference {
+                    frame,
+                    label: cpu[c].label.clone(),
+                    cpu_score: Some(cpu[c].confidence),
+                    device_score: Some(device[d].confidence),
+                    iou: Some(iou),
+                });
+            }
         }
-        for (dets, used) in [(cpu, &cpu_used), (device, &device_used)] {
-            out.unpaired += dets
+        for (dets, used, on_cpu) in [(cpu, &cpu_used, true), (device, &device_used, false)] {
+            for (d, _) in dets
                 .iter()
                 .zip(used)
                 .filter(|(d, used)| !**used && d.confidence >= threshold)
-                .count() as u32;
+            {
+                out.unpaired += 1;
+                out.differences.push(Difference {
+                    frame,
+                    label: d.label.clone(),
+                    cpu_score: on_cpu.then_some(d.confidence),
+                    device_score: (!on_cpu).then_some(d.confidence),
+                    iou: None,
+                });
+            }
         }
     }
+    out.differences.truncate(MAX_LISTED);
     out
 }
 
@@ -412,6 +446,20 @@ mod tests {
             &[det("person", 0.28, 40.0)],
         );
         assert_eq!((c.pairs, c.bad_pairs, c.unpaired), (0, 0, 0));
+    }
+
+    #[test]
+    fn differences_name_the_frame_and_both_scores() {
+        let same = [det("person", 0.80, 0.0)];
+        let cpu = [det("person", 0.80, 0.0), det("person", 0.60, 300.0)];
+        let device = [det("person", 0.50, 0.0)];
+        let c = compare([(&same[..], &same[..]), (&cpu[..], &device[..])], 0.3);
+        let listed: Vec<_> = c
+            .differences
+            .iter()
+            .map(|d| (d.frame, d.cpu_score, d.device_score))
+            .collect();
+        assert_eq!(listed, [(2, Some(0.80), Some(0.50)), (2, Some(0.60), None)]);
     }
 
     #[test]

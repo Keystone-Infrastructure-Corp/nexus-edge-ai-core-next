@@ -162,6 +162,7 @@ ORT_DYLIB_PATH=/path/to/libonnxruntime.so \
   0.9, and every detection at the detector threshold or above needs a partner.
   Both sides run 0.05 below the threshold, so one that slips just under it on one
   side is judged by its score. A pass needs at least 50 pairs.
+  The report lists the first 50 differences.
 - The timing covers the whole `detect` call, preprocessing and decoding included:
   median, 95th percentile and frames a second back to back. On an Intel NPU
   it also reads the driver's busy time, and a run that left the NPU idle fails.
