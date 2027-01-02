@@ -700,6 +700,34 @@ fn a_rule_that_reads_possible_remembers_the_best_frame_of_a_held_vehicle() {
     }
 }
 
+/// The list now has the plate itself, and not only one that looks like it.
+#[test]
+fn a_watch_match_that_gets_exact_out_of_sight_alerts() {
+    let possible = Car {
+        possible: true,
+        ..car(Watch)
+    };
+    for hidden in [true, false] {
+        let mut s = Scene::of(&format!(
+            "{WATCHED} && object.attributes['plate_list_possible'] != true"
+        ));
+        assert_eq!(kinds(&s.see(0, &[possible])), NONE);
+        let events = if hidden {
+            s.see(
+                100,
+                &[Car {
+                    hidden,
+                    ..car(Watch)
+                }],
+            )
+        } else {
+            s.see(100, &[]);
+            s.finish(200, &[(1, Some(Watch))])
+        };
+        assert_eq!(kinds(&events), ["alert"], "{hidden}");
+    }
+}
+
 /// A confidence that is no number reads as null, which the rule cannot compare.
 #[test]
 fn a_held_vehicle_is_decided_on_a_frame_the_rule_cannot_judge() {

@@ -374,9 +374,9 @@ struct PlateMemory {
     /// By state of `TRIED`: the last object the rule was not true for as it
     /// was, and is with that state.
     would: [Option<Arc<SeenObject>>; TRIED.len()],
-    /// The value the rule was last false on, or settled on. `None` once it is
-    /// true on that same value, or `TrackState::ruled`: no value keeps it quiet.
-    value: Option<PlateListValue>,
+    /// The state the rule was last false on, or settled on. `None` once it is
+    /// true on that same state, or `TrackState::ruled`: no state keeps it quiet.
+    decided: Option<PlateState>,
     /// The rule held this vehicle and has not decided since.
     owed: bool,
     /// It raised an alert and has not been false since.
@@ -395,7 +395,7 @@ impl PlateMemory {
             judged: true,
             last: seen.clone(),
             would: Default::default(),
-            value: None,
+            decided: None,
             owed: false,
             fired: false,
             alerted_epoch: None,
@@ -403,14 +403,14 @@ impl PlateMemory {
         }
     }
 
-    fn decide(&mut self, value: PlateListValue) {
+    fn decide(&mut self, plate: PlateState) {
         self.owed = false;
-        self.value = Some(value);
+        self.decided = Some(plate);
     }
 
-    /// The rule still has to decide this vehicle on `value`.
-    fn unsettled(&self, value: PlateListValue) -> bool {
-        self.owed || (!self.fired && self.value.is_some_and(|v| v != value))
+    /// The rule still has to decide this vehicle on `plate`.
+    fn unsettled(&self, plate: PlateState) -> bool {
+        self.owed || (!self.fired && self.decided.is_some_and(|d| d != plate))
     }
 
     fn would(&self, value: PlateListValue, possible: bool) -> Option<&Arc<SeenObject>> {
@@ -1097,16 +1097,16 @@ impl RuleEvaluator {
                     let value = plate.0;
                     if matched {
                         // A match that still waits for frames decides nothing:
-                        // a value that changed stays unsettled.
-                        mem.value = mem.value.filter(|v| *v != value);
+                        // a state that changed stays unsettled.
+                        mem.decided = mem.decided.filter(|d| *d != plate);
                     } else {
                         let quieted = value == PlateListValue::Allow
                             && mem.suppressed.is_none()
                             && mem
                                 .would(PlateListValue::Unlisted, false)
                                 .is_some_and(|w| Arc::ptr_eq(w, &mem.last));
-                        let unsettled = mem.unsettled(value);
-                        mem.decide(value);
+                        let unsettled = mem.unsettled(plate);
+                        mem.decide(plate);
                         mem.fired = false;
                         if quieted {
                             out.push(suppress(mem, rule, &frame, o));
@@ -1171,7 +1171,7 @@ impl RuleEvaluator {
                         continue;
                     };
                     let mem = entry.plates.get(&o.track_id);
-                    if mem.is_some_and(|m| !m.judged && m.unsettled(plate.0)) {
+                    if mem.is_some_and(|m| !m.judged && m.unsettled(plate)) {
                         out.extend(settle(entry, rule, &frame, ctx, o.track_id, plate, &live));
                     }
                 }
@@ -1236,7 +1236,7 @@ impl RuleEvaluator {
             for f in finals {
                 let plate = (f.value(), f.list_id(), f.possible());
                 let mem = entry.plates.get(&f.track_id);
-                if mem.is_some_and(|m| m.unsettled(plate.0)) {
+                if mem.is_some_and(|m| m.unsettled(plate)) {
                     out.extend(settle(entry, rule, &frame, &ctx, f.track_id, plate, &live));
                 }
                 if !f.in_view {
@@ -1254,7 +1254,7 @@ impl TrackState {
     fn ruled(&mut self, track_id: u64) {
         if let Some(mem) = self.plates.get_mut(&track_id) {
             mem.owed = false;
-            mem.value = None;
+            mem.decided = None;
         }
     }
 }
@@ -1517,7 +1517,7 @@ fn settle(
 ) -> Option<AlertEvent> {
     let mem = entry.plates.get_mut(&track_id)?;
     let value = plate.0;
-    mem.decide(value);
+    mem.decide(plate);
     let first_match = |mem: &PlateMemory, with: PlateState| {
         let remembered = [mem.would(with.0, with.2), Some(&mem.last)];
         remembered.into_iter().flatten().find_map(|seen| {
