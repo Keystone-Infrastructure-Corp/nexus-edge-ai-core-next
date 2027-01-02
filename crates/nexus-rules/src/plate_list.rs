@@ -84,11 +84,14 @@ impl fmt::Debug for PlateRead {
     }
 }
 
-/// The last word on a vehicle track that left.
+/// The last word on a vehicle track that left, or the word on one still in view
+/// that no frame brings.
 #[derive(Debug, Clone)]
 pub struct TrackFinal {
     pub track_id: u64,
     pub read: Option<PlateRead>,
+    /// The track may be seen again: what was decided on it has to be kept.
+    pub in_view: bool,
 }
 
 impl TrackFinal {
@@ -170,7 +173,8 @@ pub(crate) fn plate_list_of(o: &TrackedObject) -> Option<PlateState> {
 /// read, and when it never is.
 pub const HOLD_AFTER_THRESHOLD: Duration = Duration::from_secs(2);
 pub const HOLD_WITHOUT_PLATE: Duration = Duration::from_secs(10);
-/// No vehicle is held longer than this after its track became stable.
+/// No vehicle is held longer than this after its track became stable where the
+/// rules can see it: one that comes out of an excluded zone waits from there.
 pub const HOLD_MAX: Duration = HOLD_AFTER_THRESHOLD.saturating_add(HOLD_WITHOUT_PLATE);
 /// How long a track that left waits for its final read.
 pub const END_GRACE: Duration = Duration::from_secs(2);
@@ -419,6 +423,7 @@ impl PlateListGate {
             finals.push(TrackFinal {
                 track_id,
                 read: t.read.clone(),
+                in_view: !left,
             });
             !left
         });
@@ -442,18 +447,26 @@ impl PlateListGate {
         self.tracks.values().filter_map(due).min()
     }
 
-    /// The camera stops: the last word on every track.
+    /// The source ends: a word on every track. One that was in view does not
+    /// wait again if the next source shows it; if none does, it has left.
     pub fn finish_all(&mut self, states: &[TrackPlateState]) -> Vec<TrackFinal> {
-        if let Some(last) = self.last {
-            self.update(states, last.real);
-        }
-        std::mem::take(&mut self.tracks)
-            .into_iter()
-            .map(|(track_id, t)| TrackFinal {
+        let Some(last) = self.last else {
+            return Vec::new();
+        };
+        self.update(states, last.real);
+        let mut finals = Vec::new();
+        self.tracks.retain(|&track_id, t| {
+            let in_view = t.left.is_none();
+            finals.push(TrackFinal {
                 track_id,
-                read: t.read,
-            })
-            .collect()
+                read: t.read.clone(),
+                in_view,
+            });
+            t.decided = true;
+            t.left = Some(last);
+            in_view
+        });
+        finals
     }
 
     /// The read a track still known has its value from, for the caller that
@@ -502,6 +515,7 @@ mod tests {
             TrackFinal {
                 track_id: 1,
                 read: Some(read(PlateListValue::Watch)),
+                in_view: false,
             }
         );
         assert!(!text.contains("c0ffee"), "{text}");
@@ -510,7 +524,11 @@ mod tests {
 
     #[test]
     fn a_track_without_a_read_ends_unreadable() {
-        let end = |read| TrackFinal { track_id: 1, read };
+        let end = |read| TrackFinal {
+            track_id: 1,
+            read,
+            in_view: false,
+        };
         let none = end(None);
         assert_eq!(none.value(), PlateListValue::Unreadable);
         assert_eq!((none.possible(), none.list_id()), (false, None));

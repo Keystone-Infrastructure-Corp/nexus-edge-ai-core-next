@@ -117,6 +117,7 @@ struct Vehicles {
     vehicles: AtomicUsize,
     fails: AtomicBool,
     hangs: AtomicBool,
+    tiles_hang: AtomicBool,
 }
 
 #[async_trait]
@@ -145,6 +146,17 @@ impl Detector for Vehicles {
         Ok((0..self.vehicles.load(Ordering::SeqCst))
             .map(vehicle)
             .collect())
+    }
+
+    async fn detect_crop(
+        &self,
+        _f: &Frame,
+        _p: &[String],
+    ) -> Result<Vec<Detection>, InferenceError> {
+        if self.tiles_hang.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        Ok(Vec::new())
     }
 
     fn name(&self) -> &'static str {
@@ -797,15 +809,29 @@ async fn frames_that_are_not_analysed_do_not_hold_the_alert_up() {
     }
 }
 
-/// A detector that never answers holds the frame, not the alert.
+/// A detector that never answers holds the frame, not the alert, be it on the
+/// whole frame or on a part of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_detector_that_hangs_does_not_hold_the_alert_up() {
-    let mut rig = Rig::start(AlprMode::Live, rule(true)).await;
-    rig.pending(500).await;
-    rig.detector.hangs.store(true, Ordering::SeqCst);
-    rig.send(STABLE_MS + 10_100);
-    let alert = rig.unreadable_alert(SOON).await;
-    assert_eq!(alert.frame_id, 6);
+    for on_a_tile in [false, true] {
+        let behavior = CameraBehavior {
+            alpr_mode: AlprMode::Live,
+            tile_enabled: Some(true),
+            tile_trigger: Some(1),
+            ..Default::default()
+        };
+        let mut rig = Rig::with(behavior, &[rule(true)], &[]).await;
+        rig.pending(500).await;
+        let detector = &rig.detector;
+        if on_a_tile {
+            detector.tiles_hang.store(true, Ordering::SeqCst);
+        } else {
+            detector.hangs.store(true, Ordering::SeqCst);
+        }
+        rig.send(STABLE_MS + 10_100);
+        let alert = rig.unreadable_alert(SOON).await;
+        assert_eq!(alert.frame_id, 6, "on a tile {on_a_tile}");
+    }
 }
 
 /// Stopped by the reconciler, or the source ended: what is pending is raised

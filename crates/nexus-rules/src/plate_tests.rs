@@ -177,6 +177,7 @@ impl Scene {
                     token_hex: TOKEN.into(),
                     key_version: 1,
                 }),
+                in_view: false,
             })
             .collect();
         let events = self.ev.finish_tracks(

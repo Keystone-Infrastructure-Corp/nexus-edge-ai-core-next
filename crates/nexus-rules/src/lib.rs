@@ -1239,7 +1239,9 @@ impl RuleEvaluator {
                 if mem.is_some_and(|m| m.unsettled(plate.0)) {
                     out.extend(settle(entry, rule, &frame, &ctx, f.track_id, plate, &live));
                 }
-                entry.plates.remove(&f.track_id);
+                if !f.in_view {
+                    entry.plates.remove(&f.track_id);
+                }
             }
             entry.live = owners;
         }

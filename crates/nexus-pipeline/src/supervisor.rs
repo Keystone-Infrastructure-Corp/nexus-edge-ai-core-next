@@ -1455,15 +1455,26 @@ async fn run_camera(
                         let span =
                             info_span!("frame.tile_infer", model = %active_detector.name(), tiles = tiles.len());
                         let tile_started = std::time::Instant::now();
-                        match crate::tile_executor::run_tile_inference(
-                            active_detector.as_ref(),
-                            &frame,
-                            &tiles,
-                            &prompts,
-                        )
-                        .instrument(span)
-                        .await
-                        {
+                        let mut tile_pass = std::pin::pin!(
+                            crate::tile_executor::run_tile_inference(
+                                active_detector.as_ref(),
+                                &frame,
+                                &tiles,
+                                &prompts,
+                            )
+                            .instrument(span)
+                        );
+                        let stage2 = loop {
+                            tokio::select! {
+                                biased;
+                                r = &mut tile_pass => break r,
+                                // As for the whole frame above.
+                                () = reached(plates.gate.next_deadline()) => {
+                                    plates.settle(&alerts, false).await;
+                                }
+                            }
+                        };
+                        match stage2 {
                             Ok(stage2) => {
                                 let tile_elapsed_ms =
                                     tile_started.elapsed().as_millis().min(u128::from(u64::MAX))
@@ -2189,6 +2200,7 @@ mod tests {
                 token_hex: "c0ffee00".repeat(8),
                 key_version: 1,
             }),
+            in_view: false,
         });
         let batch = vec![suppressed(1), late(3, 1), suppressed(2), late(4, 2)];
         let (events, records) = part_alerts(batch, &finals, &PlateListGate::new(true));

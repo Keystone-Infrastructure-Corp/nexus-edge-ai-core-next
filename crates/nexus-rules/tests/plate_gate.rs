@@ -565,7 +565,9 @@ fn a_camera_that_stops_reports_every_track_with_its_newest_read() {
     let finals = rig.gate.finish_all(&states);
     let got: Vec<_> = finals.iter().map(|f| (f.track_id, f.value())).collect();
     assert_eq!(got, [(1, Allow), (2, Unreadable), (3, Unreadable)]);
-    assert!(rig.gate.finish_all(&states).is_empty());
+    // Those in view may come back. If they do not, they have left.
+    assert_eq!(rig.tick(2_099, SILENT), []);
+    assert_eq!(rig.tick(2_100, SILENT), [(1, Unreadable), (2, Unreadable)]);
     assert_eq!(rig.next(), None);
     assert!(rig.gate.read_for(1).is_none());
 }
@@ -989,6 +991,30 @@ fn a_camera_that_stops_while_a_vehicle_waits_still_alerts() {
     let finals = scene.rig.gate.finish_all(&[]);
     scene.finish(3_100, &finals);
     assert_eq!(scene.said, said(&[(3_100, "alert", "unreadable")]));
+}
+
+/// The source is rebuilt and shows the same vehicle again.
+#[test]
+fn a_source_that_is_rebuilt_neither_repeats_a_record_nor_waits_again() {
+    for (before, after, events) in [
+        (Some(read(Allow, false)), Some(read(Allow, false)), vec![]),
+        (
+            Some(read(Allow, false)),
+            Some(read(Unlisted, false)),
+            vec![(4_000, "late", "unlisted")],
+        ),
+        (None, None, vec![]),
+    ] {
+        let mut scene = Scene::new();
+        scene.drive(0, 3_100, NEVER, |_| (None, before.clone()));
+        let states = scene.rig.states((None, before.clone()));
+        let finals = scene.rig.gate.finish_all(&states);
+        scene.finish(3_100, &finals);
+        let first = scene.said.len();
+        assert_eq!(first, 1, "{:?}", scene.said);
+        scene.drive(4_000, 9_000, NEVER, |_| (None, after.clone()));
+        assert_eq!(scene.said[first..], said(&events));
+    }
 }
 
 /// The evaluator settles the first car itself when the second appears.
