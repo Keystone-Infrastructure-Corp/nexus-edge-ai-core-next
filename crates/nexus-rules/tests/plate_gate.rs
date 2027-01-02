@@ -531,6 +531,29 @@ fn a_tick_reports_a_track_that_left() {
     assert_eq!(rig.tick(7_000, SILENT), []);
 }
 
+/// The next frame tells the rules of the one in view; told twice, they would
+/// alert twice.
+#[test]
+fn a_tick_for_a_track_that_left_says_nothing_of_one_in_view_while_frames_come() {
+    let mut rig = Rig::new();
+    let mut frame = |ms: i64, ids: &[u64]| {
+        let mut tracked: Vec<_> = ids.iter().map(|id| car(*id, 0, ms)).collect();
+        let at = rig.clock.at(ms);
+        let finals = rig.gate.stamp(&[], &mut tracked, at, at);
+        assert!(finals.is_empty(), "{ms}");
+        value(&tracked[0]).unwrap().to_string()
+    };
+    for ms in (0..10_400).step_by(100) {
+        let ids: &[u64] = if ms < 8_400 { &[1, 2] } else { &[1] };
+        assert_eq!(frame(ms, ids), "pending");
+    }
+    // Both are due at 10.4 s, and the last frame came at 10.3 s.
+    assert_eq!(rig.tick(10_450, SILENT), [(2, Unreadable)]);
+    assert_eq!(rig.next(), Some(11_300));
+    assert_eq!(rig.tick(11_299, SILENT), []);
+    assert_eq!(rig.tick(11_300, SILENT), [(1, Unreadable)]);
+}
+
 #[test]
 fn a_camera_that_stops_reports_every_track_with_its_newest_read() {
     let mut rig = Rig::new();

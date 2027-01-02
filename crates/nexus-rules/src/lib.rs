@@ -35,7 +35,7 @@ mod plate_list;
 #[cfg(test)]
 mod plate_tests;
 
-use plate_list::{plate_list_of, PlateState};
+use plate_list::{plate_list_of, tried, PlateState, TRIED};
 pub use plate_list::{
     stamp_plate_list, PlateListGate, PlateListValue, PlateRead, TrackFinal, TrackPlateState,
     END_GRACE, HOLD_AFTER_THRESHOLD, HOLD_MAX, HOLD_WITHOUT_PLATE, PLATE_LIST_ID_KEY,
@@ -82,6 +82,14 @@ pub struct CompiledRule {
     /// SPEC-255: the rule reads `plate_list`, so it waits for a vehicle's plate.
     pub uses_plate_list: bool,
     program: ProgramRepr,
+}
+
+impl CompiledRule {
+    /// SPEC-255: it runs on this camera and waits for plates.
+    fn waits_on(&self, camera_id: CameraId) -> bool {
+        let filter = self.config.gates.camera_filter.as_ref();
+        self.uses_plate_list && self.config.enabled && filter.is_none_or(|f| f.contains(&camera_id))
+    }
 }
 
 enum ProgramRepr {
@@ -363,9 +371,11 @@ struct PlateMemory {
     judged: bool,
     /// The last object that passed the gates.
     last: Arc<SeenObject>,
-    /// By value: the last object the rule is true for with that value.
-    would: [Option<Arc<SeenObject>>; 5],
-    /// The value the rule was last decided on.
+    /// By state of `TRIED`: the last object the rule was not true for as it
+    /// was, and is with that state.
+    would: [Option<Arc<SeenObject>>; TRIED.len()],
+    /// The value the rule was last false on, or settled on. `None` once it is
+    /// true on that same value, or `TrackState::ruled`: no value keeps it quiet.
     value: Option<PlateListValue>,
     /// The rule held this vehicle and has not decided since.
     owed: bool,
@@ -400,7 +410,11 @@ impl PlateMemory {
 
     /// The rule still has to decide this vehicle on `value`.
     fn unsettled(&self, value: PlateListValue) -> bool {
-        self.owed || (self.value != Some(value) && !self.fired)
+        self.owed || (!self.fired && self.value.is_some_and(|v| v != value))
+    }
+
+    fn would(&self, value: PlateListValue, possible: bool) -> Option<&Arc<SeenObject>> {
+        self.would.get(tried(value, possible)?)?.as_ref()
     }
 }
 
@@ -416,8 +430,8 @@ fn birth(o: &TrackedObject, captured_mono: Instant) -> Option<Instant> {
 /// SPEC-255: one vehicle of a frame for the rules that read `plate_list`.
 struct PlateObject {
     seen: Arc<SeenObject>,
-    /// The binding with each of `PlateListValue::DECIDED` in place.
-    with: [CelValue; 4],
+    /// The binding with each state of `TRIED` in place.
+    with: [CelValue; TRIED.len()],
 }
 
 impl PlateObject {
@@ -428,8 +442,8 @@ impl PlateObject {
                 object: o.clone(),
                 now: ctx.get_variable("now").unwrap_or(CelValue::Null),
             }),
-            with: PlateListValue::DECIDED.map(|value| {
-                stamp_plate_list(&mut other, value, None, false);
+            with: TRIED.map(|(value, possible)| {
+                stamp_plate_list(&mut other, value, None, possible);
                 object_to_cel(&other)
             }),
         }
@@ -641,9 +655,8 @@ impl RuleEvaluator {
         let compiled = Arc::new(compile_all(&*self.engine, rules)?);
         self.rules.store(compiled.clone());
         // A rule that no longer waits for plates decides no vehicle it held.
-        for ((id, ..), state) in self.track_state.lock().iter_mut() {
-            let waits =
-                |r: &Arc<CompiledRule>| r.config.id == *id && r.config.enabled && r.uses_plate_list;
+        for ((id, camera, _), state) in self.track_state.lock().iter_mut() {
+            let waits = |r: &Arc<CompiledRule>| r.config.id == *id && r.waits_on(*camera);
             if !compiled.iter().any(waits) {
                 state.plates.clear();
             }
@@ -929,11 +942,16 @@ impl RuleEvaluator {
                         continue;
                     };
                     let born = birth(o, captured_mono);
-                    if mem.birth.zip(born).is_some_and(|(a, b)| {
-                        a.saturating_duration_since(b) > SAME_BIRTH
-                            || b.saturating_duration_since(a) > SAME_BIRTH
-                    }) {
+                    let younger = o.age_frames < mem.last.object.age_frames;
+                    if younger
+                        || mem.birth.zip(born).is_some_and(|(a, b)| {
+                            a.saturating_duration_since(b) > SAME_BIRTH
+                                || b.saturating_duration_since(a) > SAME_BIRTH
+                        })
+                    {
                         out.extend(forget(entry, rule, &frame, ctx, o.track_id, &live));
+                        // Epochs count from 0 on each track.
+                        entry.static_alerts.remove(&o.track_id);
                         continue;
                     }
                     mem.birth = mem.birth.or(born);
@@ -1001,7 +1019,7 @@ impl RuleEvaluator {
                 } else {
                     None
                 };
-                if let Some((value, ..)) = plate {
+                if plate.is_some() {
                     let ctx = cel.get_or_insert_with(|| cel_context(camera_id, tz));
                     let p = plate_object.get_or_insert_with(|| Box::new(PlateObject::new(o, ctx)));
                     if entry.plates.len() >= PLATE_TRACKS_CAP
@@ -1012,35 +1030,65 @@ impl RuleEvaluator {
                             out.extend(forget(entry, rule, &frame, ctx, id, &live));
                         }
                     }
-                    let mem = entry
-                        .plates
-                        .entry(o.track_id)
-                        .or_insert_with(|| PlateMemory::new(birth(o, captured_mono), now, &p.seen));
+                    let mem = entry.plates.entry(o.track_id).or_insert_with(|| {
+                        let mut mem = PlateMemory::new(birth(o, captured_mono), now, &p.seen);
+                        // It may have alerted before the rule read `plate_list`.
+                        let alerted = entry.static_alerts.get(&o.track_id);
+                        mem.alerted_epoch = alerted.filter(|a| a.emitted).map(|a| a.epoch);
+                        mem
+                    });
                     mem.judged = true;
                     mem.last = p.seen.clone();
-                    for (other, with) in PlateListValue::DECIDED.into_iter().zip(&p.with) {
-                        if other == value {
+                }
+                let pending = plate.is_some_and(|p| p.0 == PlateListValue::Pending);
+
+                let ctx = cel.get_or_insert_with(|| cel_context(camera_id, tz));
+                let result = if pending {
+                    Ok(false)
+                } else {
+                    let object = binding.get_or_insert_with(|| object_to_cel(o));
+                    ctx.add_variable_from_value("object", object.clone());
+                    run_program(rule, ctx)
+                };
+
+                // A frame the rule is true on is for the streak and the
+                // cooldown alone to decide.
+                let open = plate.filter(|_| !matches!(result, Ok(true)));
+                let mem = entry.plates.get_mut(&o.track_id);
+                if let (Some((value, _, possible)), Some(mem), Some(p)) =
+                    (open, mem, plate_object.as_deref())
+                {
+                    let mut any = false;
+                    for (i, with) in p.with.iter().enumerate() {
+                        if tried(value, possible) == Some(i) {
                             continue;
                         }
                         ctx.add_variable_from_value("object", with.clone());
                         if matches!(run_program(rule, ctx), Ok(true)) {
-                            mem.would[other as usize] = Some(p.seen.clone());
+                            mem.would[i] = Some(p.seen.clone());
+                            any = true;
                         }
                     }
-                    if value == PlateListValue::Pending {
+                    if pending {
                         mem.owed = true;
                         held = true;
+                        // The tracker may give a remembered object a new id
+                        // while it is held.
+                        if any && remembers_objects(rule, o) {
+                            join_alerted(entry, rule, &frame, o, detection_bbox, &live);
+                        }
                         continue;
                     }
                 }
 
-                let object = binding.get_or_insert_with(|| object_to_cel(o));
-                let ctx = cel.get_or_insert_with(|| cel_context(camera_id, tz));
-                ctx.add_variable_from_value("object", object.clone());
-                let matched = match run_program(rule, ctx) {
+                let matched = match result {
                     Ok(b) => b,
                     Err(e) => {
                         warn!(rule = %cfg.id, "rule eval failed: {e}");
+                        if let Some(mem) = entry.plates.get_mut(&o.track_id) {
+                            // Settled below, like one the gates hide.
+                            mem.judged = false;
+                        }
                         continue;
                     }
                 };
@@ -1048,15 +1096,14 @@ impl RuleEvaluator {
                 if let Some((plate, mem)) = plate.zip(entry.plates.get_mut(&o.track_id)) {
                     let value = plate.0;
                     if matched {
-                        mem.would[value as usize] = Some(mem.last.clone());
-                        // A match that still waits for frames decides nothing,
-                        // so a value that changed stays unsettled.
-                        mem.value.get_or_insert(value);
+                        // A match that still waits for frames decides nothing:
+                        // a value that changed stays unsettled.
+                        mem.value = mem.value.filter(|v| *v != value);
                     } else {
                         let quieted = value == PlateListValue::Allow
                             && mem.suppressed.is_none()
-                            && mem.would[PlateListValue::Unlisted as usize]
-                                .as_ref()
+                            && mem
+                                .would(PlateListValue::Unlisted, false)
                                 .is_some_and(|w| Arc::ptr_eq(w, &mem.last));
                         let unsettled = mem.unsettled(value);
                         mem.decide(value);
@@ -1084,7 +1131,7 @@ impl RuleEvaluator {
                     }
                     if static_alert.emitted || no_evidence {
                         if static_alert.emitted {
-                            entry.decide(o.track_id, plate);
+                            entry.ruled(o.track_id);
                         }
                         continue;
                     }
@@ -1112,9 +1159,10 @@ impl RuleEvaluator {
                     continue;
                 }
                 out.extend(raise(entry, rule, &frame, o, detection_bbox, &live));
-                entry.decide(o.track_id, plate);
+                entry.ruled(o.track_id);
             }
-            // A held vehicle the gates hide would otherwise alert late or never.
+            // A vehicle the rule cannot judge on this frame, hidden by the
+            // gates, would otherwise alert late or never.
             if rule.uses_plate_list {
                 let ctx = cel.get_or_insert_with(|| cel_context(camera_id, tz));
                 for (o, ..) in &objects {
@@ -1123,7 +1171,7 @@ impl RuleEvaluator {
                         continue;
                     };
                     let mem = entry.plates.get(&o.track_id);
-                    if mem.is_some_and(|m| m.owed && !m.judged) {
+                    if mem.is_some_and(|m| !m.judged && m.unsettled(plate.0)) {
                         out.extend(settle(entry, rule, &frame, ctx, o.track_id, plate, &live));
                     }
                 }
@@ -1177,11 +1225,7 @@ impl RuleEvaluator {
         let mut state = self.track_state.lock();
         for rule in rules.iter() {
             let cfg = &rule.config;
-            let covers = |f: &Vec<CameraId>| f.contains(&camera_id);
-            if !rule.uses_plate_list
-                || !cfg.enabled
-                || !cfg.gates.camera_filter.as_ref().is_none_or(covers)
-            {
+            if !rule.waits_on(camera_id) {
                 continue;
             }
             let Some(entry) = state.get_mut(&(cfg.id.clone(), camera_id, 0)) else {
@@ -1204,10 +1248,11 @@ impl RuleEvaluator {
 }
 
 impl TrackState {
-    /// The rule decided this vehicle on the plate state it carries.
-    fn decide(&mut self, track_id: u64, plate: Option<PlateState>) {
-        if let Some((plate, mem)) = plate.zip(self.plates.get_mut(&track_id)) {
-            mem.decide(plate.0);
+    /// The streak, the cooldown or the episode has ruled on this vehicle.
+    fn ruled(&mut self, track_id: u64) {
+        if let Some(mem) = self.plates.get_mut(&track_id) {
+            mem.owed = false;
+            mem.value = None;
         }
     }
 }
@@ -1216,6 +1261,82 @@ fn static_alert_epoch(o: &TrackedObject) -> Option<u64> {
     o.attributes
         .get(STATIC_ALERT_EPOCH_ATTRIBUTE_KEY)
         .and_then(JsonValue::as_u64)
+}
+
+/// SPEC-218 — whether `o` is looked up in the object memory of `rule`.
+fn remembers_objects(rule: &CompiledRule, o: &TrackedObject) -> bool {
+    rule.config.debounce.alert_scope == AlertScope::Object && static_alert_epoch(o).is_none()
+}
+
+/// SPEC-218 — the remembered object `o` is, if any, with this sighting of it
+/// taken down.
+fn join_alerted(
+    entry: &mut TrackState,
+    rule: &CompiledRule,
+    frame: &FrameStamp,
+    o: &TrackedObject,
+    detection_bbox: BBox,
+    live: &[(u64, &str)],
+) -> Option<usize> {
+    let captured_mono = frame.captured_mono;
+    let i = find_alerted(
+        &entry.alerted,
+        o,
+        &detection_bbox,
+        captured_mono,
+        rule.config.debounce.realert_after_ms,
+        live,
+    )?;
+    let e = &mut entry.alerted[i];
+    // A track that joined through the static window may be a
+    // new object on a still one's box: the entry keeps its
+    // place, and the track is new once it moves away, unless
+    // it already alerted as the still object.
+    // The newest join wins: older ones may be another
+    // object's under a reused id, or a stale sighting.
+    let joined = entry
+        .absorbed
+        .iter()
+        .rev()
+        .find(|(id, ..)| *id == o.track_id && e.track_ids.contains(id));
+    if let Some(&(_, _, seen)) =
+        joined.filter(|(_, at, seen)| e.last_alerted <= *seen && moved_from(at, &detection_bbox))
+    {
+        // It was not a sighting of the still object.
+        e.last_seen = seen;
+        e.track_ids.retain(|&id| id != o.track_id);
+        entry.absorbed.retain(|(id, ..)| *id != o.track_id);
+        return None;
+    }
+    if joined.is_none() {
+        let gap = captured_mono.saturating_duration_since(e.last_seen);
+        let held = entry
+            .absorbed
+            .iter()
+            .rev()
+            .find(|(id, ..)| e.track_ids.contains(id))
+            .map(|&(_, at, seen)| (at, seen));
+        // One join per id: a reused id drops its old one.
+        entry.absorbed.retain(|(id, ..)| *id != o.track_id);
+        if gap > MOVED_MATCH_WINDOW {
+            entry
+                .absorbed
+                .push((o.track_id, detection_bbox, e.last_seen));
+        } else if let Some((at, seen)) = held {
+            // An id switch on an absorbed track.
+            entry.absorbed.push((o.track_id, at, seen));
+        } else {
+            e.last_box = detection_bbox;
+        }
+    }
+    e.last_seen = captured_mono;
+    if !e.track_ids.contains(&o.track_id) {
+        if e.track_ids.len() == ALERTED_TRACK_IDS_CAP {
+            e.track_ids.remove(0);
+        }
+        e.track_ids.push(o.track_id);
+    }
+    Some(i)
 }
 
 /// The rule matched `o` and its gates and streak let it alert: raise the alert
@@ -1233,71 +1354,15 @@ fn raise(
     let static_alert_epoch = static_alert_epoch(o);
     // SPEC-218 — a remembered object alerts again only after
     // `realert_after_ms`; a parking episode keeps its own path.
-    let per_object = cfg.debounce.alert_scope == AlertScope::Object && static_alert_epoch.is_none();
+    let per_object = remembers_objects(rule, o);
     let mut remembered = None;
     if per_object {
-        let realert_ms = cfg.debounce.realert_after_ms;
-        if let Some(i) = find_alerted(
-            &entry.alerted,
-            o,
-            &detection_bbox,
-            captured_mono,
-            realert_ms,
-            live,
-        ) {
-            let e = &mut entry.alerted[i];
-            // A track that joined through the static window may be a
-            // new object on a still one's box: the entry keeps its
-            // place, and the track is new once it moves away, unless
-            // it already alerted as the still object.
-            // The newest join wins: older ones may be another
-            // object's under a reused id, or a stale sighting.
-            let joined = entry
-                .absorbed
-                .iter()
-                .rev()
-                .find(|(id, ..)| *id == o.track_id && e.track_ids.contains(id));
-            if let Some(&(_, _, seen)) = joined
-                .filter(|(_, at, seen)| e.last_alerted <= *seen && moved_from(at, &detection_bbox))
-            {
-                // It was not a sighting of the still object.
-                e.last_seen = seen;
-                e.track_ids.retain(|&id| id != o.track_id);
-                entry.absorbed.retain(|(id, ..)| *id != o.track_id);
-            } else {
-                if joined.is_none() {
-                    let gap = captured_mono.saturating_duration_since(e.last_seen);
-                    let held = entry
-                        .absorbed
-                        .iter()
-                        .rev()
-                        .find(|(id, ..)| e.track_ids.contains(id))
-                        .map(|&(_, at, seen)| (at, seen));
-                    // One join per id: a reused id drops its old one.
-                    entry.absorbed.retain(|(id, ..)| *id != o.track_id);
-                    if gap > MOVED_MATCH_WINDOW {
-                        entry
-                            .absorbed
-                            .push((o.track_id, detection_bbox, e.last_seen));
-                    } else if let Some((at, seen)) = held {
-                        // An id switch on an absorbed track.
-                        entry.absorbed.push((o.track_id, at, seen));
-                    } else {
-                        e.last_box = detection_bbox;
-                    }
-                }
-                e.last_seen = captured_mono;
-                if !e.track_ids.contains(&o.track_id) {
-                    if e.track_ids.len() == ALERTED_TRACK_IDS_CAP {
-                        e.track_ids.remove(0);
-                    }
-                    e.track_ids.push(o.track_id);
-                }
-                let since = captured_mono.saturating_duration_since(e.last_alerted);
-                if realert_ms == 0 || since < Duration::from_millis(realert_ms) {
-                    return None;
-                }
-                remembered = Some(i);
+        remembered = join_alerted(entry, rule, frame, o, detection_bbox, live);
+        if let Some(i) = remembered {
+            let realert_ms = cfg.debounce.realert_after_ms;
+            let since = captured_mono.saturating_duration_since(entry.alerted[i].last_alerted);
+            if realert_ms == 0 || since < Duration::from_millis(realert_ms) {
+                return None;
             }
         }
     }
@@ -1361,6 +1426,8 @@ fn raise(
     let mem = entry.plates.get_mut(&o.track_id);
     if let Some(mem) = mem.filter(|_| rule.uses_plate_list) {
         mem.fired = true;
+        // This alert stands for every frame so far.
+        mem.would = Default::default();
         mem.alerted_epoch = static_alert_epoch.or(mem.alerted_epoch);
         if let Some((event_id, replaced @ false)) = &mut mem.suppressed {
             *replaced = true;
@@ -1450,7 +1517,7 @@ fn settle(
     let value = plate.0;
     mem.decide(value);
     let first_match = |mem: &PlateMemory, with: PlateState| {
-        let remembered = [mem.would[with.0 as usize].as_ref(), Some(&mem.last)];
+        let remembered = [mem.would(with.0, with.2), Some(&mem.last)];
         remembered.into_iter().flatten().find_map(|seen| {
             let mut o = seen.object.clone();
             stamp_plate_list(&mut o, with.0, with.1, with.2);

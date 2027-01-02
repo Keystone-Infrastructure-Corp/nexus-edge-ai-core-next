@@ -135,6 +135,24 @@ pub fn stamp_plate_list(
     }
 }
 
+/// Every state, as value and "possible match", a rule is tried on while it is
+/// not true for a vehicle as it is.
+/// shortcut: without a list id, so a rule that compares `plate_list_id` is
+/// decided on the last frame alone; try each list when such a rule is used.
+pub(crate) const TRIED: [(PlateListValue, bool); 5] = [
+    (PlateListValue::Allow, false),
+    (PlateListValue::Watch, false),
+    (PlateListValue::Watch, true),
+    (PlateListValue::Unlisted, false),
+    (PlateListValue::Unreadable, false),
+];
+
+/// The place of a state in [`TRIED`]. Only a watch match can be possible.
+pub(crate) fn tried(value: PlateListValue, possible: bool) -> Option<usize> {
+    let state = (value, possible && value == PlateListValue::Watch);
+    TRIED.iter().position(|t| *t == state)
+}
+
 /// Value, list and "possible match", the arguments of [`stamp_plate_list`].
 pub(crate) type PlateState = (PlateListValue, Option<Uuid>, bool);
 
@@ -190,6 +208,11 @@ struct Mark {
 }
 
 impl Mark {
+    /// The real time at which the stream has stopped, if this frame is the last.
+    fn stalled(self) -> Instant {
+        self.real.checked_add(STALL_AFTER).unwrap_or(self.real)
+    }
+
     /// The real time at which `wait` has passed on either clock, if the capture
     /// clock runs on from `last`.
     fn ends(self, wait: Duration, last: Mark) -> Instant {
@@ -356,14 +379,15 @@ impl PlateListGate {
             };
             stamp_plate_list(o, value, list_id, possible);
         }
-        self.report(now)
+        self.report(now, true)
     }
 
-    /// [`Self::stamp`] while no frame arrives: also ends the wait of a vehicle
-    /// still in view, which no frame would.
+    /// [`Self::stamp`] while no frame arrives: once the stream has stopped, it
+    /// also ends the wait of a vehicle still in view, which no frame would.
     pub fn tick(&mut self, states: &[TrackPlateState], now: Instant) -> Vec<TrackFinal> {
         self.update(states, now);
-        self.report(now)
+        let stopped = self.last.is_some_and(|last| now >= last.stalled());
+        self.report(now, stopped)
     }
 
     fn update(&mut self, states: &[TrackPlateState], now: Instant) {
@@ -376,14 +400,17 @@ impl PlateListGate {
 
     /// The tracks the rules must hear of now and no object tells them of: each
     /// that left and is due, and each in view that was last seen waiting and
-    /// whose wait is over.
-    fn report(&mut self, now: Instant) -> Vec<TrackFinal> {
+    /// whose wait is over, if `in_view`.
+    fn report(&mut self, now: Instant, in_view: bool) -> Vec<TrackFinal> {
         let Some(last) = self.last else {
             return Vec::new();
         };
         let mut finals = Vec::new();
         self.tracks.retain(|&track_id, t| {
             let left = t.left.is_some();
+            if !left && !in_view {
+                return true;
+            }
             let over = t.report_at(last).is_some_and(|at| now >= at);
             if !over && !(left && t.read.as_ref().is_some_and(|r| r.is_final)) {
                 return true;
@@ -403,7 +430,7 @@ impl PlateListGate {
     pub fn next_deadline(&self) -> Option<Instant> {
         let last = self.last?;
         // The next frame ends the wait of a vehicle in view, if there is one.
-        let stalled = last.real.checked_add(STALL_AFTER).unwrap_or(last.real);
+        let stalled = last.stalled();
         let due = |t: &GateTrack| {
             let at = t.report_at(last)?;
             Some(if t.left.is_some() {

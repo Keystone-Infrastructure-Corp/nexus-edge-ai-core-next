@@ -24,11 +24,15 @@ struct Car {
     possible: bool,
     label: &'static str,
     conf: f32,
-    /// Left edge of a 30 px box; the frame and its zone are 100 and 50 wide.
+    /// Left and top edge of a 30 px box; the frame and its zone are 100 and 50
+    /// wide.
     x: f32,
+    y: f32,
     coasting: bool,
     hidden: bool,
     epoch: Option<u64>,
+    /// The scene's frame count without it.
+    age_frames: Option<u32>,
 }
 
 fn car(value: PlateListValue) -> Car {
@@ -40,9 +44,11 @@ fn car(value: PlateListValue) -> Car {
         label: "vehicle.car",
         conf: 0.9,
         x: 10.0,
+        y: 10.0,
         coasting: false,
         hidden: false,
         epoch: None,
+        age_frames: None,
     }
 }
 
@@ -50,9 +56,9 @@ impl Car {
     fn object(&self, ms: i64, frame: u64) -> TrackedObject {
         let bbox = BBox {
             x1: self.x,
-            y1: 10.0,
+            y1: self.y,
             x2: self.x + 30.0,
-            y2: 40.0,
+            y2: self.y + 30.0,
         };
         let mut o = TrackedObject {
             track_id: self.id,
@@ -60,7 +66,7 @@ impl Car {
             confidence: self.conf,
             bbox,
             detection_bbox: (!self.coasting).then_some(bbox),
-            age_frames: frame as u32,
+            age_frames: self.age_frames.unwrap_or(frame as u32),
             // The tracker saturates, so a clock that jumps back gives 0.
             age_ms: (ms - self.born).max(0) as u64,
             attributes: Default::default(),
@@ -150,7 +156,7 @@ impl Scene {
             self.mono(ms),
             &"t".into(),
             100,
-            100,
+            10_000,
             &[left_zone()],
             &objects,
         )
@@ -226,6 +232,22 @@ fn kinds(events: &[AlertEvent]) -> Vec<&'static str> {
 }
 
 const NONE: [&str; 0] = [];
+
+/// What `f` logs. Every test that makes a rule fail runs under it: a warning
+/// first met by a thread without a subscriber stays off for the others.
+fn logged(f: impl FnOnce()) -> String {
+    let log = LogBuf::default();
+    let sub = tracing_subscriber::fmt()
+        .with_writer({
+            let log = log.clone();
+            move || log.clone()
+        })
+        .with_ansi(false)
+        .finish();
+    tracing::subscriber::with_default(sub, f);
+    let text = log.0.lock().clone();
+    String::from_utf8(text).unwrap()
+}
 
 // --- the hold ---------------------------------------------------------------
 
@@ -330,21 +352,12 @@ fn a_rule_that_errors_on_a_person_warns_as_before_and_never_holds() {
     let mut r = rule("r", "object.attributes['plate_list'].startsWith('un')");
     r.debounce.consecutive_frames = 2;
     let mut s = Scene::new(&[r]);
-    let log = LogBuf::default();
-    let sub = tracing_subscriber::fmt()
-        .with_writer({
-            let log = log.clone();
-            move || log.clone()
-        })
-        .with_ansi(false)
-        .finish();
-    tracing::subscriber::with_default(sub, || {
+    let log = logged(|| {
         assert_eq!(kinds(&s.see(0, &[car(Unlisted)])), NONE);
         assert_eq!(kinds(&s.see(100, &[person])), NONE);
         assert_eq!(kinds(&s.see(200, &[car(Unlisted)])), NONE, "streak reset");
         assert_eq!(kinds(&s.see(300, &[car(Unlisted)])), ["alert"]);
     });
-    let log = String::from_utf8(log.0.lock().clone()).unwrap();
     assert_eq!(log.matches("rule eval failed").count(), 1, "{log}");
 }
 
@@ -629,6 +642,117 @@ fn a_held_vehicle_alerts_on_its_best_frame_not_its_last() {
     assert_eq!(kinds(&s.finish(300, &[(1, None)])), NONE);
 }
 
+/// Its good frames are what it alerted on, in the cooldown too.
+#[test]
+fn a_sighting_that_alerted_does_not_alert_again_on_a_poor_frame_with_another_value() {
+    for good_frames in [1, 3] {
+        for leaves in [false, true] {
+            let mut r = rule("r", CONFIDENT);
+            r.debounce.cooldown_ms = 1_000;
+            let mut s = Scene::new(&[r]);
+            let poor = |value| Car {
+                conf: 0.3,
+                ..car(value)
+            };
+            assert_eq!(kinds(&s.see(0, &[car(Unreadable)])), ["alert"]);
+            for i in 1..good_frames {
+                assert_eq!(kinds(&s.see(i * 100, &[car(Unreadable)])), NONE);
+            }
+            assert_eq!(kinds(&s.see(500, &[poor(Unreadable)])), NONE);
+            if good_frames == 3 {
+                assert_eq!(kinds(&s.see(600, &[car(Unlisted)])), NONE);
+            }
+            let events = if leaves {
+                s.finish(2_000, &[(1, Some(Unlisted))])
+            } else {
+                s.see(2_000, &[poor(Unlisted)])
+            };
+            assert_eq!(kinds(&events), NONE, "{good_frames} {leaves}");
+        }
+    }
+}
+
+#[test]
+fn a_rule_that_reads_possible_remembers_the_best_frame_of_a_held_vehicle() {
+    let when = |op| {
+        format!(
+            "object.confidence >= 0.6 && {WATCHED} \
+             && object.attributes['plate_list_possible'] {op} true"
+        )
+    };
+    for (op, possible, want) in [
+        ("==", true, vec!["alert"]),
+        ("==", false, vec![]),
+        ("!=", false, vec!["alert"]),
+        ("!=", true, vec![]),
+    ] {
+        let mut s = Scene::of(&when(op));
+        let poor = |value| Car {
+            conf: 0.3,
+            possible,
+            ..car(value)
+        };
+        s.see(0, &[car(Pending)]);
+        s.see(100, &[poor(Pending)]);
+        let events = s.see(200, &[poor(Watch)]);
+        assert_eq!(kinds(&events), want, "{op} true, {possible}");
+    }
+}
+
+/// A confidence that is no number reads as null, which the rule cannot compare.
+#[test]
+fn a_held_vehicle_is_decided_on_a_frame_the_rule_cannot_judge() {
+    let broken = |value| Car {
+        conf: f32::NAN,
+        ..car(value)
+    };
+    let log = logged(|| {
+        let mut s = Scene::of(CONFIDENT);
+        s.see(0, &[car(Pending)]);
+        assert_eq!(kinds(&s.see(100, &[broken(Unreadable)])), ["alert"]);
+        assert_eq!(kinds(&s.see(200, &[broken(Unreadable)])), NONE);
+        assert_eq!(kinds(&s.finish(300, &[(1, None)])), NONE);
+
+        let mut s = Scene::of(CONFIDENT);
+        assert_eq!(kinds(&s.see(0, &[car(Allow)])), ["suppressed"]);
+        assert_eq!(kinds(&s.see(100, &[broken(Unlisted)])), ["late"]);
+    });
+    assert_eq!(log.matches("rule eval failed").count(), 3, "{log}");
+}
+
+/// The streak is what stops it, whatever its plate reads meanwhile.
+#[test]
+fn a_vehicle_that_was_never_held_does_not_alert_below_the_streak() {
+    let mut r = rule("r", CONFIDENT);
+    r.debounce.consecutive_frames = 3;
+    let good = car;
+    let poor = |value| Car {
+        conf: 0.3,
+        ..car(value)
+    };
+    let coasting = |value| Car {
+        coasting: true,
+        ..car(value)
+    };
+    for (name, frames) in [
+        ("leaves", vec![good(Unlisted)]),
+        ("gets better", vec![poor(Unlisted), good(Unlisted)]),
+        ("changes", vec![good(Unlisted), poor(Unreadable)]),
+        ("hides", vec![good(Unlisted), coasting(Unreadable)]),
+        (
+            "is allowed for a time",
+            vec![good(Unlisted), poor(Allow), poor(Unlisted)],
+        ),
+    ] {
+        let mut s = Scene::new(std::slice::from_ref(&r));
+        for (i, c) in frames.iter().enumerate() {
+            let events = s.see(i as i64 * 100, &[*c]);
+            assert_eq!(kinds(&events), NONE, "{name}: frame {i}");
+        }
+        assert_eq!(kinds(&s.finish(900, &[(1, None)])), NONE, "{name}");
+    }
+}
+
 /// A rule for the night that held a vehicle at the end of it: what counts is
 /// when the vehicle was seen, not when its plate was known.
 #[test]
@@ -657,16 +781,48 @@ fn a_held_vehicle_is_decided_at_the_time_it_was_seen() {
     }
 }
 
+/// A vehicle must not stay quiet because it is parked when its entry expires.
 #[test]
-fn a_value_that_changes_while_coasting_is_decided_at_the_end() {
-    let mut s = Scene::of(NOT_ALLOWED);
-    assert_eq!(kinds(&s.see(0, &[car(Allow)])), ["suppressed"]);
-    let coasting = Car {
-        coasting: true,
-        ..car(Unreadable)
-    };
-    assert_eq!(kinds(&s.see(100, &[coasting])), NONE);
-    assert_eq!(kinds(&s.finish(200, &[(1, None)])), ["late"]);
+fn an_allow_match_that_ends_while_the_gates_hide_the_vehicle_alerts_at_once() {
+    let gone = car(Allow);
+    for (name, gone) in [
+        ("out of the zone", Car { x: 60.0, ..gone }),
+        (
+            "coasting",
+            Car {
+                coasting: true,
+                ..gone
+            },
+        ),
+        (
+            "static",
+            Car {
+                hidden: true,
+                ..gone
+            },
+        ),
+    ] {
+        let mut r = rule("r", NOT_ALLOWED);
+        r.gates.zones = Some(vec!["left".into()]);
+        let mut s = Scene::new(&[r]);
+        assert_eq!(kinds(&s.see(0, &[car(Allow)])), ["suppressed"], "{name}");
+        assert_eq!(kinds(&s.see(100, &[gone])), NONE, "{name}");
+        let expired = Car {
+            value: Some(Unlisted),
+            ..gone
+        };
+        let events = s.see(200, &[expired]);
+        assert_eq!(kinds(&events), ["late"], "{name}");
+        assert!(events[0].bbox.is_none());
+        for (ms, value) in [(300, Unlisted), (400, Allow), (500, Unreadable)] {
+            let again = Car {
+                value: Some(value),
+                ..gone
+            };
+            assert_eq!(kinds(&s.see(ms, &[again])), NONE, "{name}: once");
+        }
+        assert_eq!(kinds(&s.finish(600, &[(1, None)])), NONE, "{name}: once");
+    }
 }
 
 #[test]
@@ -695,8 +851,7 @@ fn a_held_vehicle_whose_static_epoch_alerted_does_not_alert_at_the_end() {
     assert_eq!(kinds(&s.see(0, &[at(Pending)])), ["alert"]);
     s.ev.reload(&[rule("r", NOT_ALLOWED)]).unwrap();
     assert_eq!(kinds(&s.see(100, &[at(Pending)])), NONE);
-    assert_eq!(kinds(&s.see(200, &[at(Unlisted)])), NONE);
-    assert_eq!(kinds(&s.finish(300, &[(1, Some(Unlisted))])), NONE);
+    assert_eq!(kinds(&s.finish(200, &[(1, Some(Unlisted))])), NONE);
 }
 
 #[test]
@@ -756,6 +911,45 @@ fn object_scope_does_not_take_a_vehicle_that_left_for_its_parked_neighbour() {
     assert_eq!(kinds(&s.finish(100, &[(2, None)])), ["alert"]);
 }
 
+/// The tracker gives a remembered object a new id while its plate is pending:
+/// it is the object the alert was for, wherever it is when it is decided.
+#[test]
+fn object_scope_follows_an_id_switch_while_the_vehicle_is_held() {
+    let mut r = rule("r", CONFIDENT);
+    r.debounce.alert_scope = AlertScope::Object;
+    // A poor frame is no sighting of it, held or not.
+    for (conf, want) in [(0.9, vec![]), (0.3, vec!["alert"])] {
+        for hold in [false, true] {
+            for leaves in [false, true] {
+                let mut s = Scene::new(std::slice::from_ref(&r));
+                assert_eq!(kinds(&s.see(0, &[car(Unlisted)])), ["alert"]);
+                let next = |step: i64| Car {
+                    id: 2,
+                    born: 100,
+                    x: step as f32 * 10.0,
+                    conf: if step < 5 { conf } else { 0.9 },
+                    ..car(if hold { Pending } else { Unlisted })
+                };
+                let mut events = Vec::new();
+                for step in 1..8 {
+                    events.extend(s.see(step * 100, &[next(step)]));
+                }
+                if leaves {
+                    events.extend(s.finish(800, &[(1, None), (2, None)]));
+                } else {
+                    let read = Car {
+                        value: Some(Unlisted),
+                        ..next(8)
+                    };
+                    events.extend(s.see(800, &[read]));
+                }
+                let name = format!("{conf} {hold} {leaves}");
+                assert_eq!(kinds(&events), want, "{name}");
+            }
+        }
+    }
+}
+
 /// An alert at the end is remembered like any other.
 #[test]
 fn an_alert_at_the_end_enters_the_object_memory() {
@@ -795,6 +989,32 @@ fn a_reused_track_id_inherits_neither_suppression_nor_alert() {
     assert_eq!(kinds(&s.see(0, &[car(Unlisted)])), ["alert"]);
     s.see(5_100, &[next(Pending)]);
     assert_eq!(kinds(&s.finish(5_200, &[(1, None)])), ["alert"]);
+}
+
+/// A tracker that restarts at once: only the younger age tells the two apart.
+#[test]
+fn a_younger_track_born_at_the_same_moment_is_another_vehicle() {
+    let old = |value| Car {
+        age_frames: Some(9),
+        epoch: Some(0),
+        ..car(value)
+    };
+    let young = |value| Car {
+        born: 200,
+        age_frames: Some(1),
+        ..old(value)
+    };
+    for (before, was, after, is) in [
+        (Allow, vec!["suppressed"], Allow, vec!["suppressed"]),
+        (Allow, vec!["suppressed"], Unlisted, vec!["alert"]),
+        (Unlisted, vec!["alert"], Unlisted, vec!["alert"]),
+        (Pending, vec![], Allow, vec!["alert", "suppressed"]),
+    ] {
+        let mut s = Scene::of(NOT_ALLOWED);
+        assert_eq!(kinds(&s.see(100, &[old(before)])), was);
+        let events = s.see(200, &[young(after)]);
+        assert_eq!(kinds(&events), is, "{before:?} {after:?}");
+    }
 }
 
 /// The evaluator outlives a camera's tracker, and nobody reports the end of
@@ -899,8 +1119,15 @@ fn a_reload_forgets_the_vehicles_of_a_rule_that_no_longer_waits() {
     assert_eq!(s.plates(), 1, "an edit elsewhere keeps the hold");
     let mut off = r.clone();
     off.enabled = false;
-    s.ev.reload(&[off]).unwrap();
-    assert_eq!(s.plates(), 0);
+    let mut elsewhere = r.clone();
+    elsewhere.gates.camera_filter = Some(vec![2]);
+    for edited in [off, elsewhere] {
+        s.ev.reload(std::slice::from_ref(&r)).unwrap();
+        s.see(100, &[car(Pending)]);
+        assert_eq!(s.plates(), 1);
+        s.ev.reload(&[edited]).unwrap();
+        assert_eq!(s.plates(), 0);
+    }
 }
 
 // --- what an event says -----------------------------------------------------
@@ -943,7 +1170,185 @@ fn an_event_carries_the_three_attributes_but_never_pending() {
     }
 }
 
-// --- no change when nothing is pending --------------------------------------
+// --- against the rule without the clause -------------------------------------
+
+/// A small fixed generator of numbers below its argument.
+fn dice(mut seed: u64) -> impl FnMut(u64) -> u64 {
+    move |n| {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) % n
+    }
+}
+
+/// A vehicle of the random scene and what was seen of it, by step.
+struct Trip {
+    car: Car,
+    from: i64,
+    /// Steps in view, with a pending plate, and until its final.
+    stays: i64,
+    hold: i64,
+    grace: i64,
+    /// The first step that told the rules a decided value.
+    decided: Option<i64>,
+    /// How often a value told was not `allow` after one that was.
+    expiries: usize,
+    epochs: usize,
+    plain: Vec<i64>,
+    /// Alerts on a frame, and alerts for a vehicle the rule could not judge.
+    boxed: Vec<i64>,
+    settled: Vec<i64>,
+    suppressed: usize,
+}
+
+impl Trip {
+    fn tell(&mut self, step: i64, value: PlateListValue) {
+        if value != Pending {
+            self.decided.get_or_insert(step);
+            self.expiries += usize::from(self.car.value == Some(Allow) && value != Allow);
+        }
+        self.car.value = Some(value);
+    }
+}
+
+/// The clause costs no vehicle its alert unless a list allows it, and no
+/// vehicle alerts for the same reason twice.
+#[test]
+fn a_marked_rule_alerts_on_every_vehicle_the_rule_without_the_clause_alerts_on() {
+    let (mut both, mut late, mut settled) = (0, 0, 0);
+    for seed in 0..48u64 {
+        let (allows, object, cooldown) = (seed & 1 == 1, seed & 2 == 2, seed % 12 >= 8);
+        let mut r = rule("r", "object.confidence >= 0.6");
+        r.gates.zones = Some(vec!["left".into()]);
+        if object {
+            r.debounce.alert_scope = AlertScope::Object;
+        }
+        if cooldown {
+            r.debounce.cooldown_ms = 700;
+        }
+        let mut plain = Scene::new(std::slice::from_ref(&r));
+        r.predicate.when += " && object.attributes['plate_list'] != 'allow'";
+        let mut marked = Scene::new(&[r]);
+        let mut below = dice(seed);
+        let mut trips: Vec<Trip> = Vec::new();
+        let mut last_alert = None;
+        for step in 0..150i64 {
+            let ms = step * 100;
+            if step < 100 && below(5) == 0 {
+                let id = trips.len() as u64;
+                trips.push(Trip {
+                    car: Car {
+                        id,
+                        born: ms,
+                        // A lane of its own: no vehicle is taken for another.
+                        y: id as f32 * 50.0,
+                        epoch: (below(3) == 0).then_some(0),
+                        ..car(Pending)
+                    },
+                    from: step,
+                    stays: 1 + below(25) as i64,
+                    hold: (below(30) as i64 - 5).max(0),
+                    grace: below(20) as i64,
+                    decided: None,
+                    expiries: 0,
+                    epochs: 1,
+                    plain: Vec::new(),
+                    boxed: Vec::new(),
+                    settled: Vec::new(),
+                    suppressed: 0,
+                });
+            }
+            let value = |n| match n {
+                0 if allows => Allow,
+                1 => Watch,
+                2 => Unreadable,
+                _ => Unlisted,
+            };
+            let mut cars = Vec::new();
+            let mut finals = Vec::new();
+            for t in &mut trips {
+                let age = step - t.from;
+                if age == t.stays + t.grace {
+                    let last = if below(3) == 0 {
+                        value(below(4))
+                    } else {
+                        t.car.value.filter(|v| *v != Pending).unwrap_or(Unreadable)
+                    };
+                    t.tell(step, last);
+                    finals.push((t.car.id, Some(last)));
+                }
+                // A vehicle without a parking episode can miss a frame.
+                if age >= t.stays || (t.car.epoch.is_none() && below(12) == 0) {
+                    continue;
+                }
+                if age >= t.hold && (t.decided.is_none() || below(8) == 0) {
+                    t.tell(step, value(below(4)));
+                }
+                if let Some(epoch) = t.car.epoch.as_mut().filter(|_| below(10) == 0) {
+                    *epoch += 1;
+                    t.epochs += 1;
+                }
+                t.car.conf = 0.4 + below(40) as f32 / 100.0;
+                t.car.x = below(70) as f32;
+                t.car.coasting = below(5) == 0;
+                t.car.hidden = below(5) == 0;
+                cars.push(t.car);
+            }
+            for e in plain.see(ms, &cars) {
+                trips[e.track_id.unwrap() as usize].plain.push(step);
+            }
+            let mut events = marked.see(ms, &cars);
+            events.extend(marked.finish(ms, &finals));
+            for e in events {
+                let t = &mut trips[e.track_id.unwrap() as usize];
+                if kinds(std::slice::from_ref(&e)) == ["suppressed"] {
+                    t.suppressed += 1;
+                    continue;
+                }
+                late += usize::from(kinds(std::slice::from_ref(&e)) == ["late"]);
+                if cooldown {
+                    assert!(last_alert.is_none_or(|last| step - last >= 7), "{seed}");
+                }
+                last_alert = Some(step);
+                match e.bbox {
+                    Some(_) => t.boxed.push(step),
+                    None => t.settled.push(step),
+                }
+            }
+        }
+        for t in &trips {
+            let name = format!("seed {seed}, vehicle {}", t.car.id);
+            let first = t.boxed.iter().chain(&t.settled).min();
+            // `decided` is at the latest its final.
+            let due = t.plain.first().max(t.decided.as_ref());
+            if !cooldown && !t.plain.is_empty() {
+                if !allows {
+                    assert!(first <= due && first.is_some(), "{name}: {first:?} {due:?}");
+                } else if t.car.value != Some(Allow) {
+                    assert!(first.is_some(), "{name}: lost");
+                }
+                both += 1;
+            }
+            settled += t.settled.len();
+            // One for the hold, and one for each match that ended.
+            assert!(t.settled.len() <= 1 + t.expiries, "{name}: settled twice");
+            assert!(t.suppressed <= usize::from(allows), "{name}");
+            if t.car.epoch.is_some() {
+                assert!(t.boxed.len() + t.settled.len() <= t.epochs, "{name}");
+            } else if object {
+                assert!(t.boxed.len() + t.settled.len() <= 1, "{name}");
+            } else if !cooldown {
+                // On a frame, only where the plain rule alerts as well.
+                assert!(t.boxed.iter().all(|s| t.plain.contains(s)), "{name}");
+            }
+        }
+    }
+    assert!(
+        both > 300 && late > 20 && settled > 100,
+        "{both} {late} {settled}"
+    );
+}
 
 /// A vehicle that is never pending and on no list: the clause changes
 /// nothing, in view and when it leaves.
@@ -969,13 +1374,7 @@ fn a_marked_rule_decides_an_unlisted_vehicle_like_the_rule_without_the_clause() 
         r.predicate.when += " && object.attributes['plate_list'] != 'allow'";
         rules[1].push(r);
     }
-    let mut seed = 5u64;
-    let mut below = |n: u64| {
-        seed = seed
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        (seed >> 33) % n
-    };
+    let mut below = dice(5);
     let [mut plain, mut marked] = rules.map(|r| Scene::new(&r));
     let mut fired = 0;
     for step in 0..2_000i64 {
