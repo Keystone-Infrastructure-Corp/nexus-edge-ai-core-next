@@ -1048,12 +1048,17 @@ export function AdminServerPage() {
                   <option value="n">{DETECTOR_SIZE_NAME.n}</option>
                   <option value="s">{DETECTOR_SIZE_NAME.s}</option>
                 </select>
-                <p id="model-size-help" className="text-xs text-muted-foreground">
-                  Small needs more processing per frame than Nano: about 9 ms
-                  against 5 ms at 512 × 288 on the reference Intel box, 31 ms
-                  against 14 ms at 1024 × 576 and 97 ms against 34 ms at
-                  1536 × 864. A core that cannot run Small refuses it and says
-                  why.
+                <p
+                  id="model-size-help"
+                  className="text-pretty text-xs text-muted-foreground"
+                >
+                  {/* Non-breaking spaces keep each measurement on one line. */}
+                  Small needs more processing per frame than Nano: about
+                  9&nbsp;ms against 5&nbsp;ms at 512&nbsp;×&nbsp;288 on the
+                  reference Intel box, 31&nbsp;ms against 14&nbsp;ms at
+                  1024&nbsp;×&nbsp;576 and 97&nbsp;ms against 34&nbsp;ms at
+                  1536&nbsp;×&nbsp;864. A core that cannot run Small refuses it
+                  and says why.
                 </p>
               </div>
             ) : null}
