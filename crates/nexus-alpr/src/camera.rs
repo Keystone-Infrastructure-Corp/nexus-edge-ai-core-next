@@ -22,9 +22,6 @@ use crate::{
 const MERGE_IOU: f32 = 0.5;
 /// IoU with the box at the last gate check at which a vehicle has not moved.
 const PARKED_IOU: f32 = 0.9;
-/// Births of one track id further apart than this are two tracks: a birth comes
-/// from an age that is cut to a whole ms.
-const SAME_TRACK: Duration = Duration::from_millis(100);
 
 /// What one track gave when it ended. The engine drops it; the replay tool
 /// reads it. Its `Debug` does not print the text.
@@ -104,8 +101,6 @@ pub struct PlateTrack<'a> {
 
 /// The state of one track, carried over to a track that takes it over.
 struct TrackState {
-    /// The track this is the state of, or was until that ended.
-    track_id: TrackId,
     /// The ring key: tracks merged into one sighting share it.
     sighting: u64,
     /// UUIDv7, made when the vehicle is first taken on. It says nothing of a
@@ -309,34 +304,29 @@ impl AlprCamera {
             if !self.live.contains_key(&t.track_id) {
                 let mut state = self
                     .take_over(bbox, &coasting)
-                    .unwrap_or_else(|| self.fresh(t.track_id, bbox, frame.captured_at, now));
+                    .unwrap_or_else(|| self.fresh(bbox, frame.captured_at, now));
                 // This track id's birth: frames before this one may have been
                 // dropped, and a state taken over had another id's.
                 state.since = frame.captured_at - chrono::TimeDelta::milliseconds(t.age_ms as i64);
-                let born = now
+                state.born = now
                     .checked_sub(Duration::from_millis(t.age_ms))
                     .unwrap_or(now);
-                // A track that the camera's frames stopped for and that goes on
-                // keeps what it has shown.
-                if state.track_id != t.track_id
-                    || state.born.max(born) - state.born.min(born) > SAME_TRACK
-                {
-                    state.track_id = t.track_id;
-                    state.born = born;
-                    // What was taken over may be another vehicle's.
-                    state.threshold_at = None;
-                    state.own_from = state.reads.len();
-                    state.own_text = None;
-                    if self.confirm_take_overs {
-                        // A rule waits for this read: none of the old waits.
-                        state.spent_before = state.attempts;
-                        state.done = false;
-                        state.wait_frames = 0;
-                        state.next_frame = 0;
-                        state.gate_next = 0;
-                        state.gate_check = None;
-                    }
+                if self.confirm_take_overs {
+                    // A rule waits for this read: none of the old waits. Each
+                    // take-over drops the reads before the last one's own.
+                    state.reads.drain(..state.own_from);
+                    state.spent_before = state.attempts;
+                    state.done = false;
+                    state.wait_frames = 0;
+                    state.next_frame = 0;
+                    state.gate_next = 0;
+                    state.gate_check = None;
                 }
+                // What was taken over may be another vehicle's, also under the
+                // same id: a tracker counts the frames it missed, not the time.
+                state.threshold_at = None;
+                state.own_from = state.reads.len();
+                state.own_text = None;
                 self.live.insert(t.track_id, state);
             }
             let (frame_no, localiser, recogniser) =
@@ -438,16 +428,9 @@ impl AlprCamera {
         self.ring.counts()
     }
 
-    fn fresh(
-        &mut self,
-        track_id: TrackId,
-        last_box: BBox,
-        seen_at: DateTime<Utc>,
-        born: Instant,
-    ) -> TrackState {
+    fn fresh(&mut self, last_box: BBox, seen_at: DateTime<Utc>, born: Instant) -> TrackState {
         self.next_sighting += 1;
         TrackState {
-            track_id,
             sighting: self.next_sighting,
             sighting_id: uuid::Uuid::now_v7(),
             since: seen_at,
@@ -1879,22 +1862,36 @@ mod tests {
         }
     }
 
-    /// The camera sent nothing for a while and the worker ended its tracks; the
-    /// tracker did not.
+    /// The camera sent nothing for a while, and the worker ended its tracks. The
+    /// tracker gives another vehicle in that place the same id and birth.
     #[test]
-    fn a_track_that_goes_on_after_it_was_ended_keeps_its_text() {
-        for confirm in [true, false] {
-            let mut sim = Sim::new(1536, true, 300.0, vec![read(A, 0.99)]);
-            sim.cam.confirm_take_overs(confirm);
-            sim.run(1, 0..20);
-            let shown = sim.plate_track();
-            sim.cam.end_tracks(sim.now());
-            assert_eq!(sim.texts(), []);
-            sim.n += 300;
-            sim.step(&[vehicle(1, 320, VEHICLE)]);
-            assert_eq!(sim.texts(), [(1, some(A))]);
-            assert_eq!(sim.plate_track(), shown);
-            assert_eq!(sim.calls(), 2);
+    fn a_track_that_goes_on_after_it_was_ended_is_read_anew() {
+        const B: &str = "XK2OTHER44";
+        let reads = vec![read(A, 0.99), read(A, 0.99), read(B, 0.99)];
+        let mut sim = Sim::new(1536, true, 300.0, reads);
+        sim.cam.confirm_take_overs(true);
+        sim.run(1, 0..20);
+        sim.cam.end_tracks(sim.now());
+        sim.n += 300;
+        assert_eq!(sim.run(1, 320..321), [some(B)]);
+    }
+
+    #[test]
+    fn a_chain_of_confirmed_take_overs_keeps_a_bounded_number_of_reads() {
+        let mut sim = Sim::new(1536, true, 300.0, vec![read(A, 0.3)]);
+        sim.cam.confirm_take_overs(true);
+        for id in 1..=20 {
+            sim.track(id, VEHICLE, 200);
+            let kept = sim
+                .cam
+                .ended
+                .iter()
+                .map(|e| e.state.reads.len())
+                .sum::<usize>();
+            assert!(
+                kept > 0 && kept <= 2 * MAX_ATTEMPTS as usize,
+                "{id}: {kept}"
+            );
         }
     }
 }

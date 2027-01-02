@@ -288,9 +288,9 @@ impl AlprFeed for Feed {
     }
 }
 
-/// How long the last state of a track that ended is kept: as long as the track
-/// can go on with what it has shown, after a stream that stopped.
-const FINAL_KEPT: Duration = nexus_alpr::MERGE_WINDOW;
+/// How long the last state of a track that ended is kept: longer than the frame
+/// loop waits for it, a frame loop that is behind included.
+const FINAL_KEPT: Duration = Duration::from_secs(15);
 /// Ended tracks kept per camera, should a tracker start ids without end.
 const MAX_FINALS: usize = 256;
 
@@ -3278,7 +3278,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_track_that_ended_is_final_as_long_as_it_can_go_on() {
+    fn a_track_that_ended_is_final_for_15_s() {
         let mut w = Worked::new();
         w.read();
         w.swap(&list_file(&w.keys, &[(MARKER, None)], &[]));
@@ -3438,19 +3438,11 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (feed, handle, _store) = listing_worker(dir.path(), Duration::from_millis(50)).await;
         handle.set_live(1, true);
-        let frame = frame();
-        for age in 0..20 {
-            feed.submit(1, frame.clone(), vehicle(age));
-        }
+        pass(&*feed, false);
         until("the final", || {
             told(&*feed) == Some((PlateListValue::Allow, true))
         })
         .await;
-        // The stream goes on with the same vehicle, which is not asked again.
-        let read = || feed.plate_states(1)[0].read.clone();
-        feed.submit(1, frame, vehicle(0));
-        until("the track in view", || read().is_none_or(|r| !r.is_final)).await;
-        assert_eq!(read().map(|r| r.value), Some(PlateListValue::Allow));
     }
 
     /// The frame loop must not wait for the worker's database.
