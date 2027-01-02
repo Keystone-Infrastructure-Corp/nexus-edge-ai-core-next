@@ -785,6 +785,7 @@ fn get_output_info(vs: hailo_output_vstream) -> Result<hailo_vstream_info_t, Err
 }
 
 fn c_array_to_string(buf: &[std::os::raw::c_char], len: usize) -> String {
-    let bytes: Vec<u8> = buf.iter().map(|&c| c as u8).collect();
+    // `c_char` is i8 on x86_64 and u8 on arm64, where `as u8` is a needless cast to clippy.
+    let bytes: Vec<u8> = buf.iter().flat_map(|c| c.to_ne_bytes()).collect();
     crate::ident::fixed_field_to_string(&bytes, len)
 }
